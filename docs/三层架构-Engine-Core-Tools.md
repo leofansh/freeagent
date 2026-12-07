@@ -519,10 +519,48 @@ service，再 `view()` 仍拿到 `DONE` + 正文 + 工具清单。
 FreeAgent 通过 HTTP 调 OpenMOS 报表，带 `X-Principal-Id`。
 **验收**：车间主任（无 `finance:cost:read`）问成本，返回明确的权限拒绝，不是空数据。
 
-### Step 4 · OpenMOS 侧退役 agent 循环
+### Step 4 · OpenMOS 侧退役 agent 循环 · ✅ 已落地（2026-12-07，OpenMOS `72d19c876`）
 
-只删不加：`agent_loop.py`、`agent_service_v2` 循环、飞书适配、记忆实现。
-**验收**：OpenMOS 全链路测试绿；`grep -r "agent_loop" openmos/backend` 只剩测试与文档。
+原计划写的是「只删不加：`agent_loop.py`、`agent_service_v2` 循环、飞书适配、记忆实现」。
+实际做成的是**退役 AI 管理的对外面**，没有删掉 `agent_loop.py` —— 差别写在下面，
+因为「以为删掉了」比「知道哪条链还在」危险得多。
+
+**删掉的**：
+
+- `create_agent_blueprint()` 断开：279 个 `/agents/*` Resource 不再注册。
+  真机核对：`/agents/skills`、`/agents/config`、`/agents/mcp/config` → 404。
+- `app/agents/routes/__init__.py`（39KB 注册表）与 `app/routes/agent_routes.py` 删除。
+- 98 个零引用模块（-28831 行）：41 个 resources、50 余个 services
+  （`conversation_*` 八件套、`config_manager`、`deployment`、`doc_generator`、
+  `prompt_assembly`、`tts_engine` 等）、`models/vector_embedding`。
+- 前端：23 个 agent 路由块、32 个 AI 管理页面（-20355 行）、功能导航 12 个入口、
+  `main.js` 的前端错误自愈上报；`agentsApi` 320 → 96 行、`agents` store 1182 → 142 行。
+- 业务能力一条没丢：通知、审批流编辑器、系统配置、知识库四个页面与 `agents_bp`
+  原样保留（`/api/agents/system-configs`、`/api/agents/notifications/config` 仍 401 需 JWT）。
+
+**没删的，以及为什么**：
+
+- `agent_loop.py` / `agent_service.py` / `agent_service_v2.py` 还活着：`agent_service`
+  被 `llm/service.py`、`session/event_v2.py` 引用；`agent_service_v2` 被 `ptc/` 与
+  `mcp_server_service.py` 引用；`mcp_server_service` 又是 `openmos_mcp_resource.py`
+  的底座（MCP 能力要暴露给外部）。删它们等于拆掉还在用的 LLM / 工具执行链。
+- `agents/models` 28 个模型全部保留：每个都被活的 service 引用（`knowledge_bus`、
+  `notification_tool`、知识提取器、`audit_logger` 等），且 `maintenance_knowledge`
+  963 行、`notification_configs` / `notification_logs` 合计 2090 行都是业务数据。
+- 15 张空 `agent_*` 表**未 DROP**：表在、代码不再写。删表是独立动作，要先有人确认。
+
+**验收怎么对**：
+
+- `grep -r "agent_loop" openmos/backend` → 只剩测试、注释与 `agent_service_v2`
+  的真实调用（即上面「没删的」那条活链），**不是**「一处都没有」。
+- `/api/health` 200、退役路由 404、业务路由 401，均为真机核对。
+- OpenMOS `unit` 档仍有既有基线失败（`openmos_test` 是生产库克隆、测试假设空库，
+  `test_weighing_service` / `test_weight_calculator` 那批），与本刀无关。
+
+**踩过的坑（值得记）**：第一版零引用扫描用字符串匹配，把 `from .engine import`
+这类单级相对导入全判成「零引用」——`rpa/engine.py`、`models/agent_ab_test.py`
+差点被删（它们被各自包的 `__init__.py` 引用）。改成解析相对导入的绝对路径后才可信。
+**「零引用」是扫描器的结论，不是事实**；删之前先问一句「这个包自己会 import 它吗」。
 
 ### Step 5 · deployment 化
 

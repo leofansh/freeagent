@@ -493,6 +493,14 @@
 - **真机落地**：范里 = OpenMOS `users.id=49`（role admin / 部门办公室），飞书 open_id 与 user_id 由用户 2026-12-07 给出；`/link` 在真实库 `~/.freeagent/agent.db` 绑成 1 人 2 张脸，依据写进 `evidence`。
 - **代价照实说**：① 显示名仍空（`/link` 建人不填名字），输出显示「（未填显示名）」；② **消息路径目前只写审计**，还不带 principal 去查业务数据（飞书侧还没有「问一句业务数据」的入口，那条在 Step 4/5 之后）；③ 63 个 OpenMOS 用户里目前只绑了这一个人。
 - **版本**：V1.222 → V1.223；无 schema 变更（仍 38）；命令表 59 → 60 条。
+- **补记（2026-12-07 晚，跨仓文档同步）**：OpenMOS 侧 **Step 4 已落地**
+  （OpenMOS `72d19c876`，已合 `agent-feature`）：`create_agent_blueprint()` 断开
+  （279 个 `/agents/*` Resource 不再注册）、`agents/routes/__init__.py` 与
+  `agent_routes.py` 删除、98 个零引用模块（-28831 行）、前端 32 个 AI 管理页
+  （-20355 行）、`agentsApi` 320→96 行、`agents` store 1182→142 行。
+  **没删的照实写在架构文档 §10 Step 4**：`agent_loop.py` / `agent_service(_v2)` 仍
+  被 LLM 与 MCP 链使用；`agents/models` 28 个模型全保留（活 service 引用 + 有数据）；
+  15 张空 `agent_*` 表未 DROP。**纯文档变更，无 FreeAgent 代码改动、无 schema 变更。**
 
 ## 上一版（V1.222 完成 · 2026-12-07）
 
