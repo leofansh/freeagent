@@ -562,32 +562,48 @@ FreeAgent 通过 HTTP 调 OpenMOS 报表，带 `X-Principal-Id`。
 差点被删（它们被各自包的 `__init__.py` 引用）。改成解析相对导入的绝对路径后才可信。
 **「零引用」是扫描器的结论，不是事实**；删之前先问一句「这个包自己会 import 它吗」。
 
-### Step 5 · deployment 化 · 🚧 第一块已落地（2026-12-07，OpenMOS `9983006c5`）
+### Step 5 · deployment 化 · ✅ 已落地（2026-12-07，OpenMOS `9983006c5` + `30c9ba091`）
 
-把「一家工厂需要什么」收成一份 YAML：`backend/configs/factory.yaml`
+「一家工厂需要什么」收成一份 YAML：`backend/configs/factory.yaml`
 （`OPENMOS_FACTORY_CONFIG` 可指到别的文件），加载器 `backend/app/deployment.py`。
+五项：`factory` / `reports` / `roles` / `models` / `addresses`。
 
-**已经接上线的**：
+**报表清单真的生效**：`report_catalog.for_user` 先按 `reports.enabled` 过滤，再按
+`has_permission` 过滤。`enabled: [cost.standard]` 时连 admin 也只看得到一条。
+配置读不出来时**退回全部** —— 报表整体消失比多几条糟得多（多出来最多 404，
+少掉一整页没人会发现）。
 
-- `reports.enabled` 真的生效 —— `report_catalog.for_user` 先按启用清单过滤，再按
-  `has_permission` 过滤。`enabled: [cost.standard]` 时连 admin 也只看得到一条。
-  配置读不出来时**退回全部**：报表整体消失比多几条糟得多（多出来最多 404，
-  少掉一整页没人会发现）。
-- `factory.code` / `roles` / `models` / `addresses` 有声明与校验：
-  `python -m app.deployment --check` 会报出明文密钥、缺 env、未知报表 code。
-  密钥只接受 `env:变量名` —— 配置文件会被提交、被复制、被发给别人。
-- 真机：`/api/health` 200、`/api/reports/catalog` 200 `total=30`；单元测试 9 条。
+**三块装配，三种力度**（这条分法本身是结论）：
 
-**还没接的（照实说）**：
+- `addresses`：启动时解析进 `app.extensions['openmos']['addresses']`，
+  **不进 `app.config`** —— 里面有数据库密码与内部令牌，而 `app.config` 会被
+  错误页 / debug dump / `print(app.config)` 整份打出来。
+- `roles`：`--plan-roles` 只读打印差异，`--apply-roles` 才写库，幂等；
+  引用不存在的权限 code **整批回滚**。启动时**不写库** —— 启动改权限会让
+  「谁改的」无从追溯。
+- `models`：**只校验不自动建**。没有 api_key 的模型记录看起来能用、调用必失败，
+  症状是「模型管理里明明有一个却调不动」；配模型是配密钥的事，不是建一行记录。
 
-- `roles` 目前只是校验，还没做成「种子脚本按配置建角色」—— 权限仍靠界面/手工；
-- `models` / `addresses` 同理：能声明、还没有启动时按配置装配的代码；
-- 所以「上新第二家厂只写配置、零改代码」目前**只对报表清单成立**，
-  角色、模型、地址仍要人工点一遍。
+**可选地址语法 `env?:NAME`**：这家厂不推飞书，就不该让整份自检失败。
+`env?:` 缺了只提示「可选能力未配置」；必填项（database / internal_token）照报 ——
+可选语法没有放松必填。
 
-**验证「第二家厂」的最小方法**（现在就能做）：复制一份 `configs/factory-b.yaml`，
-`enabled` 只留 `prod.*`，`OPENMOS_FACTORY_CONFIG` 指过去重启，
-`/api/reports/catalog` 就只剩生产报表。
+**一个必须记住的教训**：第一版 factory.yaml 的权限 code 是**编的**
+（`prod:read` / `wo:read` 在库里 0 条），角色名用中文「管理员」也和库里
+`roles.name` 的英文 key 对不上。`--check` 只校验「非空列表」，所以**全绿**。
+真 apply 的后果是给同一件事建第二套角色、绑一堆不存在的权限。
+现在 `--plan-roles` 会报 `[未知权限]`，配置改用真名（admin / workshop_leader /
+operator）真 code（production / quality / maintenance / workorder）。
+**配置项写过来的时候，先对着库点一遍名字。**
+
+**验收怎么对**：`--check` 通过（可选能力列出 FEISHU_APP_ID/SECRET 未配置）、
+`--plan-roles` 三个角色「一致」/「跳过」（admin 全权限由种子数据负责）、
+`--plan-models` 两条已存在、`/api/health` 200、`/api/reports/catalog` 200 `total=30`、
+单元测试 12 条。
+
+**换成第二家厂**：复制 `factory-b.yaml`，改 `factory.code`、按需收窄
+`reports.enabled`、写自己的角色与模型档位，`OPENMOS_FACTORY_CONFIG` 指过去重启 ——
+代码零改动。
 
 ---
 
