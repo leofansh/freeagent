@@ -501,6 +501,25 @@
   **没删的照实写在架构文档 §10 Step 4**：`agent_loop.py` / `agent_service(_v2)` 仍
   被 LLM 与 MCP 链使用；`agents/models` 28 个模型全保留（活 service 引用 + 有数据）；
   15 张空 `agent_*` 表未 DROP。**纯文档变更，无 FreeAgent 代码改动、无 schema 变更。**
+- **补记（2026-12-07 深夜，跨仓 Step 5 收口 + opencode 接线）**：OpenMOS 侧
+  **Step 5 已落地**（`9983006c5` 第一块 + `30c9ba091` 第二块）：`configs/factory.yaml`
+  五项（factory / reports / roles / models / addresses）+ `app/deployment.py`。
+  三块装配三种力度 —— **addresses 进 `app.extensions['openmos']` 不进 `app.config`**
+  （里面有 DB 密码与内部令牌，config 会被错误页/`print` 整份打出）、
+  **roles 只在 `--apply-roles` 时写库**（启动改权限无从追溯）、
+  **models 只校验不自动建**（没 key 的模型记录看起来能用、调用必失败）。
+  可选地址语法 `env?:NAME`：不推飞书的厂不该让整份自检失败，必填项照报。
+  **教训**：第一版 factory.yaml 的权限 code 是编的（`prod:read` 库里 0 条），
+  角色名用中文与库里英文 key 对不上，而 `--check` 只查非空列表所以全绿 ——
+  真 apply 会建第二套角色。现 `--plan-roles` 会报 `[未知权限]`。
+- **FreeAgent 侧新增 `tools/mcp_openmos.py`**（opencode 起 MCP 子进程的入口壳）：
+  从 OpenMOS 的 `backend/.env` 现读令牌，**不把密钥写进 `opencode.jsonc`**；
+  不引入 python-dotenv（这个壳要能在任何装了 Python 的机器上跑）。
+  **格式坑**：opencode v2 是 `mcp.servers.<name>`，写成 `mcp.<name>` 时 JSON
+  合法、不报错，只有 `opencode mcp list` 说 "No MCP servers configured"
+  —— 不生效而不报错。拿不准就 `opencode mcp add <name> --global -- <cmd>`。
+  真机：`openmos connected` + `tools/call quality.dashboard` 返回生产数据。
+  文档见 `docs/三层架构-Engine-Core-Tools.md` §7.6。**无 schema 变更（仍 38）。**
 
 ## 上一版（V1.222 完成 · 2026-12-07）
 
