@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal
 
 if TYPE_CHECKING:  # 仅类型标注用：运行时不需要 services 层（装配在 main 里做）
     from ..services.pending import PendingService
+    from ..services.principal import PrincipalService
 
 from .config import (
     ConfigError,
@@ -205,6 +206,7 @@ class FeishuBridge:
         reporter: StatusReporter | None = None,
         home: "Path | None" = None,
         pending: "PendingService | None" = None,
+        principal: "PrincipalService | None" = None,
         clock: "Callable[[], float] | None" = None,
     ) -> None:
         """
@@ -224,12 +226,18 @@ class FeishuBridge:
 
         ``clock`` 是时效窗口（11.9.2）用的钟，**必须可注入** —— 测试用
         FrozenClock 驱动「消息晚到多久算过期」，真钟一跑测试就没法离线了。
+
+        ``principal`` 是身份表（架构文档 §10 Step 0）。**只用来「认人」，
+        不用来「放行」**：谁能指挥本机仍由 ``channel.is_allowed``（白名单）
+        说了算，两件事不能合成一件 —— 白名单外的人也该在审计里留下
+        「某某来过」，而不是一片空白。不传（离线测试）则不记身份。
         """
         self.channel = channel
         self.sender = sender
         self.config = config
         self.bot_open_id = bot_open_id or None
         self.reporter = reporter
+        self._principal = principal
         self._clock = time.time if clock is None else clock
         #: 状态目录（config.json / 附件落盘都在这下面）。``None`` 时落盘用
         #: ``state_home(None)`` 重新解析，与 ``build_app`` 同一条规则。
@@ -310,6 +318,40 @@ class FeishuBridge:
         except queue.Full:
             dropped = self._get_nowait()
             log.warning("队列满，丢掉最旧的一条：%s", dropped.text[:20] if dropped else "")
+
+    def _note_identity(self, msg: IncomingMessage) -> None:
+        """认人：这张脸是谁。**只记不拦**（见 ``__init__`` 的 ``principal``）。
+
+        为什么写日志而不是存在 msg 上：审计的回答是「谁在什么时候问过什么」，
+        它必须落在一个**事后翻得到**的地方。飞书日志正是那个地方。
+        为什么带 user_id（UUID）而不是只带名字：名字会重、会改；
+        跨通道比对（同一个人在 Web / 飞书 / 业务系统各问一句）靠的就是它。
+
+        未登记**不是错误**，是一句事实 —— 不登记的人照样能过白名单
+        （白名单和身份表是两件事），只是查不到「他是谁」。
+        """
+
+        # 用 getattr 而不是直读 self._principal：这个方法排在 _process 最前面，
+        # 是每条消息的必经之路。认人只是「记一笔」，它不该因为桥是被别的方式
+        # 拼出来的（测试里 __new__ 手工塞字段、将来别的装配路径）就没有属性、
+        # 把整条消息链打断。没注入 principal 就是「不认识人」，与「未登记」同义。
+        principal = getattr(self, "_principal", None)
+        if principal is None or not msg.sender_open_id:
+            return
+        alias = f"feishu:{msg.sender_open_id}"
+        try:
+            user = principal.resolve(alias)
+        except Exception:  # noqa: BLE001 - 认不出人不许拖垮消息处理
+            log.exception("解析发送者身份失败（alias=%s）", alias)
+            return
+        if user is None:
+            log.info("【身份】%s 未登记（不在身份表里）", alias)
+            return
+        faces = ",".join(ln.alias_id for ln in principal.aliases(user.id))
+        log.info(
+            "【身份】%s → %s user_id=%s 脸=[%s]",
+            alias, user.display_name or "(未填显示名)", user.id, faces,
+        )
 
     def _get_nowait(self) -> IncomingMessage | None:
         try:
@@ -870,6 +912,11 @@ class FeishuBridge:
         return "" if problem is None else problem
 
     def _process(self, msg: IncomingMessage) -> None:
+        # 认人先于一切（架构文档 §10 Step 0 的验收：同一人用飞书和业务系统
+        # 各问一句，审计里归到同一个 user_id）。放在最前面而不是白名单之后：
+        # 重投残件、白名单外的人也都该在审计里留下痕迹 —— 否则「这条是谁发的」
+        # 在事后完全无从回答。
+        self._note_identity(msg)
         ## 时效窗口（11.9.2）：晚到太久的一律不算数
         #
         # 去重挡的是「同一把键来两次」，但键**可能双双缺失**（实测发生过），
@@ -3587,6 +3634,9 @@ def main(argv: list[str] | None = None) -> int:
             # 服务实例与同一个库连接 —— 不新建第二个连接，那会绕开 app.lock
             # （同 _card_conn 那条注释的理由）。
             pending=app.pending,
+            # 身份表（架构文档 §10 Step 0）：只用来「认人」写审计，
+            # 「谁能指挥本机」仍是白名单的活。
+            principal=app.principal,
         )
         if bot_open_id is None:
             # 探到了就不起这个线程：没得可重试，白白挂个线程只增加出错面。

@@ -472,10 +472,24 @@ FreeAgent 判断「这是质量问题」→ 调 quality agent（有自己的 pro
 
 顺序本身是结论：**先定身份，再让工具可声明，然后 turn 可恢复，最后才动循环。**
 
-### Step 0 · 定 canonical principal（前置，不许跳）
+### Step 0 · 定 canonical principal（前置，不许跳）· ✅ 已落地（V1.217 / V1.218 / V1.223）
 
 三张表 + 三条规则（§4）。**验收**：一个人用飞书和 OpenMOS 账号各问一句，
 审计里归到同一个 `user_id`。
+
+实际形态：`users` + `user_links`（V1.217）；飞书启动时把白名单登记成「人」
+（V1.218）；**`/link <已有的脸> <要加的脸> <依据>` 把两张脸绑到一起**，
+不带参数列全部人与脸（V1.223）。消息路径上 `FeishuBridge._note_identity`
+每条消息写一行 `【身份】feishu:ou_xxx → 名字 user_id=<uuid> 脸=[...]`；
+`/openmos` 在 `OPENMOS_PRINCIPAL` 没设时回退到身份表里**唯一**那张 mos 脸
+（多个人时不猜 —— 错的 principal 不报错，只是答案是别人权限内的）。
+
+钉在 `tests/test_cli_link.py`（7 条：必填依据 / 不搬脸 / 不猜通道 / 幂等 /
+列全貌）与 `tests/test_identity_wiring.py`（7 条：已登记写名字与 user_id、
+未登记说清且不是 ERROR、没装配不崩、`/openmos` 回退与拒绝猜）。
+
+**代价照实说**：显示名留空（不拿标识冒充名字）；消息路径**只记审计**，
+还不带 principal 去查业务数据（飞书侧暂无可查数的入口）。
 
 ### Step 1 · 抽工具声明 + 报表目录
 

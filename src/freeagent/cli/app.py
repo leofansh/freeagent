@@ -22,6 +22,7 @@ from ..app import App, build_app
 from ..domain import (
     DEFAULT_ROLE_NAME,
     ORIGIN_SELF,
+    ConflictError,
     FreeAgentError,
     NotFoundError,
     STATE_LABELS,
@@ -47,6 +48,7 @@ from ..services.llm import (
     read_intent,
 )
 from ..services.llm.deepseek import DeepSeekProvider
+from ..services.principal import PrincipalService
 from ..services.sorting import DISCLAIMER_MARKER, score_and_sort
 from ..services.weigh import weigh
 from . import parse, render
@@ -169,6 +171,11 @@ _USAGE: dict[str, str] = {
     "/agents": "/agents       有哪些执行器可用、装了没、能不能派（只看不派）",
     # 业务系统边界探针。与 /agents 同一类：只看不派；只读一次目录、不查数据。
     "/openmos": "/openmos     业务系统接通了没有、能查哪些报表（只读一次目录，不查数据）",
+    "/link": (
+        "/link <已有的脸> <要加的脸> <依据>   一个人的几张脸绑到一起\n"
+        "       例：/link feishu:ou_xxx mos:49 飞书 open_id 与 OpenMOS 的 users.id=49 同名\n"
+        "       /link 不带参数 = 列出所有人和他们的脸"
+    ),
     "/ask": "/ask <问题>    问执行器一句（只读：不改文件、不建事务、不问审批；会带上你记下的记忆）",
     "/help": "/help",
     "/quit": "/quit",
@@ -1315,6 +1322,7 @@ class Repl:
             # 业务系统（OpenMOS）的边界探针：接通了没有、能查哪些报表。
             # 与 /agents 同一类：只看不派，且只读一次目录、不查业务数据。
             "/openmos": self._cmd_openmos,
+        "/link": self._cmd_link,
             # 问一句（设计文档 11.10.6）。刻意放在委派**旁边**而不是混进
             # 委派那张表：它不建事务、不落库，混进去会让人以为它能存东西。
             "/ask": self._cmd_ask,
@@ -2220,12 +2228,19 @@ class Repl:
 
         principal = (os.environ.get(PRINCIPAL_ENV) or "").strip()
         if not principal:
+            # 环境变量没设就问身份表：`/link` 已经把「飞书这张脸」和
+            # `mos:49` 绑成同一个人了，没必要再让用户抄一遍工号
+            # —— 抄一遍就是第二个真源，两边一改就漂。
+            principal = self._sole_mos_alias()
+        if not principal:
             # 与 CatalogTools 同一条理由：不带 principal 的查询等于让对面猜
             # 「你是谁」，而猜错的方向永远是少过滤。这里提前说清，省一次往返。
             self._say(
-                f"接了业务系统，但没设 {PRINCIPAL_ENV}：没有它无法判定权限，"
-                "所以不能替你查。设成形如 mos:1 的用户 ID 再试。"
+                f"接了业务系统，但不知道以谁的身份查：{PRINCIPAL_ENV} 没设，"
+                "身份表里也没有唯一的 mos 脸。"
             )
+            self._say(f"  两种治法：设 {PRINCIPAL_ENV}=mos:1 再试；")
+            self._say("  或先 /link feishu:ou_xxx mos:49 <依据> 把两张脸接上。")
             return
 
         try:
@@ -2247,13 +2262,131 @@ class Repl:
             self._say("  这通常意味着 OpenMOS 侧没有登记目录，或这个身份没有任何报表权限。")
             return
 
-        self._say(f"业务系统已连通，以 {principal} 的身份可查 {len(entries)} 张报表：")
+        who = self._who_is(principal)
+        self._say(f"业务系统已连通，以 {principal}{who} 的身份可查 {len(entries)} 张报表：")
         for i, spec in enumerate(entries[:10], 1):
             code = str(spec.get("code") or "?")
             title = str(spec.get("title") or "")
             self._say(f"  {i:2d}. {code:<24} {title}")
         if len(entries) > 10:
             self._say(f"  …… 其余 {len(entries) - 10} 张由引擎在对话里按需查询。")
+
+    def _cmd_link(self, args: list[str]) -> None:
+        """``/link`` —— 一个人的几张脸绑到一起（架构文档 §10 Step 0）。
+
+        只有一句要记住：**同一个人有几张脸，这个事实只能有一处答案。**
+        飞书的 ``ou_xxx``、OpenMOS 的 ``mos:49``、以后还有手机号，说的可能
+        是同一个人；不绑起来，后续每次查业务数据都只能靠猜「你是谁」——
+        而猜错的方向永远是少过滤。
+
+        不带参数 = 列出所有人和他们的脸。**这一步先做，再做绑定**：
+        不先看清楚表里已经有什么，就可能把两张本该分开的脸并成一个人。
+
+        **依据必须由人给，这里不替你编。** ``user_links.evidence`` 是
+        NOT NULL 且服务层拒绝空白 —— 「他们是同一个人」是一个断言，
+        将来要回答「当初凭什么把他们并成一个」只能靠这一句。所以没给
+        依据就拒绝，并给出写法示例，而不是塞一句 "cli" 了事。
+        """
+
+        principal = self.app.principal
+        if principal is None:  # 理论上 build_app 一定装配；显式挡住而不是 AttributeError
+            self._say("身份表没装配，这条命令用不了。")
+            return
+
+        argv = [a for a in args if a.strip()]
+        if not argv:
+            self._say_identity_roster(principal)
+            return
+        if len(argv) < 3:
+            self._say("用法：/link <已有的脸> <要加的脸> <依据>")
+            self._say("  /link feishu:ou_xxx mos:49 飞书 open_id 与 OpenMOS 的 users.id=49 同名")
+            self._say("  /link            列出所有人和他们的脸")
+            return
+
+        alias_a, alias_b = argv[0], argv[1]
+        evidence = " ".join(argv[2:]).strip()
+        try:
+            # 第一张脸不存在就建人 —— 与白名单建人的口径一致（显示名留空，
+            # 不拿标识冒充名字）。已存在则原样返回，后续 link 挂第二张。
+            user, created = principal.ensure(
+                alias_a, evidence=f"手工登记（/link）：{evidence}"
+            )
+            if created:
+                self._say(f"{alias_a} 表里没有，先为他建了人（显示名暂空）。")
+            was_there = any(
+                ln.alias_id == alias_b for ln in principal.aliases(user.id)
+            )
+            principal.link(user.id, alias_b, evidence=evidence, linked_by="cli:/link")
+        except ConflictError as exc:
+            # 不静默搬 —— 自动合并会把两个人混成一个，而混错之后查询照常
+            # 返回、答案是别人的，没有任何症状（模块文档「为什么不自动合并」）。
+            self._say(f"绑不了：{exc}")
+            self._say("  确认是同一个人的话，先看 /link 里现在挂在谁名下，再决定合不合。")
+            return
+        except (ValidationError, NotFoundError, FreeAgentError) as exc:
+            self._say(f"没绑成：{exc}")
+            if isinstance(exc, ValidationError) and "kind:value" in str(exc):
+                self._say("  两张脸都要带通道前缀：feishu:ou_xxx / mos:49 / phone:138xxxx")
+            return
+
+        if was_there:
+            self._say(f"{alias_b} 本来就在他名下，没有重复添加。")
+        else:
+            self._say("已绑成同一个人：")
+        for ln in principal.aliases(user.id):
+            mark = "（主标识）" if ln.alias_id == user.primary_alias else ""
+            self._say(f"  · {ln.alias_id}{mark}")
+        self._say(f"依据：{evidence}")
+        self._say("要拆开可以让我 unlink；两个人被并错要分开，得先看当初的依据。")
+
+    def _who_is(self, alias: str) -> str:
+        """把 ``mos:49`` 翻成「（范里）」。没登记就返回空串 —— **不编名字**。
+
+        输出里带上名字，Step 0 的验收才**看得见**：同一个人用飞书问一句、
+        用这个命令问一句，两处显示的是同一个名字。
+        """
+
+        try:
+            user = self.app.principal.resolve(alias)
+        except Exception:  # noqa: BLE001 - 认不出人只是少一段注解
+            return ""
+        if user is None or not user.display_name:
+            return ""
+        return f"（{user.display_name}）"
+
+    def _sole_mos_alias(self) -> str:
+        """身份表里**唯一**那张 mos 脸；没有或有多个都返回空串。
+
+        为什么「唯一」才算：多个人时替谁查都不对，而错的 principal 不会
+        报错 —— 对面照常返回数据，只是答案是别人权限范围内的。这种错
+        没有任何症状，所以宁可拒绝也不猜。
+        """
+
+        holders: list[str] = []
+        for user in self.app.principal.everyone():
+            for link in self.app.principal.aliases(user.id):
+                if link.kind == "mos":
+                    holders.append(link.alias_id)
+        return holders[0] if len(holders) == 1 else ""
+
+    def _say_identity_roster(self, principal: PrincipalService) -> None:
+        """``/link`` 的只读面：谁在表里、各自有哪几张脸。"""
+
+        everyone = principal.everyone()
+        if not everyone:
+            self._say("身份表还是空的。")
+            self._say("  飞书桥接启动时会把白名单里的 open_id 登记成「人」；")
+            self._say("  也可以现在就用 /link 建第一个：")
+            self._say("  /link feishu:ou_xxx mos:49 依据写在这里")
+            return
+        total = sum(len(principal.aliases(u.id)) for u in everyone)
+        self._say(f"共 {len(everyone)} 个人、{total} 张脸：")
+        for u in everyone:
+            name = u.display_name or "（未填显示名）"
+            self._say(f"  {name}  [{u.kind}]")
+            for ln in principal.aliases(u.id):
+                mark = "（主）" if ln.alias_id == u.primary_alias else ""
+                self._say(f"    · {ln.alias_id}{mark}")
 
     def _cmd_ask(self, args: list[str]) -> None:
         """``/ask [hermes] <问题>`` —— 把一句话交给执行器，把答复拿回来（设计文档 11.10.6）。
