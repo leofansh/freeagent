@@ -630,3 +630,58 @@ class TestRefusals:
     def test_view_of_an_unknown_turn_is_none(self) -> None:
         svc, _ = _service([])
         assert svc.view("t999") is None
+
+
+def _slow_script(delay: float):
+    """一段「会在中间卡住」的事件脚本，用来撑开「关浏览器」的时间窗。
+
+    ``ScriptedHost.events`` 是 ``iter(self.script)`` —— 传一个 generator 进去，
+    它就是带 sleep 的流。**不改成线程池或 mock 计时**：那会把「后台真的在跑」
+    换成「假装的」，而这正是本组测试唯一要证明的事。
+    """
+
+    def gen():
+        yield ("message.part.delta", {"delta": "第一段"})
+        time.sleep(delay)
+        yield ("tool", {"tool": "read"})
+        time.sleep(delay)
+        yield ("session.idle", {})
+
+    return gen()
+
+
+class TestStep2TurnSurvivesDroppedClient:
+    """Step 2 验收（架构文档 §10 / V1.222 补钉）。
+
+    文档原话两条：「``POST`` 开一轮立刻返回 ``turn_id``」与
+    「关掉浏览器，turn 仍在跑；重开能拉到完整事件」。
+
+    这里在服务层钉第一条：**``start()`` 不许等执行**。
+    「关掉浏览器」在服务层就等于「不再持有任何引用」—— 与其假装关一个
+    HTTP 客户端，不如直接丢掉 view、一段时间不碰它，再从 service 重新拉
+    一个全新的 view。两次拿到的是同一条 ``turn_id`` 的同一个现场。
+    """
+
+    def test_start_returns_before_execution_finishes(self) -> None:
+        svc, _ = _service(_slow_script(0.6))
+        t0 = time.monotonic()
+        view = svc.start(text="跑吧", directory="D:\\p")
+        elapsed = time.monotonic() - t0
+        # 0.5s 是给机器抖动留的余量；脚本本身要卡 1.2s，所以杀不出假阴性。
+        assert elapsed < 0.5, f"start 应当立刻返回，实际等了 {elapsed:.2f}s"
+        assert view.status == turn_mod.RUNNING
+
+    def test_reopening_after_the_browser_is_gone_sees_the_full_stream(self) -> None:
+        svc, _ = _service(_slow_script(0.4))
+        tid = svc.start(text="跑吧", directory="D:\\p").turn_id
+
+        # 「关掉浏览器」：丢掉引用、期间一下都不碰 service。
+        time.sleep(1.2)
+        reopened = svc.view(tid)
+
+        assert reopened is not None, "重开拿不到这一轮 = 现场只存在于请求里"
+        assert reopened.status == turn_mod.DONE
+        # 完整事件都在：正文两段、工具一次都没丢。
+        assert reopened.text == "第一段"
+        assert reopened.tools == ("read",)
+        assert reopened.ok is True

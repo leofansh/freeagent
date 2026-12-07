@@ -488,6 +488,7 @@
 - **实测（生产数据）**：admin 目录 30 条 / 车间主任 22 / 操作工 17；`cost.standard` 对无权限者 403；目录外 `/api/users` 仍 401。测试用真 `ThreadingHTTPServer` 当假 OpenMOS，从 `build_app` 出来的 client 经 `CatalogTools` 读到条目，并核对两个头真的发出去了。
 - **代价照实说**：① `cost.standard` 在真实数据上 500（`PROD261031001` 的 BOM 递归爆栈），OpenMOS 业务侧既有缺陷，**未修**，目录里也还没给它写 gaps；② `OPENMOS_INTERNAL_TOKEN` 现写在 OpenMOS 的 `backend/.env`（已 gitignore），跨机前要换签名（§13.2）；③ opencode 的 mcp 段接线仍未做。
 - **一个被证伪的怀疑（值得记）**：OpenMOS 的 `unit` 全量在「重建测试库后的首次跑」有 100+ 条失败。曾以为是本刀引入的，做基线对照（`git stash` + 重建库 + 同一条命令）—— **基线同样 100+ 条**。根因：测试假设空库，而 `openmos_test` 是生产库克隆（63 用户 / 264 表 / 145605 条审计），且 `conftest` 的 `app` fixture 是 **session 级**、`g` 全程共享。**官方入口是 `backend/tests/test_tools.py affected|all`，不是裸 `pytest`。**
+- **Step 2 的结论（不新增代码，只钉住）**：§10 Step 2 的两条验收「`POST` 立刻返回 `turn_id`」与「关掉浏览器仍在跑、重开能拉完整事件」，**现有代码（V1.114/V1.115）已满足** —— 实际端点是 `POST /api/agent/start`（不是 `/api/turns`），`AgentTurnService.start()` 立即返回、执行在后台线程。新增 `tests/test_agent_turn.py::TestStep2TurnSurvivesDroppedClient` 两条把它钉住（0.6s 慢脚本下 `start()` 0.5s 内返回；丢掉引用 1.2s 后再 `view()` 拿到 `DONE` + 正文 + 工具）。**差别照实说**：进度是轮询快照不是 SSE 增量帧；进行中的轮次在**进程重启后**不可恢复（已结束的从 `workbench_turns` 读回）。
 - **版本**：V1.221 → V1.222；无 schema 变更（仍 38）；新增 `tests/test_openmos_wiring.py`。
 
 ## 上一版（V1.221 完成 · 2026-12-07）

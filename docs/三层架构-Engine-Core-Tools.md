@@ -482,10 +482,23 @@ FreeAgent 判断「这是质量问题」→ 调 quality agent（有自己的 pro
 工具逐个写成声明，执行体仍走现有路径；30 个报表已登记成目录。
 **验收**：工具清单能从声明生成，且与实际可调用的工具集合完全一致（测试逐字对账）。
 
-### Step 2 · turn 落库 + 事件流
+### Step 2 · turn 落库 + 事件流 · ✅ 已落地（V1.114 / V1.115；V1.222 补钉验收）
 
-`POST /api/turns` 立刻返回 `turn_id`；执行仍在现进程内，但每步写事件。
+实际形态是 `POST /api/agent/start`（**不是** `/api/turns`）：`AgentTurnService.start()`
+**立即返回** `view.turn_id`，执行在后台线程。前端丢掉连接不影响它；
+重开用 `GET /api/agent/turn?id=` 拉回同一个现场，`GET /api/agent/turns`
+列最近的活（列表不带正文）。
+
 **验收**：关掉浏览器，turn 仍在跑；重开能拉到完整事件。
+
+钉在 `tests/test_agent_turn.py::TestStep2TurnSurvivesDroppedClient` 两条：
+① 0.6s 的慢脚本下 `start()` 必须在 0.5s 内返回；② 丢掉引用、1.2s 不碰
+service，再 `view()` 仍拿到 `DONE` + 正文 + 工具清单。
+
+**剩下的差别照实说**：进度是**轮询快照**（`view`），不是 SSE 增量帧 ——
+功能等价（看得到进度），代价是空转请求；「每步写事件」落的是内存里的
+步骤投影，收口时才落库 `steps_json`，所以**进程重启后**进行中的轮次不可
+恢复（已结束的从 `workbench_turns` 读回，那是「最近的活」）。
 
 ### Step 3 · 接通 REST 边界
 
