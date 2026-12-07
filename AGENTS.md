@@ -520,6 +520,17 @@
   —— 不生效而不报错。拿不准就 `opencode mcp add <name> --global -- <cmd>`。
   真机：`openmos connected` + `tools/call quality.dashboard` 返回生产数据。
   文档见 `docs/三层架构-Engine-Core-Tools.md` §7.6。**无 schema 变更（仍 38）。**
+- **补记（2026-12-08 凌晨，修 `cost.standard` 500）**：OpenMOS `363236b9`。
+  根因是 `standard_material_cost` 沿 BOM 递归**没有环检测**，而数据里真有环：
+  `3365→3348→3365`、`3364→3345→3364`，牵涉 6 个「415 单料头」产品。
+  **三种错法比较后选了第四种**：继续递归（整条报表 500）/ 遇环当 0 悄悄算完
+  （「这个产品成本偏低」，看起来完全正常）/ 把截断值写进 memo（跨产品污染，
+  下一个产品再也看不到环）—— 都不行。修法是路径栈 + 环收集，
+  **发现环的子树不写 memo**、有环时 `material_priced=False`、
+  summary 给 `bom_cycle_count` 且**均值排除有环产品**。
+  真机：200、36 产品 / 23 条全定价 / 6 条有环。**数据本身未改**——环是业务判断
+  （父子关系录入反了），报表现在把环路径摆出来给人改。
+  测试 `test_cost_calculator.py` 9 → 13 条，其中「环不写 memo」第一版是红的。
 
 ## 上一版（V1.222 完成 · 2026-12-07）
 
@@ -531,7 +542,7 @@
 - **FreeAgent 侧 `App.openmos`**：判据只有一条 —— 两个环境变量**都没设**才是「这个部署没接业务系统」（`None`，不抛）；**只设一个必须抛**。半个客户端会发无鉴权请求，对面默认可能放行，那就把「没配好」变成「没防护」，两边都没有症状。所以 `_build_openmos_client` **刻意不写 try/except**。
 - **新命令 `/openmos`**：接通了没有、当前身份能看哪些报表。**只读一次目录、不查任何业务数据**；目录读取复用 `CatalogTools`（与 MCP 工具同一份逻辑 —— 各写一份的漂移症状是「对话里查得到、`/openmos` 却说没有」）。命令表 58 → 59 条，设计文档 12.4 已同步。
 - **实测（生产数据）**：admin 目录 30 条 / 车间主任 22 / 操作工 17；`cost.standard` 对无权限者 403；目录外 `/api/users` 仍 401。测试用真 `ThreadingHTTPServer` 当假 OpenMOS，从 `build_app` 出来的 client 经 `CatalogTools` 读到条目，并核对两个头真的发出去了。
-- **代价照实说**：① `cost.standard` 在真实数据上 500（`PROD261031001` 的 BOM 递归爆栈），OpenMOS 业务侧既有缺陷，**未修**，目录里也还没给它写 gaps；② `OPENMOS_INTERNAL_TOKEN` 现写在 OpenMOS 的 `backend/.env`（已 gitignore），跨机前要换签名（§13.2）；③ opencode 的 mcp 段接线仍未做。
+- **代价照实说**：① ~~`cost.standard` 在真实数据上 500（`PROD261031001` 的 BOM 递归爆栈）~~ **2026-12-08 已修，见本条末尾**；② `OPENMOS_INTERNAL_TOKEN` 现写在 OpenMOS 的 `backend/.env`（已 gitignore），跨机前要换签名（§13.2）；③ ~~opencode 的 mcp 段接线仍未做~~ 已接（`30c9ba091` 之后，见下方补记）。
 - **一个被证伪的怀疑（值得记）**：OpenMOS 的 `unit` 全量在「重建测试库后的首次跑」有 100+ 条失败。曾以为是本刀引入的，做基线对照（`git stash` + 重建库 + 同一条命令）—— **基线同样 100+ 条**。根因：测试假设空库，而 `openmos_test` 是生产库克隆（63 用户 / 264 表 / 145605 条审计），且 `conftest` 的 `app` fixture 是 **session 级**、`g` 全程共享。**官方入口是 `backend/tests/test_tools.py affected|all`，不是裸 `pytest`。**
 - **Step 2 的结论（不新增代码，只钉住）**：§10 Step 2 的两条验收「`POST` 立刻返回 `turn_id`」与「关掉浏览器仍在跑、重开能拉完整事件」，**现有代码（V1.114/V1.115）已满足** —— 实际端点是 `POST /api/agent/start`（不是 `/api/turns`），`AgentTurnService.start()` 立即返回、执行在后台线程。新增 `tests/test_agent_turn.py::TestStep2TurnSurvivesDroppedClient` 两条把它钉住（0.6s 慢脚本下 `start()` 0.5s 内返回；丢掉引用 1.2s 后再 `view()` 拿到 `DONE` + 正文 + 工具）。**差别照实说**：进度是轮询快照不是 SSE 增量帧；进行中的轮次在**进程重启后**不可恢复（已结束的从 `workbench_turns` 读回）。
 - **版本**：V1.221 → V1.222；无 schema 变更（仍 38）；新增 `tests/test_openmos_wiring.py`。
