@@ -27,7 +27,11 @@
 - 提交信息格式：不用管——本仓由用户手动提交，agent 不主动 commit
   （用户明确要求时代劳，如 2026-10-21 的 V1.43–V1.50 一次提交）。
 - 文档版本号纪律：设计文档头部「本次变更（V1.x）」记录最新变更，
-  当前最新是 **V1.220**（**声明层接上传输层：OpenMOS 的报表目录变成一个 `query_report` 工具** ——
+  当前最新是 **V1.221**（**改一行代码不用重启：一个盯 `src/freeagent/**/*.py` 的 dev_server** ——
+  新增 `tools/dev_server.py`（外部 supervisor：父进程一行应用代码都不 import、`CTRL_BREAK` 优雅停、
+  **重启窗口不重扫基线**、Windows 上不设 `SO_REUSEADDR`）；顺带修了 `web/serve.py` 不认 SIGBREAK 的
+  产品缺口 —— 用户按 Ctrl+Break 关 Web 会留下孤儿引擎进程。无 schema 变更，仍 38）。
+  上一版 **V1.220**（**声明层接上传输层：OpenMOS 的报表目录变成一个 `query_report` 工具** ——
   新增 `services/openmos_mcp.py`（零依赖 MCP stdio）。`tools/list` 的 `report_code.enum`
   **现拉** OpenMOS 的 `GET /api/reports/catalog`，本文件不写死任何报表（写死就是第二真源，
   漂移的表现是「工具在、调用却 404」）。三条拒绝回给模型（`isError:true`，不是 JSON-RPC
@@ -468,7 +472,21 @@
   它们**不进测试、不会报红**，只能靠 `grep -rn $'\ufffd'` 找出来。改文件时
   顺手扫一遍，别让新的进来。
 
-## 当前进行中的工作（V1.220 完成 · 2026-12-07）
+## 当前进行中的工作（V1.221 完成 · 2026-12-07）
+
+**改一行代码不用重启：一个盯源码的开发服务器（无 schema 变更，仍 38，新增 `tools/dev_server.py`）。**
+
+- **它是什么**：`python tools/dev_server.py` 起 Web UI 后盯 `src/freeagent/**/*.py` 的 mtime，保存了就停掉重起。外部 supervisor 模式：父进程**一行 `freeagent` 都不 import**，只认路径与进程号。理由是 `build_app()` 会起引擎监督与到点提醒 —— 父进程也 import 就是起两份，症状不是刷屏，是**同一条提醒推两次**。
+- **停止不能直接 `terminate()`**：Windows 的 `terminate()` 是 `TerminateProcess`，**Python 不执行 finally**，而 `serve()` 的 finally 里是 `app.close()`（它管着 opencode 引擎）。硬杀一次留一个孤儿。所以先发 `CTRL_BREAK_EVENT` → `KeyboardInterrupt` → finally，10 秒不退才 `taskkill /F /T`。
+- **顺带修的产品缺口（本刀最实在的一处）**：Windows 上 `CTRL_BREAK` 走 **SIGBREAK**，CPython **默认不给它装 handler** → 直接终止。于是「用户按 Ctrl+Break 关 Web」也会留孤儿 opencode。实测：外部发 `CTRL_BREAK` 退出码 `0xC000013A`、日志里没有 `finally` 该打的那行。修完重验：退出码 0、残留进程 0、pid 文件自动删、子进程自己打印了 `已停止。`（证明走的是 `except KeyboardInterrupt` 而不是被强杀）。
+- **重启窗口里不重扫基线**：那 10 秒里人很可能又保存一次；在重启末尾重扫快照，那次保存就永远进不了 `changed_since` —— 不重启、不报错，人以为改了，跑的还是旧的。
+- **测试抓到的真 bug**：Windows 的 `SO_REUSEADDR` 允许 bind **已被监听**的端口 → 「被占用」误判成「空闲」→ 旧进程没死就 spawn 新的 → 绑不上、秒退 → 当崩溃又拉起 → 死循环。改法：Windows 上不设（Linux 仍要设，否则 TIME_WAIT 白等 15 秒）。
+- **报错分两类**：`占用`（关旧进程 / 换端口）与 `不能确定`（保留端口 / 权限，只能换端口）。实测 8771 的 bind 报 10048、connect 却说空闲 —— **判据不一致时以 bind 为准**，因为子进程真正要做的是 bind。
+- **测试**：`tests/test_dev_server.py` 31 条。只测判据不测「真能重启」（那测出来的是本机端口与 Windows 信号语义，搬 CI 就是随机红）。
+- **代价照实说**：① **只重启 Web** —— 飞书桥接是另一个进程，改 `feishu/` 下的代码管不到（检测到打一行提醒，但不替你重启）；② 重启**掐断正在跑的会话**；③ 每次都走一遍 `serve()`，`daily_backup` 跑一次（当日幂等）。
+- **版本**：V1.220 → V1.221；无 schema 变更（仍 38）；新增 `tools/dev_server.py`（`tools/` 不在 §12.2 登记范围）、`tests/test_dev_server.py`；`.gitignore` 加 `.dev_server.pid`。
+
+## 上一版（V1.220 完成 · 2026-12-07）
 
 **声明层接上传输层：OpenMOS 的报表目录变成一个 `query_report` 工具（无 schema 变更，仍 38，新增 `services/openmos_mcp.py`）。**
 

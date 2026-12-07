@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 
 from ..app import build_app
 from .server import DEFAULT_HOST, DEFAULT_PORT, create_server
 
 __all__ = ["serve"]
+
+
+def _interrupt(signum: int, frame: object) -> None:
+    """把 SIGBREAK 变成 ``KeyboardInterrupt``。注册处的注释说明了为什么需要它。"""
+    raise KeyboardInterrupt
 
 
 def serve(
@@ -46,6 +52,17 @@ def serve(
             webbrowser.open(url)
         except Exception:  # noqa: BLE001 - 打不开浏览器不是致命错误
             pass
+    # Windows 上 Ctrl+Break 触发的是 SIGBREAK，而 **CPython 默认不给它装
+    # handler** —— 结果是 ``TerminateProcess``：``finally`` 不跑、
+    # ``app.close()`` 不执行，它管着的引擎子进程变成孤儿（关一次留一个，
+    # 而且下一个进程还在往同一个库写）。开发服务器 ``tools/dev_server.py``
+    # 正是靠发 CTRL_BREAK 让本函数退出的，所以这条不是锦上添花 ——
+    # 没有它，重启十次就积十个 opencode。
+    if hasattr(signal, "SIGBREAK"):
+        try:
+            signal.signal(signal.SIGBREAK, _interrupt)
+        except (ValueError, OSError):
+            pass  # 非主线程 / 受限环境（如被嵌入宿主）：退化回原来的行为
     try:
         server.serve_forever()
     except KeyboardInterrupt:  # pragma: no cover

@@ -58,3 +58,7 @@ tests/manual/sse_capture.jsonl
 # 桌面打包下载的 embeddable Python 缓存（zip + .part 分片，几十 MB 二进制），
 # 每次构建重新下载即可，不是项目内容。
 tools/pack/.cache/
+
+# 开发服务器留下的子进程 PID。正常退出会自己删掉；还在就说明上次被
+# taskkill /F 硬杀过 —— 里面的 PID 是清理孤儿的唯一线索，所以别丢。
+.dev_server.pid
