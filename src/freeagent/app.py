@@ -5,6 +5,7 @@ CLI 与测试都从这里取依赖，保证两边行为一致。
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -153,6 +154,14 @@ class App:
     #: 身份表（V1.217 / schema v38）：一个人有几张脸，只有这一处答案。
     #: 写入口只有 ``services.principal.PrincipalService`` 一处；端点只做参数清洗。
     principal: Any = None
+    #: 与 OpenMOS 的 REST 边界（架构文档 §5.1 / §8）。**不配就是 None** ——
+    #: 「这个部署没接业务系统」是正常状态，不是错误，不该让 ``build_app`` 抛。
+    #:
+    #: 但**配了一半（只给 URL 或只给 token）必须抛**：半个客户端会发出无鉴权
+    #: 请求，而对面的默认行为可能是放行 —— 那等于把「没配好」变成「没防护」，
+    #: 两边都看不出来（见 ``services.openmos`` 模块文档）。判据在
+    #: :func:`_build_openmos_client` 里，只有一处。
+    openmos: Any = None
 
     @property
     def llm_name(self) -> str:
@@ -189,6 +198,31 @@ class App:
             self.engine = None
             self.agent_turns = None
         self.conn.close()
+
+
+def _build_openmos_client() -> Any:
+    """按环境变量装配 OpenMOS 客户端。**两个都没设才返回 None。**
+
+    「没配」与「配错」必须分开：
+
+    - 两个都没设 —— 这个部署没接业务系统，正常。返回 ``None``，调用方按
+      「没有这个能力」回答，而不是抛。
+    - **只设了一个 —— 配置错了，必须抛。** 半个客户端会发出无鉴权请求，
+      而对面的默认行为可能是放行；那就把「没配好」变成了「没防护」，
+      而两边都没有症状。所以这里**不写 try/except**：吞掉
+      ``from_env`` 的异常，正好就是让「配了一半」静默降级成「没配」。
+
+    判据只在这里。别处再判一次「环境变量齐不齐」，就是第二份真源
+    （``BASE_URL_ENV`` / ``TOKEN_ENV`` 的名字只在 ``services.openmos`` 里）。
+    """
+    from .services import openmos as _openmos
+
+    base = (os.environ.get(_openmos.BASE_URL_ENV) or "").strip()
+    token = (os.environ.get(_openmos.TOKEN_ENV) or "").strip()
+    if not base and not token:
+        return None
+    cfg = _openmos.OpenMosConfig.from_env()
+    return _openmos.OpenMosClient(cfg.base_url, cfg.token, timeout_s=cfg.timeout_s)
 
 
 def build_vision_provider(config: Config | None) -> VisionProvider | None:
@@ -468,6 +502,7 @@ def build_app(
         chat_session_repo=chat_session_repo,
         learning=learning_service,
         principal=principal_service,
+        openmos=_build_openmos_client(),
         energy_windows=energy_windows,
         quiet_hours=quiet_hours,
         config=the_config,

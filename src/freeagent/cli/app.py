@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -166,6 +167,8 @@ _USAGE: dict[str, str] = {
     ),
     # 用法文本的值**必须以命令名开头**（test_doc_contract 会查）。
     "/agents": "/agents       有哪些执行器可用、装了没、能不能派（只看不派）",
+    # 业务系统边界探针。与 /agents 同一类：只看不派；只读一次目录、不查数据。
+    "/openmos": "/openmos     业务系统接通了没有、能查哪些报表（只读一次目录，不查数据）",
     "/ask": "/ask <问题>    问执行器一句（只读：不改文件、不建事务、不问审批；会带上你记下的记忆）",
     "/help": "/help",
     "/quit": "/quit",
@@ -1309,6 +1312,9 @@ class Repl:
             "/llm": self._cmd_llm,
             # 能力探针（设计文档 11.10.2）。只看不派 —— 见 _cmd_agents。
             "/agents": self._cmd_agents,
+            # 业务系统（OpenMOS）的边界探针：接通了没有、能查哪些报表。
+            # 与 /agents 同一类：只看不派，且只读一次目录、不查业务数据。
+            "/openmos": self._cmd_openmos,
             # 问一句（设计文档 11.10.6）。刻意放在委派**旁边**而不是混进
             # 委派那张表：它不建事务、不落库，混进去会让人以为它能存东西。
             "/ask": self._cmd_ask,
@@ -2188,6 +2194,66 @@ class Repl:
         from ..services.executor_probe import probe_all, render_probes
 
         self._say(render_probes(probe_all()))
+
+    def _cmd_openmos(self, args: list[str]) -> None:
+        """``/openmos`` —— 业务系统接通了没有、能查哪些报表（架构文档 §5.1 / §8）。
+
+        **只读一次目录，不查任何业务数据。** 这条命令回答的是「这条边界通不通」，
+        而查数要带 principal、要花对面一次 SQL。拿它当健康检查，比拿一张真报表
+        当探针便宜，也不会在对面留一条无意义的查询记录。
+
+        目录的读法**复用** :class:`services.openmos_mcp.CatalogTools` ——
+        MCP 工具与这里必须是同一份读取逻辑。各写一份的漂移症状是
+        「对话里查得到、``/openmos`` 却说没有」。
+
+        没接（两个环境变量都没设）时**说清这是正常的**，不报错 ——
+        否则每次敲 ``/openmos`` 都像出了故障。
+        """
+        client = self.app.openmos
+        if client is None:
+            self._say("这个部署没接业务系统（OpenMOS）：OPENMOS_BASE_URL 与")
+            self._say("OPENMOS_TOKEN 都没设。这不是故障 —— 接上之后这里会列报表。")
+            return
+
+        from ..services.openmos import OpenMosError
+        from ..services.openmos_mcp import PRINCIPAL_ENV, CatalogTools
+
+        principal = (os.environ.get(PRINCIPAL_ENV) or "").strip()
+        if not principal:
+            # 与 CatalogTools 同一条理由：不带 principal 的查询等于让对面猜
+            # 「你是谁」，而猜错的方向永远是少过滤。这里提前说清，省一次往返。
+            self._say(
+                f"接了业务系统，但没设 {PRINCIPAL_ENV}：没有它无法判定权限，"
+                "所以不能替你查。设成形如 mos:1 的用户 ID 再试。"
+            )
+            return
+
+        try:
+            entries = CatalogTools(client, principal).entries()
+        except (OpenMosError, ValidationError) as exc:
+            self._say(f"连不上业务系统：{exc}")
+            status = getattr(exc, "status", None)
+            if status in (401, 403):
+                self._say("  401/403 多半是 OPENMOS_TOKEN 与 OpenMOS 的")
+                self._say("  X-Internal-Token 不一致，或该 principal 无权看目录。")
+            else:
+                self._say("  检查 OpenMOS 起没起、OPENMOS_BASE_URL 对不对。")
+            return
+
+        if not entries:
+            # 空目录不是「连通了」——它更可能是对面没登记任何报表，
+            # 或这次 principal 看不到任何一张。两种都要人去看。
+            self._say(f"连通了，但以 {principal} 的身份看到 0 张报表。")
+            self._say("  这通常意味着 OpenMOS 侧没有登记目录，或这个身份没有任何报表权限。")
+            return
+
+        self._say(f"业务系统已连通，以 {principal} 的身份可查 {len(entries)} 张报表：")
+        for i, spec in enumerate(entries[:10], 1):
+            code = str(spec.get("code") or "?")
+            title = str(spec.get("title") or "")
+            self._say(f"  {i:2d}. {code:<24} {title}")
+        if len(entries) > 10:
+            self._say(f"  …… 其余 {len(entries) - 10} 张由引擎在对话里按需查询。")
 
     def _cmd_ask(self, args: list[str]) -> None:
         """``/ask [hermes] <问题>`` —— 把一句话交给执行器，把答复拿回来（设计文档 11.10.6）。

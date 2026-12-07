@@ -27,7 +27,11 @@
 - 提交信息格式：不用管——本仓由用户手动提交，agent 不主动 commit
   （用户明确要求时代劳，如 2026-10-21 的 V1.43–V1.50 一次提交）。
 - 文档版本号纪律：设计文档头部「本次变更（V1.x）」记录最新变更，
-  当前最新是 **V1.221**（**改一行代码不用重启：一个盯 `src/freeagent/**/*.py` 的 dev_server** ——
+  当前最新是 **V1.222**（**Step 3 收口：内部令牌只放行报表目录声明过的路径**（OpenMOS `0a48b7cee`），
+  FreeAgent 侧装配 `App.openmos` + 新命令 `/openmos`（只读一次目录、不查数据）；
+  「两个环境变量都没设 = 不接，只设一个 = 抛」写在 `_build_openmos_client` 一处。
+  无 schema 变更，仍 38；新增 `tests/test_openmos_wiring.py`）。
+  上一版 **V1.221**（**改一行代码不用重启：一个盯 `src/freeagent/**/*.py` 的 dev_server** ——
   新增 `tools/dev_server.py`（外部 supervisor：父进程一行应用代码都不 import、`CTRL_BREAK` 优雅停、
   **重启窗口不重扫基线**、Windows 上不设 `SO_REUSEADDR`）；顺带修了 `web/serve.py` 不认 SIGBREAK 的
   产品缺口 —— 用户按 Ctrl+Break 关 Web 会留下孤儿引擎进程。无 schema 变更，仍 38）。
@@ -472,7 +476,21 @@
   它们**不进测试、不会报红**，只能靠 `grep -rn $'\ufffd'` 找出来。改文件时
   顺手扫一遍，别让新的进来。
 
-## 当前进行中的工作（V1.221 完成 · 2026-12-07）
+## 当前进行中的工作（V1.222 完成 · 2026-12-07）
+
+**Step 3 收口：声明层就是内部通道的边界，且 FreeAgent 真的调得通（无 schema 变更，仍 38，新增 `tests/test_openmos_wiring.py`）。**
+
+- **OpenMOS 侧（提交 `0a48b7cee`）**：内部令牌只放行 `report_catalog.is_declared(path)` 为真的路径。此前只有 `report_catalog` 一个 Resource 认 `X-Internal-Token`，其余 29 条报表仍是裸 `@jwt_required()` —— **「AI 查报表」这条路实际没通**。不在名单里的接口静默退回 JWT，与加装饰器之前完全一样。
+- **三个被否掉的方向**：不是「全接口都接受内部令牌」（那把共享密钥变成整个后端的万能钥匙，§5.1 要的是**窄**通道）；不是「三十个 Resource 各加一处装饰器」（漏一个的症状是「AI 偶尔查不到数」，没人会想到是漏改）；名单只有一份，**加报表就必须同时登记目录** —— 这两个动作本来就该绑在一起。
+- **`get_current_user()` 必须最先生效地认内部用户**：内部通道下根本没有 JWT，`get_jwt()` 抛 `RuntimeError` 被 catch 成 None —— 「身份已经认出来了，却又被当成匿名」，表现是 Resource 内部一取当前用户就 500。常量 `INTERNAL_USER_G_KEY` 只定义一处（`resources/base.py`），`internal_auth` 从它导入。
+- **FreeAgent 侧 `App.openmos`**：判据只有一条 —— 两个环境变量**都没设**才是「这个部署没接业务系统」（`None`，不抛）；**只设一个必须抛**。半个客户端会发无鉴权请求，对面默认可能放行，那就把「没配好」变成「没防护」，两边都没有症状。所以 `_build_openmos_client` **刻意不写 try/except**。
+- **新命令 `/openmos`**：接通了没有、当前身份能看哪些报表。**只读一次目录、不查任何业务数据**；目录读取复用 `CatalogTools`（与 MCP 工具同一份逻辑 —— 各写一份的漂移症状是「对话里查得到、`/openmos` 却说没有」）。命令表 58 → 59 条，设计文档 12.4 已同步。
+- **实测（生产数据）**：admin 目录 30 条 / 车间主任 22 / 操作工 17；`cost.standard` 对无权限者 403；目录外 `/api/users` 仍 401。测试用真 `ThreadingHTTPServer` 当假 OpenMOS，从 `build_app` 出来的 client 经 `CatalogTools` 读到条目，并核对两个头真的发出去了。
+- **代价照实说**：① `cost.standard` 在真实数据上 500（`PROD261031001` 的 BOM 递归爆栈），OpenMOS 业务侧既有缺陷，**未修**，目录里也还没给它写 gaps；② `OPENMOS_INTERNAL_TOKEN` 现写在 OpenMOS 的 `backend/.env`（已 gitignore），跨机前要换签名（§13.2）；③ opencode 的 mcp 段接线仍未做。
+- **一个被证伪的怀疑（值得记）**：OpenMOS 的 `unit` 全量在「重建测试库后的首次跑」有 100+ 条失败。曾以为是本刀引入的，做基线对照（`git stash` + 重建库 + 同一条命令）—— **基线同样 100+ 条**。根因：测试假设空库，而 `openmos_test` 是生产库克隆（63 用户 / 264 表 / 145605 条审计），且 `conftest` 的 `app` fixture 是 **session 级**、`g` 全程共享。**官方入口是 `backend/tests/test_tools.py affected|all`，不是裸 `pytest`。**
+- **版本**：V1.221 → V1.222；无 schema 变更（仍 38）；新增 `tests/test_openmos_wiring.py`。
+
+## 上一版（V1.221 完成 · 2026-12-07）
 
 **改一行代码不用重启：一个盯源码的开发服务器（无 schema 变更，仍 38，新增 `tools/dev_server.py`）。**
 
