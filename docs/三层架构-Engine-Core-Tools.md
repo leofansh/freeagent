@@ -562,10 +562,32 @@ FreeAgent 通过 HTTP 调 OpenMOS 报表，带 `X-Principal-Id`。
 差点被删（它们被各自包的 `__init__.py` 引用）。改成解析相对导入的绝对路径后才可信。
 **「零引用」是扫描器的结论，不是事实**；删之前先问一句「这个包自己会 import 它吗」。
 
-### Step 5 · deployment 化
+### Step 5 · deployment 化 · 🚧 第一块已落地（2026-12-07，OpenMOS `9983006c5`）
 
-把「一家工厂需要什么」抽成一份配置：报表清单、权限基线、模型档位、业务地址。
-**验收**：上新第二家厂（模拟），只写配置，代码零改动。
+把「一家工厂需要什么」收成一份 YAML：`backend/configs/factory.yaml`
+（`OPENMOS_FACTORY_CONFIG` 可指到别的文件），加载器 `backend/app/deployment.py`。
+
+**已经接上线的**：
+
+- `reports.enabled` 真的生效 —— `report_catalog.for_user` 先按启用清单过滤，再按
+  `has_permission` 过滤。`enabled: [cost.standard]` 时连 admin 也只看得到一条。
+  配置读不出来时**退回全部**：报表整体消失比多几条糟得多（多出来最多 404，
+  少掉一整页没人会发现）。
+- `factory.code` / `roles` / `models` / `addresses` 有声明与校验：
+  `python -m app.deployment --check` 会报出明文密钥、缺 env、未知报表 code。
+  密钥只接受 `env:变量名` —— 配置文件会被提交、被复制、被发给别人。
+- 真机：`/api/health` 200、`/api/reports/catalog` 200 `total=30`；单元测试 9 条。
+
+**还没接的（照实说）**：
+
+- `roles` 目前只是校验，还没做成「种子脚本按配置建角色」—— 权限仍靠界面/手工；
+- `models` / `addresses` 同理：能声明、还没有启动时按配置装配的代码；
+- 所以「上新第二家厂只写配置、零改代码」目前**只对报表清单成立**，
+  角色、模型、地址仍要人工点一遍。
+
+**验证「第二家厂」的最小方法**（现在就能做）：复制一份 `configs/factory-b.yaml`，
+`enabled` 只留 `prod.*`，`OPENMOS_FACTORY_CONFIG` 指过去重启，
+`/api/reports/catalog` 就只剩生产报表。
 
 ---
 
