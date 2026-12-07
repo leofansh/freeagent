@@ -360,6 +360,40 @@ report_code | 名称 | URL | 参数 | 口径 | 权限点 | 能回答什么问题
 
 AI 要照做：**不知道就说不知道，不许用「大约」「应该是」把一个缺数据的数字说圆。**
 
+### 7.6 它已经真的接在 opencode 上了（2026-12-07）
+
+三段：
+
+1. **`src/freeagent/services/openmos_mcp.py`** —— 零依赖 stdio MCP。
+   `tools/list` 的 `report_code.enum` **现拉** `GET /api/reports/catalog`，
+   本文件不写死任何报表（写死就是第二真源，漂移的症状是「工具在、调用却 404」）。
+2. **`tools/mcp_openmos.py`** —— opencode 起子进程用的入口壳。
+   它从 OpenMOS 的 `backend/.env` 取内部令牌，**因为把令牌写进 `opencode.jsonc`
+   就是把密钥放进配置文件**（那个文件的归宿是被复制、被同步）。
+   换机器只改两处：`OPENMOS_HOME` 与 principal（都可用同名环境变量覆盖）。
+3. **`~/.config/opencode/opencode.jsonc`**：
+
+```jsonc
+"mcp": {
+  "servers": {                       // ← 这一层不能省
+    "openmos": {
+      "type": "local",
+      "command": ["<python.exe>", "D:\\PycharmProjects\\freeagent\\tools\\mcp_openmos.py"],
+      "enabled": true
+    }
+  }
+}
+```
+
+**踩过的坑**：opencode v2 的格式是 `mcp.servers.<name>`，不是 `mcp.<name>`。
+手写错成后者时 JSON 完全合法、不报错，只有 `opencode mcp list` 会说
+"No MCP servers configured" —— **不生效而不报错**，正是最贵的那类错误。
+拿不准时用 `opencode mcp add <name> --global -- <cmd...>` 让它自己写格式。
+
+**已验证**：`opencode mcp list` → `openmos connected`；
+`tools/call quality.dashboard` 返回真实生产数据（29 个检验任务、一次成型率 97.06%、
+13 个未结缺陷）。
+
 ---
 
 ## 8. 接口约定
