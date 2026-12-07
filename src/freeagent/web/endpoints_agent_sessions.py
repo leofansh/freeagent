@@ -17,13 +17,13 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from ..app import App
 from ..domain import FreeAgentError, new_id
 from ..services import engine_host
 from .endpoints_agent_projects import load_prefs, save_prefs
+from .endpoints_agent_session_keep import loose_for, same_dir
 
 __all__ = ["agent_sessions", "sessions_for_prefs", "ACTIONS"]
 
@@ -45,12 +45,6 @@ def _directory(app: App) -> str:
     return directory
 
 
-def _same_dir(a: str, b: str) -> bool:
-    """Windows 大小写不敏感，末尾斜杠也不该把同一目录判成两个。"""
-    return (os.path.normcase(os.path.normpath(a))
-            == os.path.normcase(os.path.normpath(b)))
-
-
 def _session_out(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -68,7 +62,7 @@ def _owned(app: App, sid: str) -> dict[str, Any]:
     row = _repo(app).get(sid)
     if row is None:
         raise FreeAgentError("找不到这个会话")
-    if not _same_dir(str(row["directory"]), _directory(app)):
+    if not same_dir(str(row["directory"]), _directory(app)):
         raise FreeAgentError("这个会话属于另一个目录 —— 不能拿过来用")
     return row
 
@@ -92,14 +86,15 @@ def _sessions_in(app: App, directory: str) -> dict[str, Any]:
     repo = getattr(app, "chat_session_repo", None)
     if repo is None:
         return {"available": False, "reason": _NO_TABLE,
-                "directory": directory, "sessions": []}
+                "directory": directory, "sessions": [], "loose": loose_for(app, "")}
     try:
         rows = repo.list_by_directory(directory)
     except Exception as exc:  # noqa: BLE001 - 读不到要自报，不拖垮整个状态页
         return {"available": False, "reason": f"会话读不到：{exc}",
-                "directory": directory, "sessions": []}
+                "directory": directory, "sessions": [], "loose": loose_for(app, "")}
     return {"available": True, "reason": "", "directory": directory,
-            "sessions": [_session_out(r) for r in rows]}
+            "sessions": [_session_out(r) for r in rows],
+            "loose": loose_for(app, directory)}
 
 
 def sessions_for_prefs(app: App) -> dict[str, Any]:
@@ -108,7 +103,9 @@ def sessions_for_prefs(app: App) -> dict[str, Any]:
         directory = _directory(app)
     except FreeAgentError as exc:
         return {"available": False, "reason": str(exc),
-                "directory": "", "sessions": []}
+                "directory": "", "sessions": [],
+                "loose": {"readable": False, "reason": str(exc),
+                          "count": 0, "last": ""}}
     return _sessions_in(app, directory)
 
 

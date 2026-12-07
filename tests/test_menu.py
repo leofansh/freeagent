@@ -283,14 +283,21 @@ def test_blank_and_non_text_pass_through(wired):
 # --------------------------------------------------------------------------- #
 # Button clicks
 # --------------------------------------------------------------------------- #
-def test_menu_click_sends_text_and_retires_the_buttons(wired):
+def test_menu_click_sends_capability_card_and_retires_the_buttons(wired):
+    """点「我能做什么」发的是**能力卡**，不发一屏命令文本（V1.207）。
+
+    旧断言钉的是 `/today` 出现在文本里 —— 那正是「命令式交互」本身。
+    现在钉的是两头：卡发出去了、且**没有**额外塞一段正文。
+    """
     bridge, sender, cards, _ = wired
     out = bridge_mod._run_menu(
         {"action": MENU_ACTION, "choice": "help", "chat": "oc_chat"},
         who=ALICE,
     )
     assert out["toast"]["type"] == "success"
-    assert sender.sent and "/today" in sender.sent[0][1]
+    assert cards.calls, "点「我能做什么」没有发出能力卡"
+    assert cards.calls[0]["items"], "能力卡上一个按钮都没有"
+    assert not sender.sent, "发了卡还额外塞正文 —— 双份说明"
 
 
 def test_role_button_reuses_the_view_path(wired, monkeypatch):

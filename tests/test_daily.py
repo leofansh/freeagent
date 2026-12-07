@@ -149,4 +149,7 @@ class TestMigration:
         # 单语句 CREATE TABLE，目录唯一约束。
         # v36（chat_sessions + workbench_turns.session_id，V1.176）：多会话
         # （项目→会话两级）；建表走 _DOMAIN_STEPS、加列走 _MIGRATIONS。
-        assert SCHEMA_VERSION == 36
+        # v37（learning_items，V1.203）：学习单元与到期抽测（单语句 CREATE TABLE）。
+        # v38（users + user_links，V1.217）：canonical principal，一版两张表
+        # （走 _DOMAIN_STEPS，同 v36 的先例）。
+        assert SCHEMA_VERSION == 38

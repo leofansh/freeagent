@@ -30,8 +30,8 @@ from __future__ import annotations
 __all__ = ["JS_DELEGATE_LIVE"]
 
 JS_DELEGATE_LIVE = r"""
-// 轮询句柄与签名。**模块级**是有意的：页面只有一个「委派总览」页，
-// 而计时器必须活过一次 render（render 返回后 root 里才有那个盒子）。
+// 轮询句柄与签名。**模块级**是有意的：面板只在一个页签里（V1.186 起是
+// 「后台服务」页），而计时器必须活过一次 render（render 返回后 root 里才有那个盒子）。
 let liveTimer = null;
 let liveSig = "";
 // credential -> 用户已输入但还没提交的答复。重画时按它还原。

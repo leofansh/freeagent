@@ -1,23 +1,52 @@
-"""设置页。
+"""设置页（V1.195 改成「一组一行、点开才改」的折叠清单）。
 
+## 这一版的起因
 
+用户贴了豆包 / Today 的设置面板问「我们也把所有设置放在一起？」。原来这一页
+是三张长表单平铺：模型、运行与降级、排序偏好、恢复出厂，要改最后一项得滚很久，
+而且**看不出现在是什么** —— 现值全藏在输入框里，得逐个点进去读。
+
+改成五组，每组一行标题（组名 + 现值摘要 + ›），点开才见控件：
+
+| 组 | 里面 |
+|---|---|
+| 模型与引擎 | 服务商 / 地址 / 模型名 / Key / 测试连通 / 日常可选模型 |
+| 运行与排序 | 超时 / 失败退回 / 精力档位 |
+| 通道 | 飞书凭据（复用 js_feishu_config 那份表单，见那里的四条约束） |
+| 数据与备份 | 恢复出厂 + 备份时间（`settingsDataGroup`，见 js_settings_groups） |
+| 关于与位置 | config / Key / 数据目录（全只读） |
+
+## 为什么这是「放在一起」而不是「放进一个弹层」
+
+设置是低频、一次改一项的事，它的价值是**一屏扫完所有现值**；在这一页里做弹出
+图层只会多一层，不省一次点击。而**运行状态**（进程在不在跑、日志）不住这里 ——
+那是「现在怎么了」，不是「定成什么」，混进来会让两个问题互相干扰。所以「后台
+服务」「飞书通道」仍是各自的页，本页通道组只给一句指路。
+
+## 为什么提交仍是整张表单
+
+见 `js_settings_groups` 的说明：拆成「每组各自提交」要动 `save_settings` 的
+「先校验后落盘」纪律。所以组只是视觉上的折叠，字段始终在同一张 `form.set` 里，
+一次提交全量 —— 每组的「保存并生效」按钮都是同一个 submit。
+
+## 踩过的坑（别当注释删）
+
+本文件曾长期正好 250 行（`TestWebPackageStaysSmall`）。这一版把「恢复出厂 /
+数据 / 关于」三块搬去 `js_settings_groups`，才腾出空间 —— 加内容先想「哪块能
+搬走」，别缩注释，注释在这里就是论证。
 """
-
 from __future__ import annotations
 
 __all__ = ["JS_SETTINGS"]
 
-JS_SETTINGS = r"""// 三个精力档。[key, 标签]。
-// 必须与 EnergyWindows（services/sorting.py）一致：morning/afternoon/evening。
-// 缺失的后果是整页白屏 —— 见本文件末尾的说明。
+JS_SETTINGS = r"""// 三个精力档。[key, 标签]。必须与 EnergyWindows（services/sorting.py）一致。
 const BANDS = [
   ["morning", "早晨"],
   ["afternoon", "下午"],
   ["evening", "晚上"],
 ];
 
-// 被环境变量压住的字段名 -> 人话。键必须与 config.overridden_by_env() 返回的
-// 那些一致（provider / model / base_url / timeout / llm_enabled / allow_fallback）。
+// 被环境变量压住的字段名 -> 人话。键必须与 config.overridden_by_env() 返回的一致。
 const FIELD_LABEL = {
   provider: "服务商",
   model: "模型名",
@@ -40,43 +69,58 @@ function renderSettings(d) {
       " 由环境变量决定，改这里<b>不会生效</b>。要去掉那个环境变量，或改它的值。"));
   }
 
-  // --- 智能层（服务商 / Key / 模型）由 llm_settings_llm 那块渲染 ---
-  // 渲染在表单之外，但**必须挂进 form.set 里**（见下面 append 的注释）。
+  root.appendChild(el("div", "hint",
+    "点任意一行展开改。全部设置都在这一页；" +
+    "「模型 / 工作模式 / 推理档 / 授权档」是每轮都要动的，留在对话页输入栏。"));
+
   const llm = renderLlmSection(d);
-
   const f = el("form", "set");
-  // 挂进 form 而不是 root：字段样式全以 form.set 为前缀（标签压在框上、输入框
-  // 铺满）。挂外面会退化成 flex 并排，接口地址被截成 https://api.deepseek.c
-  // —— DOM 断言全绿，浏览器里却跑不通。
-  f.appendChild(settingsGroupLabel("智能层与模型"));
-  f.appendChild(llm.node);
-
-  const field = (label, node, hint) => {
-    const w = el("div", "field");
-    const l = el("label", null, esc(label));
-    w.appendChild(l);
-    w.appendChild(node);
-    if (hint) w.appendChild(el("div", "hint", hint));
-    return w;
+  // 每个可改组各放一个「保存并生效」—— 折叠状态下页底那个按钮要滚很久才够得着。
+  // 它们都提交**同一张**表单，所以更新提示要一起更新（见 f.onsubmit）。
+  const msgs = [];
+  const saveBox = () => {
+    const acts = el("div", "actions");
+    const b = el("button", null, "保存并生效");
+    b.type = "submit";
+    const m = el("span", "hint");
+    msgs.push(m);
+    acts.appendChild(b);
+    acts.appendChild(m);
+    return acts;
   };
 
+  // ---------- 组 1：模型与引擎 ----------
+  const mBody = el("div");
+  mBody.appendChild(llm.node);   // 必须挂进 form.set：字段样式全是它的后代选择器
+  mBody.appendChild(curatedSection());   // 日常可选模型（V1.186 从委派总览搬来）
+  mBody.appendChild(saveBox());
+  f.appendChild(settingsGroup("模型与引擎",
+    (d.provider_label || d.provider || "未定") + " · " + (d.model || "未指定") +
+    (d.provider_needs_key !== false && !d.key_configured ? " · 未配 Key" : ""),
+    mBody));
+
+  // ---------- 组 2：运行与排序 ----------
   const to = el("input"); to.type = "number"; to.min = "1"; to.max = "600";
   to.step = "1"; to.value = String(d.timeout);
   const fb = el("input"); fb.type = "checkbox"; fb.checked = !!d.allow_fallback;
   const ewOn = el("input"); ewOn.type = "checkbox";
   ewOn.checked = !!d.energy_windows;
 
-  f.appendChild(settingsGroupLabel("运行与降级"));
-  f.appendChild(field("超时（秒）", to, "1–600。调大适合慢网络，但失败时会等更久。"));
+  const tBody = el("div");
+  const tField = el("div", "field");
+  tField.appendChild(el("label", null, "超时（秒）"));
+  tField.appendChild(to);
+  tField.appendChild(el("div", "hint", "1–600。调大适合慢网络，但失败时会等更久。"));
+  tBody.appendChild(tField);
 
+  const fbField = el("div", "field");
   const fbWrap = el("label", "check");
   fbWrap.appendChild(fb);
   fbWrap.appendChild(el("span", null, "模型失败时自动退回规则层（关掉则直接报错）"));
-  const fbField = el("div", "field");
   fbField.appendChild(fbWrap);
   fbField.appendChild(el("div", "hint",
     "建议保持开启：降级时至少还能用，只是没那么聪明。"));
-  f.appendChild(fbField);
+  tBody.appendChild(fbField);
 
   const ewField = el("div", "field");
   const ewHead = el("label", "check");
@@ -87,8 +131,7 @@ function renderSettings(d) {
   const bands = el("div", "bands");
   const bandInputs = {};
   BANDS.forEach(([key, label]) => {
-    const pair = d.energy_windows
-      ? d.energy_windows[key] : null;
+    const pair = d.energy_windows ? d.energy_windows[key] : null;
     // 「已启用但这一档没设」要显示**默认三档的值**，不能留空。
     //
     // 踩过的坑（真在浏览器里点出来的）：留空时界面上是空的，而保存时
@@ -114,8 +157,8 @@ function renderSettings(d) {
   ewField.appendChild(bands);
   ewField.appendChild(el("div", "hint",
     "左闭右开，单位为小时。默认早晨 5–12、下午 12–18、晚上 18–24。"));
-  f.appendChild(settingsGroupLabel("排序偏好"));
-  f.appendChild(ewField);
+  tBody.appendChild(ewField);
+  tBody.appendChild(saveBox());
 
   const syncBands = () => {
     Object.values(bandInputs).forEach(([lo, hi]) => {
@@ -125,22 +168,23 @@ function renderSettings(d) {
   ewOn.onchange = syncBands;
   syncBands();
 
-  const actions = el("div", "actions");
-  const save = el("button", null, "保存并立即生效");
-  save.type = "submit";
-  const msg = el("span", "hint");
-  actions.appendChild(save);
-  actions.appendChild(msg);
-  f.appendChild(actions);
+  f.appendChild(settingsGroup("运行与排序",
+    "超时 " + d.timeout + "s · " +
+    (d.allow_fallback ? "失败退回规则层" : "失败直接报错") + " · 精力档" +
+    (d.energy_windows ? "开" : "关"),
+    tBody));
+
+  // ---------- 组 3：通道（飞书凭据，表单在 js_feishu_config） ----------
+  f.appendChild(settingsChannelGroup());
 
   f.onsubmit = async (e) => {
     e.preventDefault();
-    msg.textContent = "保存中…";
+    msgs.forEach((m) => { m.textContent = "保存中…"; });
     let payload;
     try {
-      // 服务商/Key/模型由 llm 那块收集，这里只补上本表单自己的字段。
-      // 顺序很要紧：先拿到 llm 的，再让本表单覆盖 —— 两边没有同名字段，
-      // 但写反了会让人以为「以模型名为准」而漏掉服务商。
+      // 服务商/Key/模型由 llm 那块收集，这里只补本表单自己的字段。
+      // 顺序很要紧：先拿 llm 的，再让本表单覆盖（两边没有同名字段，
+      // 但写反了会让人以为「以模型名为准」而漏掉服务商）。
       payload = llm.read();
       payload.timeout = Number(to.value);
       payload.allow_fallback = fb.checked;
@@ -151,7 +195,7 @@ function renderSettings(d) {
           }))
         : null;
     } catch (err) {
-      msg.textContent = "数值不对，检查一下精力档位";
+      msgs.forEach((m) => { m.textContent = "数值不对，检查一下精力档位"; });
       return;
     }
     try {
@@ -161,86 +205,26 @@ function renderSettings(d) {
         body: JSON.stringify(payload),
       });
       toast("已保存，立即生效");
-      msg.textContent = "";
-      renderSettings(after);
+      renderSettings(after);   // 用后端回的真相重画（现值行才对得上）
       await refreshHeader();
     } catch (err) {
-      msg.innerHTML = '<span class="err">' + esc(err.message) + "</span>";
+      msgs.forEach((m) => {
+        m.innerHTML = '<span class="err">' + esc(err.message) + "</span>";
+      });
     }
   };
-  root.appendChild(advancedSection(d));
 
   root.appendChild(f);
+  // ---------- 组 4 / 5：全部只读，挂在表单之外 ----------
+  // 为什么在表单外：它们一个字段都没有，混进 form.set 只会让「保存」按钮
+  // 看起来能保存「配置文件在哪」。
+  root.appendChild(settingsDataGroup(d));
+  root.appendChild(settingsAboutGroup(d));
 
-  root.appendChild(el("div", "hint",
-    "非秘密项存在 " + esc(d.config_path) + "，改这里等于改那个文件，" +
-    "也可以直接编辑它（记得重启）。Key 另存 " +
-    esc(String(d.config_path || "").replace(/[\\/][^\\/]+$/, "") || "~/.steward") +
-    "/llm.env —— 不在这里，因为它不是配置、而是凭据。"));
+  // 页脚不再复述「Key 在哪填」—— 那句话已经在第一组的 Key 框下面写着，
+  // 摆在页面最底部反而离题。这里留一条真有用的：保存的纪律。
+  // 长度要卡住：`.wrap .disclaimer` 有 `max-width: 72ch`（约 485px），
+  // 写长了会折成两行，而折行处正好落在「重 / 启」中间，读起来像断了一个词。
   $("#foot").textContent =
-    "Key 可以在这里填，会写进 llm.env（不写进 config.json）。" +
-    "环境变量仍然优先于文件 —— 两边都配了的话，界面会明确提示你。";
-}
-
-// 高级设置：默认折叠，里面只放**恢复出厂**。为什么不摆明处也不埋底：
-// 摆顶部 = 一屏内伸手可及，误触成本最高；埋底部 = 没人找得到（实测第一
-// 位使用者就没看到）。折叠是两不牺牲：一行入口在页顶不用滚，展开是显式
-// 动作，破坏性按钮从不出现在「不小心看到」的状态里。
-function advancedSection(d) {
-  const box = el("details", "advanced");
-  const sum = el("summary", "", "高级设置（恢复出厂）");
-  box.appendChild(sum);
-  box.appendChild(resetSection(d));
-  return box;
-}
-
-// 恢复出厂。口令**印在卡片上**：它的作用是让人慢一秒，不是保密 ——
-// 藏起来只会逼用户输错一次从报错里才知道输什么，白惹一声「功能坏了」。
-//（端点仍受会话令牌 + 只监听回环保护，不靠口令保密。）
-function resetSection(d) {
-  const box = el("div", "card");
-  box.innerHTML =
-    '<div class="row1"><span class="title">恢复出厂</span>' +
-    '<span class="tag warn">危险</span></div>';
-  box.appendChild(el("div", "note",
-    "清空全部事务数据（事务、记录、产物、审批卡）。" +
-    "角色脉络、配置、Key 全部保留。执行前会自动备份，可还原。"));
-  const row = el("div", "field");
-  const ta = el("input");
-  ta.type = "text";
-  ta.id = "resetphrase";
-  ta.placeholder = "确认口令";
-  ta.autocomplete = "off";
-  ta.style.width = "100%";
-  const go = el("button", "btn", "清空并备份");
-  go.onclick = async () => {
-    if (!ta.value.trim()) { toast("先输入确认口令"); return; }
-    // 二次确认（宁可丑也要多一道「你确定」）
-    if (!confirm("将清空全部事务数据（先自动备份）。确定？")) return;
-    go.disabled = true;
-    try {
-      const r = await api("/api/system/reset-data", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phrase: ta.value.trim() }),
-      });
-      const total = Object.values(r.deleted || {})
-        .reduce((a, b) => a + b, 0);
-      toast("已清空 " + total + " 条；备份在 " + r.backup);
-      renderSettings(await api("/api/settings"));
-    } catch (e) {
-      toast("没有执行：" + e.message);
-      go.disabled = false;
-    }
-  };
-  row.appendChild(ta);
-  row.appendChild(go);
-  box.appendChild(row);
-  const hint = el("div", "hint",
-    "口令（逐字输入）：<b>我确定清空所有事务数据</b>。执行器或桥接在跑时会拒绝（正在写同一个库）—— 先停再试；备份文件名带时间戳。");
-  if (d && d.last_backup) hint.innerHTML +=
-    " 最近一次自动备份：<b>" + esc(d.last_backup) +
-    "</b>（启动时每日一份，保留 7 份）。";
-  box.appendChild(hint);
-  return box;
+    "保存先校验再落盘：数值不对就整次拒绝，不会写入一半；存完立即生效。";
 }"""

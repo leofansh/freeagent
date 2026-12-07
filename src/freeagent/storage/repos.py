@@ -11,7 +11,7 @@ import json
 import sqlite3
 from contextlib import AbstractContextManager, nullcontext
 from datetime import date, datetime
-from typing import Iterable, Sequence, TypeVar, cast
+from typing import Iterable, Mapping, Sequence, TypeVar, cast
 
 from ..domain import (
     Artifact,
@@ -49,6 +49,7 @@ __all__ = [
     "ContactRepo",
     "PromiseRepo",
     "WorkbenchProjectRepo",
+    "LearningItemRepo",
 ]
 
 _TERMINAL_VALUES = (TaskState.DONE.value, TaskState.DROPPED.value)
@@ -1795,6 +1796,29 @@ class WorkbenchTurnRepo(_RepoBase):
         ).fetchone()
         return int(row["n"] or 0) if row is not None else 0
 
+    def loose_by_directory(self, directory: str) -> tuple[int, str]:
+        """该目录下**没有会话归属**的轮次（数量, 最近一次开始时间）。
+
+        V1.182 的读侧兜底：V1.176 之前（以及派活不建会话的那段时间）落下
+        的轮次 ``session_id`` 是空串，会话表里自然没有对应行，左栏就显示
+        「这个项目还没有会话」—— 人明明刚派过活。这里**不补写数据**，
+        只把「有旧轮次」这个事实读出来，由左栏合成一条历史条目：
+        写入归引擎与会话表，读侧永不为了好看去改历史（同 V1.116 / V1.139
+        不另存事实的纪律）。
+
+        目录比较用 ``LOWER``：Windows 路径大小写不敏感，而 SQLite 的
+        ``=`` 区分大小写 —— 同一目录换一种写法就会把旧轮次说成不存在。
+        """
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n, MAX(started_at) AS last"
+            " FROM workbench_turns"
+            " WHERE LOWER(directory) = LOWER(?) AND (session_id = '' OR session_id IS NULL)",
+            (directory,),
+        ).fetchone()
+        if row is None:
+            return 0, ""
+        return int(row["n"] or 0), str(row["last"] or "")
+
     def reap(self, now: datetime, *, reason: str) -> int:
         """把上次进程留下的 ``running`` / ``waiting`` 落成 ``failed``。
 
@@ -1940,6 +1964,23 @@ class ChatSessionRepo(_RepoBase):
             )
         return self.get(session_id) or {}
 
+    def ensure(
+        self, *, session_id: str, directory: str, title: str, now: datetime,
+    ) -> dict[str, object]:
+        """有就返回、没有就建 —— **同一引擎会话只允许一行**（V1.182）。
+
+        派活时自动补会话会走到这里：引擎那边的 sid 已经是真的，重复
+        建行只会让左栏出现两条同名会话，所以按 id 幂等。已存在时连
+        ``directory`` / ``title`` 都不改 —— 人改过的名字不能被自动流程
+        覆盖回去（改名是人的动作，写入口只有 ``rename`` 一处）。
+        """
+        row = self.get(session_id)
+        if row is not None:
+            return row
+        return self.create(
+            session_id=session_id, directory=directory, title=title, now=now,
+        )
+
     def touch(self, session_id: str, now: datetime) -> None:
         with self._tx():
             self._conn.execute(
@@ -1961,6 +2002,93 @@ class ChatSessionRepo(_RepoBase):
         with self._tx():
             self._conn.execute(
                 "DELETE FROM chat_sessions WHERE id = ?", (session_id,)
+            )
+
+
+class LearningItemRepo(_RepoBase):
+    """学习单元的存取（P1 / V1.203 / schema v37）。**只存取，不判断。**
+
+    ## 为什么 SM-2 不在这里
+
+    ``due_at`` 只有一处写（L3）。那一处在 ``services/learning.py`` ——
+    仓储要是也顺手算下次复习日，两处写同一个字段，迟早对同一行说两种话。
+    这里只提供「整行写回」这一条通道，改什么由调用方算好。
+
+    ## 为什么 ``get`` / ``list_*`` 直接回 dict
+
+    字段是全仓最简单的形状（无嵌套、无枚举转换），再定一个 dataclass
+    只是多一层手工映射；表结构变了还得同步两处。同 ``WorkbenchTurnRepo``。
+    """
+
+    def add(self, row: Mapping[str, object]) -> dict[str, object]:
+        """插一整行。**字段名与列名同名**，缺的列由建表默认值兜。
+
+        不收 ``**kwargs`` 而是收一个 dict：列有十六个，逐个命名参数会让
+        调用点变成一个比表还长的调用；而 dict 与 ``_row_to_dict`` 的回读
+        形状一致，测试里能直接对着改一份再插回去。
+        """
+        cols = (
+            "id", "kind", "ref", "evidence", "subject", "stage", "ease",
+            "interval_days", "due_at", "passes", "lapses", "mature",
+            "last_result", "last_seen_at", "created_at", "updated_at",
+        )
+        values = [row.get(c) for c in cols]
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO learning_items (" + ", ".join(cols) + ")"
+                " VALUES (" + ", ".join("?" for _ in cols) + ")",
+                values,
+            )
+        return self.get(str(row["id"])) or {}
+
+    def get(self, item_id: str) -> dict[str, object] | None:
+        row = self._conn.execute(
+            "SELECT * FROM learning_items WHERE id = ?", (item_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_due(self, now_iso: str, limit: int = 50) -> list[dict[str, object]]:
+        """``due_at`` 到点或更早的行，最早到期在前。
+
+        ``due_at IS NULL`` 的行**不进来** —— NULL 表示「不参与抽测」（independent
+        阶段），把它当成「早就到期」会让一条已经独立的事永远挂在队列里。
+        同刻定序用 ``rowid``（V1.113 纪律：秒级时间戳会撞车）。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM learning_items"
+            " WHERE due_at IS NOT NULL AND due_at <= ?"
+            " ORDER BY due_at ASC, rowid ASC LIMIT ?",
+            (now_iso, max(1, int(limit))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_all(self, limit: int = 200) -> list[dict[str, object]]:
+        rows = self._conn.execute(
+            "SELECT * FROM learning_items ORDER BY rowid DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save(self, item_id: str, **fields: object) -> dict[str, object] | None:
+        """整字段写回：调用方给出**要改的那几列**，这里只拼 SET。
+
+        不给通用 ``update(**kw)`` 的自由度是有意的：这张表的写入方只有
+        ``services/learning.review()`` 一处，多一个入口就多一次漂移机会。
+        """
+        if not fields:
+            return self.get(item_id)
+        cols = ", ".join(f"{name} = ?" for name in fields)
+        with self._tx():
+            cursor = self._conn.execute(
+                f"UPDATE learning_items SET {cols} WHERE id = ?",
+                (*fields.values(), item_id),
+            )
+        return self.get(item_id) if cursor.rowcount else None
+
+    def delete(self, item_id: str) -> None:
+        with self._tx():
+            self._conn.execute(
+                "DELETE FROM learning_items WHERE id = ?", (item_id,)
             )
 
 

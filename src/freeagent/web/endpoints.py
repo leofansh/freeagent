@@ -20,11 +20,11 @@ from .endpoints_read import (
     resolve_task,
     role_names,
     roles,
-    save_settings,
     settings,
     task,
     task_state,
 )
+from .endpoints_settings import save_settings
 from .endpoints_write import create_task, mutate
 
 __all__ = [

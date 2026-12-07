@@ -131,13 +131,22 @@ def wired(tmp_path, monkeypatch):
 # Dispatch: does a click REACH the menu handler at all?
 # --------------------------------------------------------------------------- #
 def test_click_reaches_menu_handler(wired):
+    """点「我能做什么」→ **发一张能点的能力卡**，不发一屏命令。
+
+    V1.207 之前这一支返回 ``{"text": ...}``，正文是「照着发 /today」——
+    菜单存在的意义是「识别优于回忆」，返回命令等于把菜单刚省掉的那一步
+    又塞回去（用户原话：「使用命令式交互，是不友好的」）。
+    """
     sender, channel, _ = wired
     out = bridge_mod._card_action(
         _click({"action": MENU_ACTION, "choice": "help", "chat": CHAT})
     )
-    assert sender.sent, "点击菜单按钮后没有任何回话 —— 分派分支没接上"
-    assert "/today" in sender.sent[0][1], "回的不是「帮助」那段正文"
-    assert sender.sent[0][0] == CHAT, "回话发错了会话"
+    assert sender.cards.calls, "点「我能做什么」没有发出任何卡"
+    card = sender.cards.calls[0]
+    assert card["subject"] == "我能做什么"
+    assert card["items"], "能力卡上一个按钮都没有"
+    assert card["chat_id"] == CHAT, "卡发错了会话"
+    assert not sender.sent, "发了卡还额外塞一段正文 —— 双份说明"
     assert out["toast"]["type"] == "success"
     assert "card" in out, "没有回写卡片，按钮会留在那儿让人以为还能再点"
 
@@ -289,12 +298,32 @@ def test_menu_never_ends_by_asking_you_to_type(wired):
     """
     for choice in ("help", "today", "roles"):
         plan = bridge_mod._menu_dispatch(choice)
-        if plan.get("view") or plan.get("roles"):
+        if plan.get("view") or plan.get("roles") or plan.get("menu"):
             # 走视图或发卡：根本没有正文，不构成死胡同
             continue
         text = plan.get("text") or ""
         assert "`/" in text, (
             f"{choice} 的正文里没有一条可直接照发的命令：{text!r}"
+        )
+
+
+def test_every_capability_button_lands_somewhere(wired):
+    """能力卡上的每个按钮，在分派表里都必须有落点。
+
+    这是「不让用户打字」的另一半：按钮点下去**要是空的**，比让他打字更糟——
+    他会以为助手坏了。所以逐项查表，而不是只看这张卡发没发出去。
+
+    同时否定二层菜单：能力项不许再返回 ``{"menu": ...}``，否则点一次又出
+    一张卡，人能一直点下去却永远看不到结果。
+    """
+    plan = bridge_mod._menu_dispatch("help")
+    items = plan.get("menu")
+    assert items, "「我能做什么」必须给按钮清单，不许退回一屏命令"
+    for label, choice in items:
+        sub = bridge_mod._menu_dispatch(choice)
+        assert sub, f"能力项「{label}」（choice={choice!r}）在表里没有落点"
+        assert not sub.get("menu"), (
+            f"能力项「{label}」又打开一层菜单 —— 点下去看不到结果"
         )
 
 
@@ -305,7 +334,7 @@ def test_view_and_card_choices_have_no_text_at_all(wired):
     就可能顺手「text 为空也给点什么」。明确断言它们**没有正文**，比断言
     正文内容更能守住结构。
     """
-    for choice in ("today", "roles"):
+    for choice in ("today", "roles", "help"):
         plan = bridge_mod._menu_dispatch(choice)
         assert not plan.get("text"), (
             f"{choice} 不该有正文：它要么跑视图要么发卡，两种都不需要文字"

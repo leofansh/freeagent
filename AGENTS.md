@@ -3,6 +3,14 @@
 > OpenCode 会自动加载它（`AGENTS.md`，向上查找，第一个匹配胜出）。
 > 本文件是项目规矩的**唯一真源**——每次会话自动可见，不占委派简报字数。
 
+## 文件优先级（多份并存时的裁决）
+
+`AGENTS.md` > `IDENTITY.md` > `SOUL.md`。三份不同层，不存在同层冲突：同一事实出现在两份里，以更靠前者为准；出现两次本身就算欠账。
+
+- `IDENTITY.md`：能做什么 / 不能做什么，**每一行都要对得上代码**。能力变了必须同步改，写着代码里没有的能力等于撒谎。
+- `SOUL.md`：只约束"怎么说"。**S1（拒绝必带下一步）已被 `tests/test_soul_contract.py` 钉住**；S2/S3 等 P1 建表，S4/S5 只能人审——别把它当成"行为已被完全约束"。
+- 三份都是**约定**。真正的闸门在代码（`config.json` 的 `permission`、`approval.py` 的 allowlist）——**写在 md 里的"不许"不算数**。
+
 ## 这个项目的规矩
 
 - 语言与运行时版本：Python 3.11+，**核心包零依赖**（只用标准库）。
@@ -19,7 +27,265 @@
 - 提交信息格式：不用管——本仓由用户手动提交，agent 不主动 commit
   （用户明确要求时代劳，如 2026-10-21 的 V1.43–V1.50 一次提交）。
 - 文档版本号纪律：设计文档头部「本次变更（V1.x）」记录最新变更，
-  当前最新是 **V1.144**（Windows 桌面安装包第一层 —— 官方 embeddable Python 拼
+  当前最新是 **V1.220**（**声明层接上传输层：OpenMOS 的报表目录变成一个 `query_report` 工具** ——
+  新增 `services/openmos_mcp.py`（零依赖 MCP stdio）。`tools/list` 的 `report_code.enum`
+  **现拉** OpenMOS 的 `GET /api/reports/catalog`，本文件不写死任何报表（写死就是第二真源，
+  漂移的表现是「工具在、调用却 404」）。三条拒绝回给模型（`isError:true`，不是 JSON-RPC
+  error）：code 不在目录、**参数名没声明过**（对面静默忽略未知键 → 拿到一份看着正常的全量
+  数据）、值不是标量；未声明参数时**一个请求都不发**。**不判必填**——目录只有参数名，
+  「漏传日期返回全量还是默认当月」取决于每个 Resource，没核实就不写 `required`，改用回显
+  `params_sent`/`params_declared`。**`tools/list` 拉不到目录回 `-32603` 而不是把进程弄死**
+  —— 进程一死客户端只看到「连接断开」然后一直等。stdout 只走协议、诊断走 stderr。
+  测试 25 条（真 `ThreadingHTTPServer`）。代价：**opencode 那侧还没接线**（能力配置不由
+  本仓注入，`effective_config()` 只写 `permission`）；目录一个会话只拉一次。无 schema 变更，仍 38）。
+  上一版 **V1.219**（**FreeAgent 侧的边界先立起来：调 OpenMOS 只有一个出口** ——
+  新增 `services/openmos.py` 的 `OpenMosClient`，拼 `X-Internal-Token` /
+  `X-Principal-Id` / `X-Turn-Id`、fail-closed、不重试。三条硬约束：**必须带
+  principal，没有就不发**（权限过滤在对面做，不带等于让对面猜「你是谁」，而猜错的
+  方向永远是不做过滤）；**失败一律抛异常，绝不返回空 dict 或 0**（§5.1 原话
+  「不许编一个数字出来」）；**默认只许回环**，非回环要显式 `allow_remote=True`
+  —— 宽松默认会让「同机」这条安全前提在某次复制粘贴里失效，而失效之后请求照样
+  成功、数据照样正确，只是出了本机，没有任何症状（L1）。`post()` 不判写操作三档
+  （§6.4 是工具层的活），这句写进 docstring 防止后来者把审批塞进传输层。
+  密钥走 `OPENMOS_BASE_URL` / `OPENMOS_TOKEN` 环境变量，`from_env` 缺项直接抛，
+  不进 `config.json`。代价：**还没有任何调用者**（等 §6 工具声明落地才装配，
+  本仓不写没人读的东西）；跨机前 `X-Principal-Id` 仍可伪造（§13.2 未决）；
+  出网审计（§5.5）未做。测试 `tests/test_openmos.py` 17 条，**用真 HTTP 服务
+  验头**而不是 mock —— mock 掉的正是「拼头」，而那一步是本模块的全部价值。
+  无 schema 变更（仍 38））。
+  上一版 **V1.218**（**身份表开始有真数据：飞书启动时把白名单登记成「人」** ——
+  `feishu/bridge.py` 新 `bootstrap_principals(app, allowed_users)`，
+  `services/principal.py` 的 `PrincipalService.ensure()` 幂等建人（已在就原样返回）。
+  **建人只在启动这一处**，消息路径不建也不查：白名单是人写死的配置、拼错在启动时
+  就能看出来，有依据可写进 `evidence`；消息路径的标识可能来自任意输入，
+  「不认识就建」会让每拼错一次都静默多一个查不到的人。启动时做还换来可复现
+  （表里有什么来自配置，不取决于谁先打招呼）。失败即抛，不带着半截身份继续跑。
+  代价：白名单的人有了 `user` 行，但**还没有任何权限判断在用它** —— 只回答
+  「有人」，不回答「有权」；`display_name` 是空串（配置里只有 open_id）；
+  白名单删人不自动删 `user` 行（删错比留脏更贵）。无 schema 变更（仍 38））。
+  上一版 **V1.217**（**Step 0 落地：canonical principal 身份表** —— 新增
+  `services/principal.py`，`users` + `user_links` 两张表，**schema 37 → 38**。
+  三条规则抄 QM：**link 不创造权限**（模块里没有一个 `grant`，权限仍由 OpenMOS
+  按 principal 判）、**必须留证据**（`evidence` 空白即报错）、**必须可逆**
+  （`merge` 搬过来的脸追加一行 `[merge ...]`，原始证据不覆盖）。一条硬决定：
+  `link` 遇到「这张脸已在别人名下」**不静默搬**，报 `ConflictError`，要合走
+  `merge` —— 自动合并会把两个人混成一个，而混错之后查询照常返回、答案是别人的，
+  没有症状。文件名用 `principal` 不用 `identity`：`feishu/identity.py` 已存在
+  （探测 bot open_id），同名易错。飞书 / Web / 委派链路一行未接，本刀只建表与服务）。
+  上一版 **V1.216**（**架构口径从「三层」改成「两产品一条边界」** —— 同一个文件
+  `docs/三层架构-Engine-Core-Tools.md` 重写，不新增文件。原口径是「Engine 一份规格／
+  实现两份、Core 一份」，即**一个 Agent、两个 scope**，要另造第三条腿（独立 Core 仓）；
+  改后不造第三条腿：**OpenMOS 是业务系统（只提供确定性数据与规则），FreeAgent 是 AI 面
+  （理解、编排、解释），两者只有一条 REST 边界，没有共享运行时**。**分叉问题被删除、
+  不是被解决** —— OpenMOS 不再保留 `agent_loop.py`（§9.1 退役），只剩一份引擎在
+  FreeAgent 侧，31 号文档的「两份实现会漂」随之消失。三个前置决定已拍板
+  （2026-12-07）：① 部署先同机、以后跨机；② 内网**可以**连外部模型 API；
+  ③ 四个垂直 agent 归管理员维护、以后放给业务主管。第 ② 条把安全从「物理隔离」
+  改成「策略控制」，故新增三档数据 + 双模型 + 出网审计。四项硬内容：canonical
+  principal（抄 QM 的 link 三规则：不创造权限、留证据、可逆）、`query_report` +
+  报表目录取代 26 个查询工具（**43 个报表 Resource 本身就是现成声明层**，不用从零建）、
+  写操作三档、**答案可见范围 ≤ 提问者权限**。纯文档：无代码变更、无 schema 变更（仍 37）。
+  文件名保留是为了不破坏三处引用，头部已写明）。
+  上一版 **V1.215**（**跨仓架构文档** —— 新增 `docs/三层架构-Engine-Core-Tools.md`，
+  定 freeagent + openmos + OpenCode 的边界。口径：**Engine 统一规格、实现允许两份；Core 只该
+  有一份；Tools 统一契约、执行体各自为真源**。**不主张**「换成直接跑 OpenCode」——openmos
+  `31-引擎层OpenCode翻译设计.md` 已论证单用户高信任 vs 多用户低信任，四项产品语义必须分叉。
+  纯文档：无代码变更、无 schema 变更（仍 37）；openmos 侧只放指针不放正文）。
+  上一版 **V1.214**（**一个词只能指一个状态** —— 动作卡第三枚「放一放」改成
+  「等会再做」。`/pause` 的实现是 `set_state(INBOX)`（回队列），而「放一放」在本仓
+  一直另指 `BLOCKED`（`/wait`、Web blocked 按钮，要记下在等谁）—— 同一个词两个所指，
+  人点完以为它还停在原地。改法：`sender.TASK_ACTION_LABELS` 一张表（start/done/pause），
+  卡片从表里取；Web 那份是 JS 字符串、import 不到，故由 `TestButtonSaysWhatItDoes`
+  逐字对账（==`js_detail` 的 `inbox` / 不得为「放一放」/「放一放」仍只归 `blocked`）。
+  **按钮文字是对将要发生的事的承诺，不是装饰**；宁可改字，不为一个"暂停"的想象去做
+  `TaskState.PAUSED` 迁移。历史变更块里的「放一放」不改（那是当时的事实）。
+  无 schema 变更（仍 37）、无新文件；`test_card_button_command.py` 44 → 47 条）。
+  上一版 **V1.213**（**一次点击要留下痕迹** —— 真机实证：卡上点一下，事务
+  `inbox → done`，库时间戳与收到的帧只差 **9 毫秒**，而 `feishu.log` 里**一行业务日志
+  都没有**。于是「点了没反应」分不出「事件没到」和「到了没执行」，两者排查方向相反。
+  改法：`_card_action` 分派前写一行 `【卡片点击】收到 action/choice/cmd/id/who/event_id`；
+  `_run_card_command` 成功路径补 `【动作卡】已执行`（与「被拒」「出错」凑成三态）；
+  `_run_menu` 的 `task:` 分支补 `【菜单】选了事务`（那一下不改状态，不记就等于没发生）。
+  只写一处、不写七八处 —— 「收到点击」只该有一个事实。
+  无 schema 变更（仍 37）、无新文件；`tests/test_card_button_command.py` +2 条）。
+  上一版 **V1.212**（回归钉存下**当时的阈值** —— `hit_tool_cap` / `hit_time_cap` 是拿
+  `max_tool_calls` / `max_seconds` 比出来的，V1.210/211 只存了结论、运行时读今天的默认值，
+  于是「把上限 40 调到 60」这种**合法变更**会让所有历史用例一起红。改法：`eval_case` 产物加
+  `limits: {tool_calls, seconds}`，生成的模块把这两个数传回 `observe(...)`。
+  **红得不对的红，几次之后就没人数了。** 代价：阈值变更后旧快照不会提醒「新阈值下判定变了」，
+  那是另一件事、得人主动做。真机两份重生成 → 一起跑 **10 passed**。
+  无 schema 变更（仍 37）、无新文件；`tests/test_dispatch_eval.py` 11 → 13 条）。
+  上一版 **V1.211**（回归钉补覆盖面：`/feedback eval --all` 把**成功轮**也钉进来 ——
+  `eval_case(row, *, only_failures=True)` / `export_eval(..., include_ok=False)`；
+  回执 `{count, failed}` → `{count, kept, failed}`（`failed` 语义不变）；
+  默认 `evals/dispatch-failed.py`、`--all` 用 `evals/dispatch-all.py`（**两份不互相覆盖**：
+  否则一次 `--all` 会悄悄把「只钉失败」换成几百条绿）；用例 id 前缀 `F-` / `O-`。
+  **两件事不能混成一件** —— 「修过的坑别再犯」与「这次改完所有轮次的读法都没变」
+  是两个问题、两个开关，不是把默认改严。代价：`--all` 条数随轮次线性涨，
+  适合大改读法后跑一次，不适合常驻 CI。真机 7 轮 → 7 条 **7 passed**。
+  无 schema 变更（仍 37）、无新文件；`tests/test_dispatch_eval.py` 8 → 11 条）。
+  上一版 **V1.210**（失败轮次 → 会报红的测试 —— 用户问「DiscoveryLoop + Codex
+  值得借鉴吗」，答完「落地吧」。`services/dispatch_observation.py` 新增
+  `EVAL_EXPECT_KEYS`（只收「对同一份 steps 的读法」，不含 `text`）、
+  `eval_case(row)`（**成功轮次返回 None**）、`render_eval_module(cases)`、
+  `export_eval(app, path)`；CLI 挂既有命令 `/feedback eval [路径]`（命令表条数不变）。
+  **生成的模块钉的是「读法没漂」不是「派得更好」**；不重跑派活（花钱且不可复现）；
+  一条失败都没有时**不写空文件**；生成器**不进 `tests/`**（默认 `状态目录/evals/`）。
+  **代码级实证**：第一版用 `json.dumps` 拼 Python 源码 → `true/false/null` 是
+  `NameError`，`exec` 当场炸，改 `pprint.pformat`。无 schema 变更（仍 37）、
+  src 无新文件；新增 `tests/test_dispatch_eval.py`）。
+  上一版 **V1.209**（自然语言 → 选择 → 动作 —— 用户说「把命令改成选择项目 /
+  自然语言交流后给出选项确认」。`feishu/bridge.py` 新增 `ACTION_HINTS`（做完了 /
+  开工了 / 放一放，每类 4–5 说法）、`ACTION_HINT_REFUSALS`（帮我 / 请 / 要不要 /
+  能不能 / 提醒我 / 怎么 / 吗 / ？）、`ACTION_HINT_MAX_CHARS = 40`、
+  `ACTION_PICK_LIMIT = 8`；纯函数 `action_hint()` / `_longest_common_run()` /
+  `match_open_task()` / `pick_task_candidates()`；`_route_action_hint()` 插在
+  `_process` 的 `_route_capture` 之后、`channel.handle` 之前；新
+  `_send_task_pick_card()` 发「哪一条？」选择卡（按钮 value = `task:<id>`），
+  `_run_menu` 新 `task:` 前缀分支 → 出该条动作卡。`sender.task_action_card`
+  加 `prompt=""`（卡面上方一行「你说的是这条吗？」）。**三条形状约束**：
+  ① 点 `task:` 只出动作卡、不改状态（第一下只回答对象）；② 分不出胜负绝不猜
+  （并列全摆出来）；③ 请求 / 提问 / 转述 / 超 40 字一律不接，原样放行。
+  无 schema 变更（仍 37）、无新文件；新增 `tests/test_action_hint.py`）。
+  上一版 **V1.208**（动作卡扩到所有**只讲一条事务**的命令 —— 新 `Repl._card_task(task)`
+  统一形状（`_cmd_task` / `_cmd_today` 的内联写法也改调它），`/draft` `/revise`
+  `/artifact` `/accept` `/steps` `/plan` `/brief` `/note` `/followup` 各加一行。
+  **判据只有一条**：这一轮只讲这一条 → 挂；讲多条（`/all` `/role` `/nudge`）不挂
+  （一张卡只能指向一条，指向哪条都是猜）。只挂未结束事务；按钮仍是
+  `/start` `/done` `/pause`，复用窄白名单，安全边界没松。无 schema 变更（仍 37）、无新文件）。
+  上一版 **V1.207**（飞书「我能做什么」从一屏**照着发的命令**变成**能力卡** ——
+  `_menu_dispatch("help")` 由 `{"text": ...}` 改为 `{"menu": CAPABILITY_ITEMS}`，
+  分派表多一种形态「发按钮卡」；`_send_capability_card()` 一份实现，按钮路径与打字
+  路径都读表里那份清单。六项全只读：今天 / 全部事务 / 该催的 / 本周回顾 / 角色 /
+  让它改代码。**能力项不许再开二层菜单**（点下去看不到结果），带副作用的动作不进
+  这张卡。顺手删两处死码：`_menu_help_text()`（docstring 写「不教命令」、正文全是
+  「照着发 /today」）与 `_menu_today_text()`。无 schema 变更（仍 37）、无新文件）。
+  上一版 **V1.206**（飞书 `/help` 从一整段文本变成**分区卡片** —— 命令表收进
+  `help_text.py` 一份真源，CLI 用 `render_help()` 拼回**逐字不变**的原文，飞书按组
+  渲染。**三个真机坑**：① `collapsible_panel` 客户端不到 V7.9 会渲染成「请升级」
+  占位图而接口照样 `code=0`，所以**不用折叠面板**（换回去之前必须先真机验）；
+  ② 判「有没有前缀」用 `str.replace` 会因首尾空白不同而匹配不上 → 卡片 + 全文各发
+  一条，改成结尾匹配、认不出就抛异常回退文本；③ `/brief` 那条还留着 `**`（V1.91 清过
+  6 处，找不到第 7 处）。无 schema 变更（仍 37）；新增 `help_text.py`）。
+  上一版 **V1.205**（M1-b 抽认卡 —— 进对话页取一条到期单元摆成卡，答案
+  默认收起、人自评三档；**只挂 `loadChat` 不挂 `sendChat`**，且**不生成问句**
+  （提示就是 `subject` 前一截）—— 那条纪律防的是模型自出题自判分，人判不算。
+  无 schema 变更（仍 37）；新增 `js_chat_probe.py`）。
+  上一版 **V1.197**（首屏第二组升成**灵感卡** —— 照 Today AI 的灵感卡补两处：
+  每张卡写明**交付什么**（`subtitle` 一行，卡面只此一句）、每份稿子写明**交付形态与
+  篇幅 + 做完问什么**（`TASK_DRAFTS` 从 `(标题, 稿)` 二元组改成四字段 dict：
+  `emoji / title / subtitle / draft`），整组顶上一行**真依据**（`TASK_DRAFTS_NOTE`，
+  经 `chat_menu` 的 `draft_note` 下发）。**推荐说不出依据就是广告** —— Today 那条推送
+  前面先写「你的算力散热这条线正需要……」再给卡，学的是这处、不是它的文案；
+  而那句依据**必须是真的**（这几件确实只碰本地目录与测试），
+  `test_web_chat_start` 两条：`subtitle ≤ 26` 字（超一行就被 line-clamp 截掉等于没写）、
+  每份稿子含交付形态词与「做完后」。**`endpoints_read.py` 仍卡 250 行**（加 `draft_note`
+  就把 docstring 从 4 行压到 3 行换回来）；卡面上去掉 `esc(d.draft)`（稿子只进
+  `dataset.draft`，卡面只显示副标题）。**不做**每句话记一条依据、不做按记忆生成的
+  个性化选题（那正好是 V1.196 反对的「编我」）。
+  上一版 V1.196（「它从你的电脑看到的事实」—— 「它了解我 / 记住了什么」页顶
+  一行「读了哪些目录」，紧随其后四组「事实一行 + 来自哪一行」；新 `services/machine.py`，
+  前端挂在 `js_harness.py`（124 → 226 行），不动 `page.py`。缘由是 Today AI 的
+  「主动了解」：**学的是可核的磁盘事实**（路径 / 大小 / 时间 / 条数），
+  **不学散文画像与日记** —— 它那句「桌面上还摊着白天没收拾完的东西」核不了，
+  却和事实一样笃定；**它缺的那张单子我们必须有**：主动读就得先报读了哪几个目录。
+  有界扫描 `SCAN_MAX_ENTRIES=4000` / `SCAN_MAX_DEPTH=5` / 跳过 17 个依赖缓存目录，
+  超了只说「至少」并由界面按 `truncated` 写一次（服务层 `note` 只说哪个上限停的）；
+  **深度别定 3**：277 个条目的仓库会被判「扫到上限」，界面上像扫了上万才停。
+  日备份**按文件名数**（mtime 会被复制/同步改）、**连续天数以今天为终点**
+  （今天没备就是 0，不虚报过去的连胜）；`reset.py` 的 `_DAILY_TAG` 因此**转公开**
+  （`DAILY_TAG`），抄字面量就是第二个真源。事实与出处**必须两行**
+  （挤一句长话人就不去核），范围行与事实块**必须挨着**（中间隔四块就对不上号）。
+  上一版 V1.195（设置收成一页 —— 五组折叠清单「模型与引擎 / 运行与排序 /
+  通道 / 数据与备份 / 关于与位置」，一行一组「名称 · 现值 · ›」，点开才见控件；
+  前三组挂同一张 `form.set`（提交仍全量，不动 `save_settings` 先校验后落盘），
+  后两组只读挂 root；样式另立 `style_settings.py`（`style.py` 正好 250 行）。
+  **两条定稿规矩**：①**凭据只有一处写入口** —— `feishuConfigForm` 从飞书通道页
+  **搬进**设置页「通道」组，飞书页同时删表单只留状态/日志/指路（留着就是两个
+  写入口，V1.183 刚立过这条）；②**运行状态不并进来** —— 「现在怎么了」（进程/日志）
+  与「定成什么」（配置）不同寿命、不同刷新节奏，混在一起这页每次打开都在跳。
+  `settingsChannelGroup()` 取回 cfg 后**只改摘要行的 `.setg-v`、不重画整组**，
+  否则会冲掉用户正在粘的 App Secret。**别用 `offsetParent` 断可见性**：Chrome 对
+  closed `<details>` 用 content-visibility 保留布局，收起态量出「20 个 input 可见」
+  是假象（截图证明只有 5 行）。备份时间要格式化（`settingsShortTime` → `12-01 09:24`），
+  ISO 串摆在一行摘要里像密码。**页脚长度有硬上限**：`.wrap .disclaimer` 是
+  `max-width: 72ch`（约 485px / 约 38 个汉字），写长了折行且断在词中间
+  （「重 / 启」那次就是这么来的）—— 页脚就是要写短，不是写完再挤。
+  上一版 V1.194（首屏两组 —— `services/chat.py` 新 `TASK_DRAFTS` 4 条
+  任务稿（`chat_menu` 输出 `drafts`），`js_onboard.py` 就地重写成
+  「想先知道点什么」（问句 `slice(0, 4)`）+「让它做」（4 张无框白卡，
+  点一下 `cwFill()` 整段填进输入框、**只填不发**），样式另立
+  `style_chat_start.py`（`style_chat.py` 撞 250 行）。**两条定稿规矩**：
+  ①每条稿子自带边界措辞（护栏是稿子的一部分，不是旁边的小字）；
+  ②**只写引擎真能做的** —— 不出现邮件/日历/微信（本仓没这些通道），
+  抄 Today AI 的稿子会写出做不到的活（`test_web_chat_start.py` 反向钉住）。
+  `cwFill` 必须 `dispatchEvent(new Event("input"))`，否则草稿钩子收不到
+  （只赋 `value` 不派事件，切走再回来就没了 = V1.191 专门修的毛病复发）。
+  `.cw-grid` 从 `minmax(160px)` 改 260px：否则 4 条问句排成 3+1 像掉队。
+  **`endpoints_read.py` 本就 250 行满额**，加内容必须等量删；`splitlines` 数行、
+  docstring 里空行也算一行（删正文留空行 = 一行没省）。
+  上一版 V1.193（导航 12 → 6 —— 新增 `js_nav_groups.py`：
+  下拉只留 6 项 / 三组标题「我的·运行·系统」，被并掉的三堆（记忆四个侧面、
+  事务三个状态、回顾两件）各成一个**组页**，进去页内分段；每段调用**原来那个**
+  render 函数，一个字没改 —— 合并的是入口，不是代码。**唯一的形状约束**：
+  分段条 `#groupbar` 必须在 `#root` 之外（段函数进场就清空 root，放里面会被
+  第一段冲掉且不报错；`load()` 的组分支也必须在 `root.innerHTML='载入中…'`
+  之后、`try` 之前）。菜单项去药丸、三组之间靠 10px 留白分层（4px 读成一条
+  九行长清单）；角标三个收成一个 `b-owing` 挂「等着的」；`MENU_VIEWS` 保
+  15 个名，旧视图名一个不删、旧分支一条未动；无 schema 变更。
+  上一版 V1.192（简约风格减法 —— 新增 `style_chat_plain.py`
+  作为**覆盖层**拼在 CSS 链最末（后声明者胜；挪位置就「改了像没改」且不报错，
+  已用静态守卫钉住）：bot 答复去底 / 去描边 / 去绿条 + 780px 限宽（答复该读
+  像一段话，不是一个被框住的文件）、输入区平时无边框只在 `focus-within` 亮
+  `2px accent-soft`、下拉透明 + 上限 190px、派活药丸 / ↑ 圆形浅底 32px、
+  欢迎卡·状态条·chip·三栏去描边、状态条里「去配置模型」退成文字链；外加
+  `js_chat_empty.py`（空对话：`menu` 未到时先摆「正在读取…」，否则首屏几秒
+  整片白；从 `js_chat.py` 搬出以免顶破 250 行）与 `js_chat_controls.py` 的
+  「控件先藏、`fill()` 后显形」（原来打开页面先看到几个无字白方块）；
+  无 schema 变更）。
+  上一版 V1.191（草稿保留 + 长答复折叠 —— 新增 `js_chat_draft.py`
+  （**事件委托，不许再包 `buildBar`**：它不是每次重画都跑，包了等于没挂，
+  首轮走查输入框 `oninput` 还是 `null`）+ `js_chat_fold.py`（按
+  `scrollHeight > 260px` 判、只折 `.msg.bot`）+ `style_chat_fold.py`
+  （`style_chat.py` 已 245 行，加进去顶破 250）；两处都挂在 `chatScroll` 渲染钩子里；
+  草稿 key 用 `chatKey() + ".draft"` 跟会话走；无 schema 变更）。
+  上一版 V1.190（消息时间戳 —— 新增 `web/js_chat_ts.py`：覆盖 `addMsg`
+  给**刚进历史的那一条**补 `ts` 再存一次（`history_.push` 全仓只此一处，而
+  `js_chat.py` 贴 250 行改不了）；**不覆盖 `chatSave`** —— 切会话 / 迁移也调它，
+  那里末项是旧消息，补 ts 等于编时间；渲染走 `chatTsPaint`，下标复用
+  `chatMsgRowIndex`（V1.188 踩过两份 DOM 下标错位），老历史无 ts 就不显示；
+  触发点挂在 V1.189 的 `chatScroll` 里；无 schema 变更）。
+  上一版 V1.189（往上翻看历史时不再被拽回底部 —— 新增
+  `web/js_chat_scroll.py` 在 `js_chat` 之后**用同名 `chatScroll` 覆盖**上一份
+  （那边贴 250 行上限）；黏在底部（<80px）才跟随，否则只计「N 条新内容」并挂
+  「↓ 回到最新」浮标，点它恢复黏性走同一个 `chatScroll`；`scroll` 不冒泡故绑
+  `document` 捕获阶段，`#chatlog` 重建即复位；浮标 `bottom` 每次按输入栏高度现算；
+  `[hidden]` 要自带 `display:none`（V1.119 同坑）；无 schema 变更）。
+  上一版 V1.186（委派总览整页删除 —— 实时面板跟执行器搬进「后台服务」页、
+  日常可选模型清单进「设置」页（折叠 + 展开才请求 `/api/oc/options`）、
+  派发卡与 `/api/oc/dispatch` 一并下线（`tasks` 表 0 行，真实在跑的一直是
+  `/api/agent/start`）；导航只剩 对话 / 设置 / 后台服务 / 飞书通道 / 更多；
+  无 schema 变更；新增 `web/js_settings_curated.py`，删三个，已登记 §12.2）。
+  上一版 V1.185（工作台整页删除 —— 独有能力搬进对话页：定位直调
+  `POST /api/agent/reveal`、步骤清单、context_note / 用时 / 工具次数、答复
+  复制 / 导出 .md、项目改名备注移出弹层、工作区文件一层清单；物理删 11 个文件；
+  代价：安静模式与目录图形浏览随页消失；无 schema 变更；新增
+  `js_chat_project_edit.py` / `js_chat_files.py` / `style_chat_steps.py`）。
+  上一版 V1.184（彻底集中到对话页 —— 模型 / 工作模式 / 推理档三档只认
+  `oc_selection.json`（派活、执行器、飞书同一份），授权卡 / 提问 / 停止搬进
+  对话页等待条；无 schema 变更；新增 `web/js_chat_controls.py` / `js_chat_ask.py` / `style_chat_ask.py`）。
+  上一版 V1.183（工作台退出配置台 —— 模型 / 授权档的可写控件收成一行
+  只读摘要，配置只在对话页输入栏改；派活确认卡自带「带不带私人记录」勾选；
+  无 schema 变更；新增 `web/js_chat_delegate.py`，已登记 §12.2）。
+  上一版 V1.182（派活自己开一条会话 —— 没有会话时先建再说，左栏才看得见
+  今天派的活；旧的无归属轮次按目录兜成一条读数、不冒充「没有」；无 schema 变更；
+  新增 `web/endpoints_agent_session_keep.py`，已登记 §12.2）。
+  上一版 V1.181（对话左栏两级会话列表向豆包工作收口 —— 项目是分组头、
+  会话缩进排其下；改 / 删收进行尾小块、悬停会话行才露；纯视图层；无 schema 变更；
+  新增 `web/style_chat_rail.py`，已登记 §12.2）。
+  上一版 V1.180（收掉「···」菜单里的「交给它执行」—— 派活只有输入栏一枚
+  「派活」按钮；纯展示接线；无 schema 变更、无新文件）。
+  更早 V1.144（Windows 桌面安装包第一层 —— 官方 embeddable Python 拼
   `dist/Steward`（runtime + app + `desktop_main.pyw` + `install.cmd`）、
   `desktop.py` 五条纪律（探活单实例 / 独立 `--user-data-dir` 窗口 / 窗口关=服务停 /
   `pythonw` 无 stdout 全落日志 / 打包版没有 Tk 故不许 tkinter）；
@@ -202,7 +468,541 @@
   它们**不进测试、不会报红**，只能靠 `grep -rn $'\ufffd'` 找出来。改文件时
   顺手扫一遍，别让新的进来。
 
-## 当前进行中的工作（V1.176 完成 · 2026-11-24）
+## 当前进行中的工作（V1.220 完成 · 2026-12-07）
+
+**声明层接上传输层：OpenMOS 的报表目录变成一个 `query_report` 工具（无 schema 变更，仍 38，新增 `services/openmos_mcp.py`）。**
+
+- **它是什么**：一个零依赖的 MCP stdio 服务（`steward-openmos-mcp`）。`tools/list` 的 `report_code.enum` **现拉** OpenMOS 的 `GET /api/reports/catalog`，`tools/call` 把参数校验后经 `OpenMosClient` 转发。**本文件不写死任何报表**——写死就是第二真源，漂移的表现是「工具在、调用却 404」，不报错，只让模型以为自己查到了。
+- **为什么是一个工具不是六十个**：§6 定的是 `query_report(report_code, params)`。一条报表一个工具会让模型在几十个名字里挑，而「挑哪个报表」本来就该由目录回答（`title` / `answers` / `caliber` 都在里面）。名字是给人看的，code 才是给机器的。
+- **三条拒绝都回给模型**（`ToolRejected` → `isError: true` 的结果，不是 JSON-RPC error——后者被客户端当 bug 记日志，模型看不到「可用的是哪些」）：code 不在目录里（列出可见的）、**参数名没声明过**（对面会静默忽略未知键 → 拿到一份看着正常的全量数据，这是最坏的静默错，所以直接拒且**一个请求都不发**）、参数值不是标量。
+- **不判必填**：目录的 `params` 只有名字、没有「必填」；「漏传日期是返回全量还是默认当月」取决于每个 Resource 的默认行为，没逐条核实就不写 `required`。替代是**回显**：结果带 `url` / `params_sent` / `params_declared` / `caliber` / `gaps`。
+- **`tools/list` 拉不到目录不许把进程弄死**：回 `-32603` 并带上原因。进程一死，客户端只看到「连接断开」然后一直等，真实原因（OpenMOS 没起）一个字都传不出去。
+- **stdout 只走协议**：诊断一律 stderr。一行多余的 `print` 会让客户端把整个会话判成协议错误。
+- **测试**：新增 `tests/test_openmos_mcp.py` 25 条（真 `ThreadingHTTPServer` 假 OpenMOS：enum 对账 / 空目录不返回空 enum 工具 / 缺 data 列表就报错不猜 / 未声明参数一个请求不发 / 嵌套值拒 / 六类协议消息 / 目录 403 时循环不死）。手验两条失败路径：缺 env → exit 2 无 traceback；对面没起 → 一句「取不到目录」exit 2。
+- **代价照实说**：① **opencode 那侧还没接线** —— 能力配置不由本仓注入（`effective_config()` 只写 `permission`），还需在 opencode 的 mcp 段加一条指向 `steward-openmos-mcp`，那条要真机验；② 目录在一个会话里只拉一次，**会话期间新增条目看不见**；③ `OPENMOS_PRINCIPAL` 是明文环境变量，跨机前必须换签名（§13.2）。
+- **补记（同日）**：三个环境变量名提成常量（`openmos.BASE_URL_ENV` / `TOKEN_ENV`、`openmos_mcp.PRINCIPAL_ENV`），`test_manual_contract.EXPECTED_ENV_VARS` 从服务层 import 而不抄字面量。**这是 V1.220 首次交付时的欠账**：手册写了 `OPENMOS_BASE_URL` 却没登记进白名单，`test_manual_has_no_invented_env_var` 当场红。教训与 V1.96 那条同源 —— **手册里的名字必须有代码这一侧的来源**，否则两边各改各的，用户照着设了却毫无效果。行为零变化。
+- **版本**：V1.219 → V1.220；无 schema 变更（仍 38）；新增 `services/openmos_mcp.py`（已登记 §12.2）、`tests/test_openmos_mcp.py`（tests 不进 §12.2）。
+
+## 上一版（V1.219 完成 · 2026-12-07）
+
+**FreeAgent 侧的边界先立起来：调 OpenMOS 只有一个出口（无 schema 变更，仍 38，新增 `services/openmos.py`）。**
+
+- **为什么先做这一项**：用户说「先把 FreeAgent 工作完成吧」。身份表（V1.217/218）已经能回答「谁是谁」，但它还没被任何人用 —— 真正需要它的地方只有一处：**发出请求时带 `X-Principal-Id` 去调 OpenMOS**。这一层不依赖对方先改，可以在本仓独立验收。
+- **它不是工具层**：工具（§6 的 1+N）是给引擎看的声明；这一层只管传输。分开是因为「权限被拒」与「工具不存在」是两种失败，混在一个函数里迟早互相冒充。
+- **三条硬约束**：① 必须带 principal，没有就不发；② fail-closed，连不上 / 4xx / 返回不是 JSON 全抛 `OpenMosError`，**绝不返回 `{}` 或 0**；③ 不重试（§5.1 不做断线重连 —— 重试把「对面挂了」变成「这边卡三分钟」，人只看到转圈）。
+- **默认只许回环**：`127.0.0.1` / `::1` / `localhost` 之外要 `allow_remote=True`。这是 L1 的直接应用。
+- **配置**：`OpenMosConfig.from_env()` 读 `OPENMOS_BASE_URL` / `OPENMOS_TOKEN`，缺项抛。密钥不进 `config.json`。
+- **不动**：`App` 没装配它（没有调用者）—— 装配等 §6 工具声明；身份服务、飞书链路、schema 全不动。
+- **测试**：新增 `tests/test_openmos.py` 17 条（头齐全 / `X-Turn-Id` 只在有时发 / POST JSON / 空参数不发 / 空体 / 403 带 status 与下一步 / 不可达 / 200 回 HTML / 502 网关页 / 空 token / 非回环拒绝 / localhost 放行 / 缺 principal 一个请求都不发 / `from_env` 缺项）。
+- **版本**：V1.218 → V1.219；无 schema 变更（仍 38）；新增 `services/openmos.py`（已登记 §12.2）、`tests/test_openmos.py`（tests 不进 §12.2）。
+
+## 上一版（V1.218 完成 · 2026-12-07）
+
+**身份表开始有真数据：飞书桥接启动时把白名单每张脸登记成一个人（无 schema 变更，仍 38）。**
+
+- **为什么是启动时、不是收到消息时**：白名单是人写进配置的确定值，拼错在启动时就能看出来 —— 所以「这张脸是一个新的人」有依据可写进 `evidence`。消息路径拿到的标识可能来自任意输入，「不认识就建」会让每拼错一次都静默多出一个查不到的人。启动时做还换来可复现：表里有什么来自配置，不取决于「谁先来打招呼」（重装后同一份配置长出不同的表，是最难查的一类差异）。
+- **改法**：`PrincipalService.ensure(alias, *, display_name="", evidence)` 幂等建人；`create` 加 `evidence` 形参（默认 `"created"`）；`bridge.bootstrap_principals(app, allowed_users)` 在 `main()` 装配里、任何消息之前调一次，**失败即抛**。
+- **一条边界写进 docstring**：`ensure` 只许对**配置里的确切值**调用，不许当 recognize-or-create 用 —— 它是本仓唯一一处会「自动建人」的地方。
+- **不动**：消息处理路径一行未接（既不建人、也不查人）；`ChannelService` / 白名单判定 / 去重 / 授权全不动。
+- **代价照实说**：① 白名单的人有了 `user` 行，但**还没有任何权限判断在用它** —— 只回答「有人」，不回答「有权」；② `display_name` 是空串（配置里只有 open_id），界面显示人只能退回 alias；③ 白名单删人**不会**自动删 `user` 行 —— 没做 reaper，也不该自动删（删错比留脏更贵）。
+- **测试**：`tests/test_principal.py` 26 → 32 条（`TestEnsure` 2 + `TestBootstrap` 4），全绿。
+- **版本**：V1.217 → V1.218；无 schema 变更（仍 38）；无新文件。
+
+## 上一版（V1.217 完成 · 2026-12-07）
+
+**Step 0 落地：canonical principal 身份表（schema 37 → 38，新增 `services/principal.py`）。**
+
+- **为什么先做这一步**：架构文档 §10 的六步里身份排最前，它是「答案可见范围 ≤ 提问者权限」的判据来源。没有它，每条权限判断只能拿 `open_id` 当人，而同一件事会有三张脸（飞书 / 工号 / 手机）来问。
+- **表**：`users`（一人一行，`primary_alias` 唯一索引）+ `user_links`（一 alias 一行，`evidence` NOT NULL，`ON DELETE CASCADE`）。一版建两张（`_DOMAIN_STEPS` keyed-38，先例 v15 / v19 / v36）。
+- **三条规则**（抄 QM）：① **link 不创造权限** —— 模块里没有一个 `grant`；② **必须留证据** —— `evidence` 空白即 `ValidationError`；③ **必须可逆** —— `merge` 搬脸时 `evidence = evidence || [merge …]`，原始证据不覆盖。
+- **一条硬决定**：`link` 遇到「这张脸已在别人名下」**不静默搬**，报 `ConflictError`，要合走 `merge`。自动合并把两个人混成一个，而混错之后查询照常返回、答案是别人的 —— **没有症状的错**。
+- **两处语义边角（写测试时撞出的真矛盾）**：① 主标识 + 还有别的脸 → 拿掉必须给 `new_primary` 接班人；② 主标识 + **最后一张脸** → 直接连人删，此时**传 `new_primary` 报错**（人马上就没了，接班人无从落地；静默忽略它比报错更坏）。第一版把①②写成同一条检查，`test_unlink_last_face_removes_the_person` 当场红 —— **一条永远无法执行的规则，等于没有规则**。
+- **文件名 principal 不是 identity**：`feishu/identity.py` 已存在（探测 bot 自身 open_id），同名在 import 与检索上都易错；且架构文档全篇术语是 "canonical principal"。装配在 `App.principal` 一处。
+- **不动**：飞书 / Web / 委派链路一行未接（本刀只建表与服务）；`feishu/identity.py`、审批链、状态机、其余表全不动。
+- **测试**：新增 `tests/test_principal.py` 26 条全绿（格式拒绝 7 / 解析 3 / link 5 / merge 3 / unlink 6 / v38 表存在 1）；`test_doc_contract` + `test_manual_contract` 84 条仍绿。
+- **版本**：V1.216 → V1.217；**schema 37 → 38**；新增 `services/principal.py`（已登记 §12.2）、`tests/test_principal.py`（tests 不进 §12.2）。
+
+## 上一版（V1.216 完成 · 2026-12-07）
+
+**架构口径从「三层」改成「两产品一条边界」：`docs/三层架构-Engine-Core-Tools.md` 整篇重写（纯文档，无代码变更、无 schema 变更、无新文件）。**
+
+- **起因**：用户说「让 OpenMOS 回归企业管理原件本身，把内置 Agent 独立出来，本来就是运行在 OpenMOS 的 REST 接口和企业知识库之上」。随后连问三次「设计完整了吗」。
+- **原口径的错**：V1.215 是「Engine 一份规格／实现两份、Core 一份」，即**一个 Agent、两个 scope**。它要另造第三条腿（独立 Core 仓），而维护者只有一个人。
+- **改后的骨架**：**OpenMOS 提供确定性的数据与规则；FreeAgent 提供理解、编排与解释；两者之间只有一条 REST 边界，没有共享运行时。** OpenMOS 不含对话能力（内置 Agent 退役），FreeAgent 不含业务知识。
+- **分叉问题是被删除、不是被解决**：既然 `agent_loop.py` 退役（§9.1），只剩一份引擎在 FreeAgent 侧，31 号文档担心的「两份实现会漂」随之消失。**代价照实说**：换来一个依赖——FreeAgent 绑死 OpenCode，V2 换过服务器 API 契约，靠 `detect_opencode_version` + 探测失败即 `raise` 守（**不许改成「探不到就按 V1 试」**，那是静默失效）。
+- **三个前置决定（用户 2026-12-07 拍板）**：① 部署先同机、以后跨机（回环 + 共享密钥，不做证书/服务发现/重连）；② 内网**可以**连外部模型 API；③ 四个垂直 agent 归管理员维护、以后放给业务主管（留在 OpenMOS 侧，作「被调用的专家」，FreeAgent 像前台分诊）。
+- **第 ② 条改了架构性质**：安全从「物理隔离」变成「策略控制」。新增三档数据（可出 / 脱敏后出 / 不许出）、双模型（敏感走本地、通用走外部）、出网审计（只记送了什么字段和 token 数，不记内容）。**三档清单必须人评审，不能靠模型判断敏不敏感。**
+- **四项新硬内容**：① canonical principal（`users` + `user_links`，抄 QM 的 link 三规则：**不创造权限、必须留证据、必须可逆**）；② `query_report` + 报表目录取代 26 个查询工具（**43 个报表 Resource 本身就是现成声明层**——这修正了此前「声明层要从零建」的判断）；③ 写操作三档（读写全放、写不改金额 AI 执行事后告知、改金额必须人确认）；④ **答案可见范围 ≤ 提问者权限**（老板问成本只回私聊，不回车间群）。
+- **一句话可验收**：报表回答「是多少」，AI 回答「为什么」；**金额一律由确定性代码算，AI 只选口径、作解释、报异常**。
+- **五个验收判据**：同一问题问三次同一个数字 / 能说清口径 / 能追溯到人 / 高频 3 秒出数 / 无权限的人问不出数据（返回明确拒绝，不是空数据）。
+- **剩余未决**（写进 §13.2）：`query_detail` 要不要做 / 记忆与业务数据的边界 / 跨机时 `X-Principal-Id` 要签名 / 三个首批场景各写一行验收样例。
+- **版本**：文档 V1.216；无代码变更、无 schema 变更（仍 37）；无新文件（原文件重写，文件名保留是为不破坏设计文档、本文件、openmos 指针三处引用）。
+
+## 上一版（V1.215 完成 · 2026-12-07）
+
+**跨仓架构文档落地：`docs/三层架构-Engine-Core-Tools.md`（纯文档，无代码变更、无 schema 变更）。**
+
+- **它定什么**：`freeagent` + `openmos` + `OpenCode` 三者的**边界**，不是实现契约（契约仍是设计文档）。跨两个仓，故单独一份，`openmos/docs/01-设计篇/AI-Agent/三层架构（Engine-Core-Tools）跨仓指针.md` 只放指针，不放正文 —— 两份必然漂移。
+- **修正后的口径（重要）**：**Engine 统一规格、实现允许两份；Core 只该有一份；Tools 统一契约、执行体各自为真源。**（**已被 V1.216 改写**：只剩一份引擎，见上。）
+- **为什么 Engine 不统一实现**：`openmos/.../31-引擎层OpenCode翻译设计.md` 已论证——OpenCode 是单用户本地高信任工具，OpenMOS 是多用户服务端低信任组件，四项产品语义（权限 / 循环预算 / 会话生命周期 / 可靠性）必须分叉。**所以「换成直接跑 OpenCode」是错的**，本文档接受该结论。
+- **重复的实测**：循环两份（`agent_loop.py` 920 行 vs `engine_host.py` 起本体）、飞书两份（385 行 vs `freeagent/feishu/`）、技能两套、审批两套。真正重复的是**规格**，不是轮子。
+- **三条越界判据**：Engine 里出现 `import openmos` / Core 里出现业务状态流转知识 / 工具内部再起一次 LLM 调用。
+- **照搬 QM**：组织定安全基线、更窄 scope 只能收紧；共享房间读不到个人记忆。降级照实说：容器沙箱搬不过来（工厂 Windows 直连 FOCAS），只能进程内隔离 + 权限点 + 审计。
+- **代价**：两份引擎实现一定会漂，只能靠「两边都跑」的契约测试守；只跑一边等于没有。（**V1.216 删掉了这条**：只剩一份实现。）
+- **版本**：文档 V1.215；无代码变更、无 schema 变更（仍 37）；新增 1 个文档 + openmos 侧 1 个指针。
+
+## 上一版（V1.214 完成 · 2026-12-06）
+
+**一个词只能指一个状态：动作卡第三枚「放一放」→「等会再做」（无 schema 变更、无新文件）。**
+
+- **起因**：V1.213 真机点「放一放」，事务 `ACTIVE → INBOX`。而「放一放」在本仓一直另指 **`BLOCKED`（要记下在等谁）**——`/wait`、Web 详情页 blocked 按钮、`test_manual_contract._UI_LABEL_FOR_ACTION` 都这么叫。**同一个词两个所指**：人点完以为它还停在原地，实际已回队列。
+- **第一性原理**：按钮文字是对将要发生的事的**承诺**。`/pause` 的实现就是 `set_state(INBOX)`（`services/tasks.py`），要么让字说真话，要么让代码去做字说的事。后者要新增 `TaskState.PAUSED`：迁移 schema + 过状态机 + 四文档 + 验收矩阵 —— 为一个"暂停"的想象付一次迁移，不划算。
+- **改法**：`sender.TASK_ACTION_LABELS = {"start": "开始做", "done": "做完啦", "pause": "等会再做"}`，卡片从表里取；**不是**在三处各写一份字面量。选「等会再做」而非新造词：Web 详情页与使用说明书对同一动作本来就写这四个字。
+- **一份说法靠测试钉住**：Web 那份是 JS 字符串、import 不到 → `TestButtonSaysWhatItDoes` 逐字对账（飞书按钮 == `js_detail` 的 `inbox` / 不得为「放一放」/「放一放」仍只归 `blocked` 且仍问「在等谁」）。漂移会红，不靠人记得。
+- **代价照实说**：① 历史变更块（V1.65/66/207/208）里仍写「放一放」—— 那是当时的事实，不改，读时以 V1.214 为准；② 「等会再做」读起来温和，行为确实是回队列，**不保进度**；③ `ACTION_HINTS` 里「放一放」仍映射 `/pause`（单说一句没有「等谁」，只能是回待办），说明书补了这句。
+- **不动**：`/pause` 实现与状态机、窄白名单与按钮 `value`、`/wait` 的 `blocked` 语义、schema（仍 37）、真机验收矩阵格子判定。
+- **测试**：`TestButtonSaysWhatItDoes` 3 条；`test_card_button_command.py` 44 → 47 条全绿，连带 `test_action_hint` / `test_menu_click` / `test_help_card` / `test_manual_contract` / `test_doc_contract` / `test_cli` 共 279 条全绿。
+- **版本**：V1.213 → V1.214；无 schema 变更（仍 37）；无新文件。
+
+## 上一版（V1.213 完成 · 2026-12-06）
+
+**一次点击必须留下痕迹：「收到」与「执行了」各一行（无 schema 变更、无新文件）。**
+
+- **起因**：真机实证 —— 用户在飞书里手点「做完啦」，事务 `inbox → done`，库 `updated_at` 18:28:49.392860，收到的 websocket 帧 18:28:49.383，**差 9 毫秒**；而 `feishu.log` 里**一行业务日志都没有**（只有二进制 DEBUG 帧）。
+- **第一性原理**：**「点了没反应」是两个相反的问题** —— 事件没到（客户端 / 权限 / 过期卡）vs 到了没执行（代码 / 白名单 / 异常）。日志对两者都沉默，就等于两个都查不了。
+- **改法**：`_card_action` 分派**之前**写 `【卡片点击】收到 …`（一处写，覆盖七八种卡）；`_run_card_command` 成功路径补 `【动作卡】已执行`（与既有「被拒」「出错」凑成三态）；`_run_menu` 的 `task:` 分支补 `【菜单】选了事务`。
+- **代价照实说**：① 每次点击多两行 INFO（点击本就稀疏）；② `event_id` 便于与飞书后台对账，但它不是凭据、不含内容；③ 空载荷不打「收到」—— 含糊的「收到」比没有更坏。
+- **不动**：窄白名单、三态答复形状、卡面文案、审批凭据流程、schema（仍 37）、真机验收矩阵的格子判定（只在表 1 抬头补一句「先看有没有第一行」）。
+- **测试**：`TestClickLeavesATrace` 2 条（收到 + 已执行都留痕 / 空载荷不假装收到）；`test_card_button_command.py` 42 → 44 条全绿。
+- **版本**：V1.212 → V1.213；无 schema 变更（仍 37）；无新文件。
+
+## 上一版（V1.212 完成 · 2026-12-06）
+
+**回归钉存下当时的阈值：调上限不算读法漂移（无 schema 变更、无新文件）。**
+- **起因**：`hit_tool_cap` / `hit_time_cap` 是拿 `max_tool_calls` / `max_seconds` **比出来**的，但生成时只存结论、运行时用今天的默认值 → 把上限从 40 调到 60（合法变更）会让**所有历史用例一起红**。
+- **第一性原理**：**红得不对的红，几次之后就没人数了。** 一条回归钉只有在「它红 = 真有一件事变了」时才有人看。
+- **改法**：`eval_case` 产物加 `limits: {tool_calls, seconds}`；生成的模块 `observe(row, max_tool_calls=case["limits"]["tool_calls"], max_seconds=case["limits"]["seconds"])`。默认语义 / 字段 / 文件位置一律不变。
+- **代价照实说**：① 阈值变更后旧快照**不会**提醒「新阈值下判定变了」—— 那是另一件事，得人主动重跑一遍看影响面；② `limits` 与 `agent_turn` 常量同值但不是第二真源 —— 它记的是**历史值**。
+- **不动**：`observe()` 签名与默认值、`/feedback obs`、默认文件名、`--all` 的两份分离、审批链、schema（仍 37）、真机验收矩阵。
+- **真机实证（2026-12-06）**：`dispatch-failed.py`（3 条）+ `dispatch-all.py`（7 条）重生成 → 一起跑 **10 passed**。
+- **测试**：`tests/test_dispatch_eval.py` 11 → 13 条全绿。
+- **版本**：V1.211 → V1.212；无 schema 变更（仍 37）；无新文件。
+
+## 上一版（V1.211 完成 · 2026-12-06）
+
+**回归钉补覆盖面：成功轮次也钉进来（无 schema 变更、无新文件）。**
+
+- **起因**：V1.210 只钉失败轮 —— 它答「出过的事还会不会再出」。但读法在**成功轮**上同样会漂，而那种漂移不会有任何红：没有红就没人问。
+- **第一性原理**：**两件事不能混成一件。** 两个问题 → 两个开关（默认 / `--all`），不是把默认改严。
+- **改法**：`eval_case(row, *, only_failures=True)`；`export_eval(..., include_ok=False)`；回执 `{count, failed}` → `{count, kept, failed}`；默认 `evals/dispatch-failed.py`、`--all` 用 `evals/dispatch-all.py`（**两份不互相覆盖** —— 否则一次 `--all` 会悄悄把「只钉失败」那份换成几百条绿）；用例 id 前缀 `F-` / `O-`。
+- **代价照实说**：① `--all` 条数随轮次线性涨（真机 7 轮 = 7 条），历史长了文件会很大，适合「大改读法后跑一次」，不适合常驻 CI；② 前缀只区分当时成没成，**不区分这轮做对了没有**（`ok` 只表示跑完了）；③ 生成物仍不进 `tests/`。
+- **不动**：`observe()` 字段、`/feedback obs`、**不带 `--all` 时的默认行为与 V1.210 逐字一致**、审批链、schema（仍 37）、真机验收矩阵。
+- **真机实证（2026-12-06）**：真库 7 轮 → 7 条（失败 3）→ `evals/dispatch-all.py` → `pytest` **7 passed**。
+- **测试**：`tests/test_dispatch_eval.py` 8 → 11 条全绿（含「今天生成的模块必然全绿」这条反向钉子）。
+- **版本**：V1.210 → V1.211；无 schema 变更（仍 37）；无新文件。
+
+## 上一版（V1.210 完成 · 2026-12-06）
+
+**失败轮次变成一条会报红的测试 —— 「生产 trace → 回归钉」（无 schema 变更、src 无新文件）。**
+
+- **起因**：用户问「DiscoveryLoop + Codex 这个组合，自己进化，有值得借鉴的地方吗」，接着「落地吧」。两个 Loop 的共同环是：**外部真值 → 可回指证据 → 改产物 → 改完重测**。FreeAgent 已有前三段（`unjudged` 一等公民 + 两条闸门、`dispatch_observation` 的可重放观察、SM-2），缺「证据变成一条会报红的断言」。
+- **第一性原理**：**自我进化的产物必须是一个别人能复核的判断，不是一段自我评价。** 所以不生成「反思」，只生成 `pytest` 用例。
+- **改法**：`EVAL_EXPECT_KEYS` 只收「对同一份 `steps_json` 的读法」那几格（status / ok / reason / tool_calls / step_count / command_calls / unique_command_targets / edit_calls / files_touched / hit_tool_cap / hit_time_cap）—— 放 `text` 进来等于拿模型的话当验收；`eval_case` **成功轮次返回 None**；`render_eval_module` 生成参数化模块；`export_eval` fail-closed；入口 `/feedback eval [路径]`。
+- **一条代码级实证**：生成的是 **Python 源码**，第一版用 `json.dumps` → `true/false/null` 在 Python 里是 `NameError`，`exec` 到第 34 行就炸（测试当场抓住），改 `pprint.pformat`。**「两种语言长得像」≠「可以直接搬」。**
+- **代价照实说**：① 证明的是**读法没漂**，不证明「这类活派得更好」—— 后者要真跑（M3 边界任务集，未做）；② 只覆盖 `workbench_turns`，飞书委派轮次不进表，燃料仍 7 轮（3 条失败）；③ 生成器不进 `tests/` —— 自动化产物直接进评测集，等于让进化器改自己的考卷；④ 期望值来自当时那一轮，**若那一轮读法本来就错，钉住的是错的读法**（模块 docstring 写明：红了先问是不是该换读法）。
+- **不动**：`observe()` 字段与语义、`/feedback obs`、审批链、schema（仍 37）、真机验收矩阵。
+- **真机实证（2026-12-06）**：真库 7 轮 → 3 条失败 → 写到 `C:\Users\fanli\.freeagent\evals\dispatch-failed.py`，`pytest` 直接收集 **3 passed**。
+- **测试**：`tests/test_dispatch_eval.py` 8 条全绿（含两条反向钉子：它对自己的用例必须绿 / 读法一漂必须红）。
+- **版本**：V1.209 → V1.210；无 schema 变更（仍 37）；src 无新文件。
+
+## 上一版（V1.209 完成 · 2026-12-06）
+
+**自然语言 → 选择 → 动作：命令改成选择，两次点击换零次猜（无 schema 变更、无新文件）。**
+
+- **起因**：用户把方向说得比 V1.207/208 时更具体：「**能否把命令改成选择项目？或者自然语言交流后，给出选项进行确认？**」。前两版让答复后面有按钮，但入口仍是「得先说点什么、还得带 id」。
+- **第一性原理**：一句话里有两个信息 —— **做什么**（动作）与**对哪条做**（对象）。人说话常只给一个。这一层不猜缺的那个：**缺什么就问什么，一次只问一件事**。
+- **三次问答**：① 说「周报做完了」→ `action_hint()` 认出 `/done` + `match_open_task()` 找到唯一最像的一条 → 发动作卡，标题上方一行「你说的是这条吗？（「做完了」）」；② 分不出胜负或一条都不像 → 「哪一条？」选择卡（`_send_task_pick_card`，按钮 value 只带 `task:<id>`）；③ 点一条 → `_run_menu` 的 `task:` 分支 → 出那条的动作卡，**状态一个都不改**，再点才生效。
+- **三条形状约束**：① **点 `task:` 只出动作卡** —— 第一下只回答「对象」，改状态等于替人补了第二个信息；② **分不出胜负绝不猜** —— 并列全摆出来（上限 8 条），猜错一条的代价是改错事务；③ **请求 / 提问 / 转述不接**：含「帮我 / 请 / 要不要 / 能不能 / 提醒我 / 怎么 / 吗 / ？」或超 40 字 → 原样交回正常流程（否则会建出一条叫「周报做完了」的假待办）。
+- **识别全在规则层，不过模型**：`ACTION_HINTS` 每类 4–5 个说法；`_longest_common_run` 是最长**公共连续**片段（滚动数组 DP），`ACTION_HINT_MIN_RUN = 2` 字起算，取唯一最大。
+- **卡面那行字是必须的**：卡片自己长着三个一样的按钮，没有 `prompt`（`sender.task_action_card` 新加，默认空 = 旧调用一字不变）用户会以为是随便弹出来的 —— **按钮必须有来由**。
+- **代价照实说**：① 三次点击比 `/done <id>` 慢，换的是不用记 id；② 词表小，没进表的说法不触发；③ 40 字是硬阈值；④ 选择卡最多 8 条，事务再多应直接用 `/all`。
+- **不动**：`_run_card_command` 窄白名单与按钮语义、审批链、schema（仍 37）、真机验收矩阵。
+- **测试**：新增 `tests/test_action_hint.py` 23 条全绿；`test_menu_click` / `test_menu` / `test_card_button_command` / `test_usability` / `test_doc_contract` 连带 241 条全绿。
+- **版本**：V1.208 → V1.209；无 schema 变更（仍 37）；无新文件。
+
+## 上一版（V1.208 完成 · 2026-12-06）
+
+**动作卡从「两条命令」扩到「所有只讲一条事务的命令」——看完就能点（无 schema 变更、无新文件）。**
+
+- **起因**：V1.207 拆掉了入口菜单的命令墙，但真正会走的那条路还差一截：`/brief` 看完想开工、`/note` 记完想收尾、`/draft` 出稿想采纳，都还得出入手打 `/start <id>`。动作卡原来只在 `/today` 与 `/task` 后面出现。
+- **第一性原理**：判据只有一条 —— **这一轮是不是只讲这一条事务**。是就挂；讲多条（`/all` `/role` `/nudge` `/decisions`）不挂，因为**一张卡只能指向一条，指向哪条都是猜**。
+- **改法**：新 `Repl._card_task(task)` 统一形状（`_cmd_task` / `_cmd_today` 的内联写法也改调它，一份实现）；九个命令各加一行：`/draft` `/revise` `/artifact` `/accept` `/steps` `/plan` `/brief` `/note` `/followup`。
+- **不挂的**：`/move` `/unrole` `/dod` `/today-pin`（配置类，下一步多半不是动状态）、`/start` `/done` 本身（刚做完，按钮是噪音）。只挂**未结束**事务。
+- **代价照实说**：① 一次只挂一条，多条的列表页仍无按钮；② `/draft` `/steps` `/plan` 走模型，测试覆盖的是同一个 `_card_task` 入口而非那三行的运行时；③ 挂卡在命令成功之后，出错那一轮不挂（`/followup` 对非 wait 类报错 —— 对的，出错不该再给按钮）。
+- **不动**：按钮仍是 `/start` `/done` `/pause`，复用 `_run_card_command` 窄白名单，**安全边界没松**；审批链、schema（仍 37）、真机验收矩阵。
+- **测试**：`test_card_button_command.py` 新增 `TestSingleTaskCommandsCarryCard` 4 条，该文件 42 条全绿。
+- **真机实证（2026-12-06，飞书客户端）**：能力卡六按钮正常渲染；点「今天该做什么」出今天视图；发 `/artifact <id>` 后自动挂动作卡；点「开始做」→ 状态变「进行中」、卡面 toast「已start」；测试事务已 `/task-del` 清掉。
+- **版本**：V1.207 → V1.208；无 schema 变更（仍 37）；无新文件。
+
+## 上一版（V1.207 完成 · 2026-12-06）
+
+**飞书「我能做什么」从一屏照着发的命令，变成一张能点的能力卡（无 schema 变更、无新文件）。**
+
+- **起因**：用户原话「**使用命令式交互，是不友好的**」。V1.206 只把 `/help` 做成了卡片，「要记命令」的负担一点没减 —— 入口菜单「我能做什么」点下去，回的仍是一屏「照着发 /today」。
+- **第一性原理**：菜单的意义是**识别优于回忆**（12.1.3：菜单回复不许以「发 /xxx」结束）。旧实现违反得很隐蔽：`_menu_help_text()` 的 docstring 写着「**给命令本身，不教命令**」，正文却全是「照着发就行」。**docstring 不是契约，正文才是。**
+- **改法**：① `_menu_dispatch("help")` 由 `{"text": _menu_help_text()}` 改为 `{"menu": list(CAPABILITY_ITEMS)}` —— 分派表新增第三种形态「发按钮卡」；② 新 `_send_capability_card()` 一份实现，`_run_menu`（按钮）与 `_route_menu`（打字）**都调它、都读表里那份清单**（加菜单项 = 加一行，不是加两处）；③ `CAPABILITY_ITEMS` 六项，全只读：今天 / 全部事务 / 该催的 / 本周回顾 / 我有哪些角色 / 让它改代码；④ 表里补 `all` / `nudge` / `week` 三个 view 落点。
+- **两处形状约束（下次动这张卡先看）**：① **能力项不许再返回 `{"menu": ...}`** —— 点一次又出一张卡，人能一直点却永远看不到结果；② **带副作用的动作不进这张卡** —— 「我能做什么」是看清单，不是授权执行。
+- **顺手删两处死码**：`_menu_help_text()`（那屏命令）、`_menu_today_text()`（返回 `"__VIEW__/today"` 的旧标记，早被 `{"view": "/today"}` 取代）。
+- **代价照实说**：① 六项比入口卡四项多，选择开销更大 —— 但这是用户主动问「你会什么」，入口卡仍克制在四项；② 命令表没消失，`/help` 仍在，只是不再被推给所有问「你能干什么」的人；③ 这张卡只解释能力，**不能替他做事**；④ 六项里**只点过「今天该做什么」一项**（真机出今天视图），其余未点。
+- **不动**：命令表内容、`help_text.py`、`/help` 卡片、`_USAGE` 与逐条断言、审批链、schema（仍 37）、真机验收矩阵。
+- **测试**：`tests/test_menu_click.py` 改 3 条 + 新增 `test_every_capability_button_lands_somewhere`（逐项查落点 + 禁二层菜单），19 条全绿。**全量曾 1 条 flaky（`test_stop_kills_and_returns_state` 的 `ConnectionAbortedError`，单跑通过，与本版无关）。**
+- **版本**：V1.206 → V1.207；无 schema 变更（仍 37）；无新文件。
+
+## 上一版（V1.206 完成 · 2026-12-06）
+
+**飞书 `/help` 换成一张分区卡片：命令表收成一份真源，两种渲染（无 schema 变更；新增 1 个模块 + 1 个测试文件）。**
+
+- **起因**：用户要「飞书端交互和豆包 / WorkBuddy 对齐」，并说「方便使用是关键」。结构化动作（审批 / 提问 / 进展 / 事务卡）早就是卡，**唯一还在发纯文本的出口是普通答复**，而它最糟的一处是 `/help`：50 多条命令排成一段，飞书自动折成「展开」后仍只能从头读到尾。
+- **第一性原理**：`/help` 是「找不到东西」的地方，它的价值等于「多快能定位到那一条」。命令本来分 8 组 —— 那是**目录**，不是文章。
+- **一份真源（L3 / L8）**：新 `help_text.py` 存 `HELP_SECTIONS`（8 组 80 行）；CLI 走 `render_help()` 拼回整段（**逐字等于旧 `_HELP`**，基线比对 3691 字符零差异）；飞书按同一份数据渲染。`heading` 与 `title` 分开是因为两条的收尾空格本来就不同。
+- **三个真机坑（都是「能发出去 ≠ 用户能看到」）**：
+  - ① **`collapsible_panel` 不可用** —— 客户端不到 V7.9 渲染成「请升级至最新版本客户端，以查看内容」占位图，接口照样 `code=0`、日志照样「已发帮助卡」。**只有真机能看见。** 退成「分区」（组名当目录，滚过去）。
+  - ② **同一句说了两遍** —— 判前缀用 `reply.text.replace(render_help(), "")`，首尾空白不同 → 匹配不上 → `prefix` 成了整份命令表。改成**结尾匹配**，认不出就抛异常回退文本。
+  - ③ **`**` 漏了 1 处** —— `/brief` 那条还写着 `**实发的那份简报**`。V1.91 手工清过 6 处，这就是「人工找得到 6 处、找不到第 7 处」的实证。
+- **改法**：`help_text.py` / `cli/app.py` 的 `_HELP = render_help()` / `sender.help_card()` + `send_help_card()`（正文 `plain_text`：`<id>` 在 `lark_md` 里会被吞）/ `bridge` 的 `_wants_help_card()` 与发送分支。卡尾三个只读按钮（今天 / 全部事务 / 角色脉络）复用 `VIEW_CHOICE_ACTION`，**不需要新回调、不需要审批凭据**。
+- **代价照实说**：① 卡片不能折叠，80 行靠组名目录滚，比「八个面板点开」差一档；② 客户端升级后想换回折叠面板，**必须先真机验**（这次就是照官方文档写的，文档说支持、真机说占位图）；③ 只认纯 `/help`；④ 普通问答形态一个字没改。
+- **不动**：命令表内容与语义（一条没增删）、`_USAGE` 与逐条断言、审批链、schema（仍 37）、真机验收矩阵。
+- **测试**：新增 `tests/test_help_card.py` 11 条（同源 / 每组一块且逐字等于 CLI / **反向钉子**：正文必须 `plain_text`、不许出现 `collapsible_panel` / 按钮走 `run_view` 且带 chat / `update_multi` / `_wants_help_card` 三态）。**全量 exit 0 + 20 条未验证（基线）。**
+- **版本**：V1.205 → V1.206；无 schema 变更；新增 `help_text.py`（已登记 §12.2）、`tests/test_help_card.py`。
+
+## 上一版（V1.205 完成 · 2026-12-06）
+
+**M1-b 抽认卡：到期单元自己上门，进对话页就问一条（无 schema 变更；新增 1 个前端模块 + 1 个端点）。**
+
+- **起因**：V1.204 把学习账做成页，但人得自己想起来点进去 ——「它记得该考你」与「它真的来考你」之间差一步。
+- **第一性原理 + 为什么它不违反 M1「用任务而不是用提问」**：那条防的是**模型自己出题、自己判分**。抽认卡把两件事都交出去：题不是它出的（就是 `subject` 原文，不生成问句 = 不给改写留口子），判分不是它判的（答案摆在卡里，人对着看 —— **人是真值持有者**）。
+- **改法**：`GET /api/learning/probe`（只回一条，按 `due_at` 最早；**不挑「最重要的」** —— 挑就要权重就要人给分；无到期回 `{"item": null}` 不回 404）+ `web/js_chat_probe.py`（`chatProbe` 摆卡：`subject` 前 14 字做提示、答案默认收起、三个按钮 → review）+ `js_chat.py` 的 `loadChat` 末尾一行调用 + 样式并入 `style_learning.py`（`.probe*`）。
+- **两处形状约束（下次动这卡先看）**：① **答案必须默认 `hidden`** —— 先摊开就只剩「确认了一下」；② **只挂 `loadChat`、不挂 `sendChat`** —— 每轮都弹会从提醒变成唠叨（`TestChatProbeCard.test_mounted_only_on_loadchat` 反向钉住）。
+- **代价照实说**：① 只测「这条还在不在」，测不了「会不会用」（M3 边界任务集仍未做）；② 自评可被敷衍，所以界面必须摆答案原文、不能问「你记住了吗」；③ 只覆盖 `fact`；④ 一次一张，不排队；⑤ `js_chat.py` 从 250 压回 250（加 2 行、并掉原两行注释）。
+- **不动**：SM-2 与两条闸门、`learning_page` / `review_item`、schema（仍 37）、学习账页、真机验收矩阵。
+- **测试**：`test_web.py` +2（无到期回 null / 只回最早到期）；`test_web_usability_js.py` 新增 `TestChatProbeCard` 5 条。
+- **版本**：V1.204 → V1.205；无 schema 变更；新增 `web/js_chat_probe.py`（已登记 §12.2）。
+
+## 上一版（V1.204 完成 · 2026-12-05）
+
+**学习账补界面：从「只有端点」到「看得见、点得动」（无 schema 变更；新增 2 个前端模块、1 个测试类）。**
+
+- **起因**：V1.203 把学习单元做进端点，但页面上一个字都没有 —— 只有 API 的功能等于只有开发者能用。用户问「易用性已经可以对标豆包了吗」，这就是最刺眼的一条。
+- **第一性原理**：这页只承担一件事 —— 让人看得见它在学什么、点得动一次抽测。**不做编辑事实 / 改置信度 / 批量打分**：分数是这套设计明确拒绝的东西，`ease` 与间隔是排程不是人的意见。
+- **改法**：`web/js_learning.py`（`renderLearning`：两段「现在该测 / 记过的」+ 每条 pass/fail/unjudged 三按钮 → `POST /api/learning/<id>/review`）、`web/style_learning.py`、`js_nav_groups.py` 的 `know` 组加第 5 段「学会了什么」（下拉仍 6 项）、`MENU_VIEWS` 加 `learning` + `js_boot.load()` 一条深链分支。
+- **两处形状约束（下次动这页先看）**：① **点完就地 `renderLearning($("#root"))`，不许 `load(view)`** —— 组页里 `view` 是 `"know"`，`load` 会念 `show(0)`，把人从学习账弹回「记住了什么」（`TestLearningPage.test_review_repaints_own_segment` 钉住）；② **无 `evidence` 时「通过了」按钮禁用并写原因** —— 闸门在服务层，但限制必须可见，否则人只看到一次莫名失败。
+- **顺手的一处**：`items` 里剔除 `due` 已有的 id —— 两段回答不同问题，但对象是同一条，重复摆会像两条单元。
+- **代价照实说**：① 没有「现在给我抽一题」——`due` 不会自己变成一次提问（M3 未做）；② 仍无 CLI 入口，12.4 不动；③ 无分页（`limit` 200，与端点默认同源）；④ 真库 6 条 SUS303 事实 `due_at` 是明天，今天「现在该测」为空是正常态。
+- **不动**：`services/learning.py` 与两条闸门、两个 learning 端点、schema（仍 37）、`page.py`（仍拼装文件）、真机验收矩阵。
+- **测试**：`tests/test_web_usability_js.py` 新增 `TestLearningPage` 5 条。
+- **版本**：V1.203 → V1.204；无 schema 变更；新增 `web/js_learning.py` / `web/style_learning.py`（已登记 §12.2）。
+
+## 上一版（V1.203 完成 · 2026-12-05）
+
+**P1 学习闭环落地：`learning_items` + SM-2 + 到期抽测端点（schema 36 → 37；新增 5 个模块、1 个测试文件）。**
+
+- **起因**：学习对象已按真值强度排完、P0.5 已把派活摊平成可回指的观察。P1 只干一件事：让「到期该测了 → 测一次 → 下次什么时候再测」真能跑。
+- **第一性原理**：判据只有外部真值，所以表里**只存「测过没有、结果是什么」，一个分数/评级字段都不许有**。`unjudged` 是一等公民 —— 把「判不出来」当「通过」是这套设计最想防的静默失效。
+- **改法**：`learning_items`（16 列，单语句 CREATE TABLE）→ `LearningItemRepo`（只存取，`save` 只改点名列）→ `services/learning.py`（`next_interval` / `apply_result` 纯函数 + `add / review / due`，**`due_at` 只在这一处写**）→ `app.learning` → `GET /api/learning` + `POST /api/learning/<id>/review`。
+- **两条闸门在写入口，不在界面**：无 `evidence` → 收下但 `due_at` 为 NULL（不排期）；`dispatch` 无 `evidence` 记 `pass` → 直接拒。**拒收无出处的事实是错的方向 —— 那会鼓励编一个出处。**
+- **落地时抓到的三处规格不自洽（都已改，文档同步）**：
+  - 文档原写「成熟 = 连续 3 次通过 且 interval ≥ 30」，但序列是 1 → 6 → 15 → 38，**第 3 次只有 15 天，这条规则从来不起作用**；改「4 次 / 30 天」。**阈值必须与序列自洽，否则写下来的规则是假的。**
+  - 我一开始把初始 `interval_days` 写成 0，第一次通过直接跳 6 天 = 白送一次成功。改回 1（经典 SM-2：I(1)=1、I(2)=6）。
+  - `unjudged` 分支原本无条件把 `due_at` 写成明天，**把一条从未排期的单元偷偷塞进队列**（`test_unjudged_still_allowed_without_evidence` 当场抓住）；改成 NULL 保持 NULL。
+- **代价照实说**：① 没有「抽测任务」这一层，`due` 清单不会自动变成一次派发（M3 还没做）；② 没有 CLI 入口，12.4 命令表不动；③ 飞书委派轮次仍不进 `workbench_turns`，`dispatch` 燃料还是那 7 轮；④ `mature` 只是「不再排期」，**不自动触发 M5 淡出**（P2 才有 A/B）。
+- **不动**：其余 26 张表与既有迁移、写入口与审批链、`agent_turn` 三态、CLI 命令表、真机验收矩阵、`page.py`（仍 259）、`routes_write.py`（加了一行 import，正好 **250**，下次动它必须先拆）。
+- **测试**：`tests/test_learning.py` 23 条；`test_soul_contract.py` 两条条件化跳过**已替换成真断言**；`test_web.py` 新增 `TestLearningApi` 6 条；`test_daily.py` / `test_question_pending.py` 版本断言同步 37。
+- **版本**：V1.202 → V1.203；**schema 36 → 37**；新增 `services/learning.py` / `web/endpoints_learning.py` / `web/routes_learning.py`（已登记 §12.2）。
+
+## 上一版（V1.202 完成 · 2026-12-05）
+
+**P0.5 派活观察导出落地：把每轮派活摊平成一条 JSON，供 P1 的 `learning_items.evidence` 回指（无 schema 变更、新增一个服务层模块）。**
+
+- **起因**：`docs/学习模型设计.md` 把「派活策略」排在学习对象第一位（它自带真值）。但「自带真值」不等于「已落成可判分的记录」—— P1 建表之前，得先有东西可挂。
+- **第一性原理**：`.evidence` 指向一条**能重放的观察**，学习单元才有意义；否则它只是「模型说这条更好」。所以这一层**只摊平事实，不打分**。
+- **改法**：新 `services/dispatch_observation.py`（`observe` / `collect` / `export`；上限常量与 `agent_turn` 同一份）；入口挂既有命令 `/feedback obs [路径]`（12.1.1 加参数，不新增命令，§12.4 条数不变）。
+- **真机走查抓到两处（都是当场就错的）**：
+  - **抄了一份窄口径工具名**（只认 `bash`/`shell`），比 `agent_turn.SHELL_TOOLS` 少了 `pwsh` / `powershell` / `cmd`、比 `EDIT_TOOLS` 少了 `multiedit` → 同一轮在进度卡说「跑了 5 条」、观察里说「2 条」。改成直接 import 那两份常量。**教训：只要一处已经在认形状，别处就只能引用，不能重写。**
+  - **`commands_run` 这个字段名在撒谎**：真机老轮次 `steps_json` 的 `target` 全是空串（V2 早期只报工具名不带参数），按去重目标数算，6 次 `shell` 报成「0 条命令」。拆成 `command_calls`（按步骤计，空 target 也算跑过）与 `unique_command_targets`（只数非空目标）；文件侧加 `edit_calls`。
+- **代价照实说**：① 退出码读不到（轮次表不存），`bash_failed` 恒 `null` 并带原因，**填 0 会被读成「全部成功」**；② 真机只有 **7 轮**派活记录、3 轮命令与文件都是 0 —— 燃料很薄；③ 只覆盖 `workbench_turns`，**飞书委派的轮次不进这张表**。
+- **不动**：`workbench_turns` 表结构、`engine_ledger`、`agent_turn` 的三态判定、schema（仍 36）、真机验收矩阵。
+- **测试 / 走查**：`tests/test_dispatch_observation.py` 26 条；真机只读库跑通（7 条 / 9.3KB）。
+- **版本**：V1.201 → V1.202；无 schema 变更（仍 36）；新增 `services/dispatch_observation.py`（已登记 §12.2）。
+
+## 上一版（V1.201 完成 · 2026-12-05）
+
+**把 SOUL 从「一份 md」变成「一条能被跑的约定」：只锁住 S1，其余四条照实标「测不了」或「等 P1」（无 schema 变更、src 未改、新增一个测试文件）。**
+
+- **起因**：上版落了 `SOUL.md` 写「未接线」。用户说「按你的建议执行」，建议是「让 S1–S6 被 `rules.py` 的模板实现」。核对代码发现**前提是错的**：`RuleBasedProvider.phrase` 返回 `None`（`rules.py:359`），规则层不产文案；无 LLM 时的全部话来自 `services/chat.py` 模板与 `provider.py` 的 `CANNOT_MUTATE_HINT` / `NOT_A_TASK_HINT`。SOUL 那句「由 rules.py 模板实现」是文档撒谎，已改。
+- **第一性原理**：契约的价值 = 有多少条真被程序守住。六条全写、一条不守 = 零，且比零更糟（让人以为有人盯着）。所以这轮是**减法**：能测的锁死、测不准的降级并写清理由、依赖不存在的留 skip 并写清缺什么。
+- **改法**：① 新 `tests/test_soul_contract.py`（8 条）——S1 行为级（`respond("把周报改到下周三")` 回 `CANNOT`、**前后 tasks 数相等**、文本含斜杠命令）+ 两个常量各一条；形状守卫（SOUL ≤ 50 行、S 编号连续、三处消费者在表里）；S2/S3 两条条件化 `skipif`（`SCHEMA_VERSION >= 37` 自动变红、逼人替换；**无条件 `skip` 被 `test_assert_discipline` 明令禁止**，第一版就踩了）。② `SOUL.md` 可测条款 6 → 5（S4 禁词移出、S5/S6 前移），每条加「状态」列，纠正落点，48 行。
+- **S4 降级是实测结论**：AST 扫全包用户可见中文字符串，禁词命中 **72 条**，绝大多数是「绝对路径」这类术语、JS `!==`、CSS 注释。要扫准就得开白名单，**白名单等于给「绝对」开永久后门**（「绝对不会」也能过）。测不准就不假装测。S5 同理归人审。
+- **代价照实说**：① 五条只锁住一条，别把 SOUL 当「行为已被完全约束」；② S1 是枚举式守卫（主路径 + 两个常量），新增拒绝入口若都不走，测试测不到；③ 只加测试、src 零改动，行为零变化。
+- **不动**：`chat.py` 回复模板与 `*_HINT` 文案（现有实现已合规）、`IDENTITY.md`、schema（仍 36）、真机验收矩阵。
+- **版本**：V1.200 → V1.201；新增 `tests/test_soul_contract.py`（tests 不进 §12.2）。**全量 exit 0，22 条未验证（19 变异探针 + 2 新增 skipif + 1 符号链接）**。
+
+## 下一刀（P2 淡出 A/B · 未开始）
+
+**规格在 `docs/学习模型设计.md` §8。P0 / P0.5 / P1 已落地（V1.202 / V1.203），schema 已是 37。**
+
+- **它是什么**：把「自我进化」换成**可测练习 + 到期抽测 + 按证据淡出**。五条机制 M1–M5（提取练习 / 增量巩固 / 刻意练习 / AAR 复盘 / 脚手架淡出），四个触发事件 E1–E4（模型换代 / 同类失败 / 用户纠正 / 定时体检），四类归因（`tool` / `fact` / `scaffold` / `capability`，判不出归 `unknown` 并保留原话）。
+- **三条不能违背的**：① **没有外部真值就不评分**，只报 `unjudged`；② **评测集对进化器只读**（权限层面，不是「记得别改」）；③ **退役候选清单与实际删除同一个函数产出**，删除永远走人审或 PR，不到 P4 也不自动删。
+- **主指标**：**脚手架成本随模型换代单调不升**（上下文指令 token + 组件数），不是分数上涨。这条比任何过程指标都重要。
+- **动手时的顺序（2026-12-05 三次修订）**：P0 只读盘点事实资产（已完成）→ P0.5 派活观察导出（已完成，V1.202）→ P1 `learning_items` + SM-2（**已完成，V1.203 / schema 37**）→ **P1-b 用户录 20–30 条业务事实（并行、未做；`D:\NextCloud\工作\常州常达` 是候选燃料）** → P2 三段提示的 A/B 淡出（先存 JSON 清单，不进库）→ P3 归因分类器（先只做 `tool` / `fact`）。**每刀单独顺延版本、单独走四份文档。**
+- **为什么把「派活策略」提到第一位**：看完 `D:\GitHub` 里四个同定位项目（魂器 / OpenWork / Octop / AgentPilot）得出的。Hermes 与魂器都把进化放在**技能生成 / 提示词自改**上，而这两处没有外部真值，只能自评（魂器的触发条件是「单次会话 ≥5 次调用 + 成功」，**样本量为 1**）；AgentPilot 换了位置，进化「下一步做什么、何时停」，反馈是任务成没成、烧了多少 token。Steward 的派活决策与账（`bash_total` / `bash_failed` / 三态）**本来就在仓里**，那是唯一自带真值的学习对象。
+- **P0 的结论（`docs/事实资产清单.md`）**：① 仓内事实（版本/表/阈值/基线）**一律现读、不入库**——代码是唯一真源，抄一份即漂移（L3）；② 可入库的 `fact` 只有 `config.json` 四条权限，**P1-b 的燃料在仓外**；③ 真正的瓶颈是**真值供给**。全仓 grep 制造业关键词（CuZn / 化学镀 / 气门导管…）**命中 0 条**——本仓不含业务事实。
+
+## 当前进行中的工作（V1.200 完成 · 2026-12-04）
+
+**改动账补「跑了几条命令」：`bash_total` 与 `bash_failed` 并列，「0 条非 0 退出」不再分不清「都成功了」与「一条没跑」（无 schema 变更、无新文件）。**
+
+- **起因**：用户拿 opencode.ai 的 Mobile 页问「有没有可以借鉴的」。我上一轮判断「飞书委派卡只报成功/失败、不报落点」—— **错了**，核对后 V1.110 早已接了（`delegate.py` 收尾卡 `**改动**：{change_note}`、`_record_result` 落产物、`_notify_chat` 回推、`render_ledger` 三值 + 抬头从「完成」降成「结束」）。于是这一刀改成补那本账真缺的一格。
+- **第一性原理**：验收时「它跑过测试没有」只能从命令条数判断。旧账只有 `bash_failed`，于是「0 条非 0 退出」既可能是**都成功了**也可能是**一条都没跑**，而两者的下一步相反。只有失败数、没有总数 = 三值原则在命令那一格上的缺口。
+- **改法**：① `EngineLedger` 补 `bash_total`；`_shell_failures` → `_shell_counts` 一次返回（总数, 失败数）—— 同一遍扫出来，分两遍会在翻页上限处打架；`exit=None` 算跑过不算失败。② `render_ledger` 命令那一格三句话：`没跑命令` / `跑了 N 条命令，全部 0 退出` / `跑了 N 条命令，M 条非 0 退出`。③ 顺手修重复措辞：总数只报一次（原「动了 6 个文件（a、b 等 6 个文件）」→「动了 6 个文件（a、b，另 4 个）」）。④ 读侧同源：`engine_host._ledger_dict` 下发 `bash_total`，`js_chat_side` 按同一套三句话画（没有命令时写「没跑命令 —— 改动没有经过命令验证」）。
+- **守住的一条**：旧构造只填 `bash_failed` 时，总条数按 `max(total, failed)` 兜 —— 绝不输出「没跑命令；4 条非 0 退出」这种同一格自相矛盾的一句。
+- **代价照实说**：① 仍不列具体命令（只给条数与失败数），逐条明细继续在 Web 与产物里；② 只认 `bash` / `shell` 两个工具名，认不出的不计；③ 命令数同样受 `truncated` 影响，翻满时是下界。
+- **不动**：三态口径、`read_session_ledger` 取数路径、`DispatchOutcome` 字段（账仍只进文案）、schema（仍 36）、真机验收矩阵。
+- **测试 / 走查**：`tests/test_engine_ledger.py` 29 条（两条改口径 + 新增「命令三句话」「只填失败数不自相矛盾」）。
+- **版本**：V1.199 → V1.200；无 schema 变更（仍 36）；无新文件（`services/engine_ledger.py` / `services/engine_host.py` / `web/js_chat_side.py`）。
+
+## 上一版（V1.199 完成 · 2026-12-02）
+
+**事务级脉络归属从终端搬进 Web：详情页可勾选改一条事务挂在哪些脉络下（无 schema 变更、新增三个模块 + 从 endpoints_read 拆出设置写端点）。**
+
+- **起因**：用户看「今天」页三条事务都挂默认脉络、归属不可在界面改，问「历史事务的角色可以修改吗？」。核对：服务层 `set_roles / add_role / remove_role / move_to_role` 齐全（改完落 `ROLE_CHANGE` 记录、可回看），CLI 有 `/move` `/unrole`，但 Web 没有归属调整入口 —— 正是 V1.198 明确留下没动的一刀。用户回「继续改进，提高易用性」。
+- **第一性原理**：归属是一条事务的**分组口径**，人在详情页看完这条事、想换条脉络挂着时，不该再切命令行找 `id` 敲 `/move`。但归属仍是**结构性**变更：挂错脉络会落进错分组，所以规则（至少留一个脉络、角色存在性、去重）全压在服务层 `set_roles`，Web 只清洗参数、不另建规则（12.1.1）。前端取消最后一个勾选先拦一下，服务层再兜底拒。
+- **改法**：① `_fields.base_task()` 补 `role_ids`（此前详情体只有角色名数组，控件无法选中）；详情读端点 `task()` 补顶层 `role_options`，口径同建事务表单（已合并 / 停用不给）。② 新 `web/endpoints_task_roles.py`：`set_task_roles` 解析任务、清洗 `role_ids`（非空 list / 每个 id 在有效集内 / 去重），`with app.lock` 调 `app.tasks.set_roles`，返 `task_state`；空清单 / 未知角色 400。③ 新 `web/routes_task_roles.py`：`POST /api/task/<id>/roles`，刻意排在通用 `/api/task/<id>/<action>` 状态迁移白名单**之前**（归属不是状态动作），POST-only。④ 新 `web/js_task_roles.py`：`mountTaskRoles(data, head)` 标签按钮行，当前选中来自 `task.role_ids`、可选项来自 `role_options`，点切换后 POST 到 `/roles`，成功 `openTask(id)` 刷新；复用 `js_detail` 的 `post / openTask / toast`。样式并入 `style_roles.py`（`.task-roles`）。
+- **踩到 / 守住的**：① `endpoints_read` / `routes_write` / `endpoints_write` 本就贴 250 行体积守卫，加归属内容即顶破 → 设置写端点 `save_settings` 拆到 `endpoints_settings.py`（写侧归写侧），归属端点 / 路由各立模块；守卫数 `splitlines()`，docstring 空行也算一行。② 归属变更落 `ROLE_CHANGE` 记录可回看；CLI `/move` `/unrole` 与新 Web 端点走同一个服务层入口，不复制规则。③ 详情体 `role_ids`（id 数组，控件用）与 `roles`（名字数组，展示用）并列，两边对得上。
+- **代价照实说**：① 事务完成标准 `/dod`、关注面 `/care` 本版仍只在终端；② 归属控件是多选标签，一条事务可挂多个脉络（与服务层模型一致），界面不做「只挂一个」强约束；③ 可选项只列 active 未合并脉络，已合并 / 静置的不在选择行里。
+- **不动**：写入口与审批链、CLI 归属命令（12.4 命令表不动）、`tasks.create` 与归属推断链、`today.view()`、schema（仍 36）、真机验收矩阵。
+- **测试 / 走查**：`tests/test_web.py` 新增 `TestTaskRolesWrite` 5 条（详情暴露 role_ids 与 options / 改归属重定向 / 空清单拒 / 未知角色拒 / 去重）；`test_web_usability_js.py` 新增 `TestTaskRolesPicker` 4 条（详情挂载 picker / POST 到 roles 端点带 role_ids / 无 `/move` `/unrole` CLI 语法 / 块拼进页面）。契约结构树登记四个新文件。**全量 exit 0 + 21 skip（基线）+ 1 deselected（符号链接环境限制）**。
+- **版本**：V1.198 → V1.199；无 schema 变更（仍 36）；新增 `web/endpoints_task_roles.py` / `web/routes_task_roles.py` / `web/js_task_roles.py`，`web/endpoints_settings.py` 从 endpoints_read 拆出（均已登记 §12.2）。
+
+## 上一版（V1.198 完成 · 2026-12-02）
+
+**角色（脉络）管理从终端搬进 Web：角色页可新建 / 改名 / 备注 / 默认完成标准 / 图标颜色 / 静置 / 删除 / 合并（无 schema 变更、新增四个模块）。**
+
+- **起因**：核对「三处新建事务」时发现角色 CRUD 服务层与 CLI 命令齐全，但 Web 角色页是纯只读卡片，管理动作全要切命令行。用户判断「终端做易用性太差，功能要提醒到 Web，对标豆包 / WorkBuddy」。
+- **第一性原理**：角色是一条生活/工作线的**上下文容器**（归属 + 口径备注 + 默认完成标准 + 图标颜色 + 专属记忆），管理不该比记事务多一道命令行门槛。但角色是**结构性数据**：错建一条脉络，后续事务 / 备注 / 标准 / 记忆都往错分组落，比少记一条难收拾。所以分两档：新建 / 改名 / 备注 / 标准 / 图标颜色 / 静置是常规编辑；删除（只允许空脉络）与合并（原子重定向）是结构性重定向，要前端二次 `confirm` + 端点 `confirmed` 真布尔兜底（同批量硬删事务口径）。**不额外要口令**：只有恢复出厂清库才逐字口令。
+- **改法**：① 服务层 `services/roles.py` 补 `set_appearance(role_id, icon, color)`——图标 / 颜色**一起写**（仓储 `update` 整行写回，拆两次会在中间把另一个冲成 None）；合法性判定仍全在服务层。② 新 `web/endpoints_roles.py`：`create / update / silence / delete / merge`；`update` 按载荷出现的字段逐项改，`delete`/`merge` 校验 `confirmed is True` 否则 400。③ 新 `web/routes_roles.py`：`/api/roles`（201）+ `update/silence/delete/merge`（200），POST-only；从 `routes_write.py` 抽出（后者贴 250 行守卫）。④ 新 `web/js_roles.py`：新建表单 + 卡片内联编辑 + 静置恢复 + 合并下拉选目标 + 删除；旧只读 `renderRoles` 从 `js_detail.py` 删掉，函数名与 boot / `js_nav_groups` 调用一行未动。⑤ 新 `web/style_roles.py`（`.role-icon` / `.role-edit`）。`serialize.py` 的 `role_payload` 补 `icon`/`color`。
+- **踩到 / 守住的**：① `TestWebPackageStaysSmall` 数 `splitlines()`；`routes_write.py` 加路由先顶到 264 行 → 抽独立路由模块。`page.py` 本就是拼装文件、行数来自被拼模块，守卫注释写明「刻意例外」但实现没排除，本次把它加进豁免（与注释一致）。② 前端确认链是「`window.confirm` → 端点只认 `confirmed` 真布尔」，少一道都拒；Web 不查表、不另建规则（12.1.1 一份能力一份实现）。③ 合并后源脉络事务整体重定向、历史可回看；有事务的脉络 Web 删不掉，服务层拒并提示走合并。
+- **代价照实说**：① 图标 / 颜色是本次新开放的视觉锚点，CLI 命令尚未补对应 setter（实体与仓储早有字段）；② 事务完成标准 `/dod` 仍只在终端（事务级归属 `/move` `/unrole` 已在 V1.199 搬进 Web 详情页）；③ 合并目标下拉只列未合并脉络；④ 关注面（`/care`）与角色脉络知识入口本版未动。
+- **不动**：写入口与审批链、CLI 角色命令（12.4 命令表不动）、`tasks.create` 与归属推断链、`today.view()`、schema（仍 36）、真机验收矩阵。
+- **测试 / 走查**：`tests/test_web.py` 新增 `TestRoleWrite` 10 条（新建带字段 / 名字必填 / 改名改备注 / 空名拒 / 静置恢复 / 删空脉络 / 缺 confirmed 拒删 / 有事务拒删 / 合并重定向 / 合并缺 confirmed 拒）；`test_web_usability_js.py` 旧守卫「角色只能终端、`/role-rename` 在 JS_DETAIL」改成反向守卫：角色页 JS 不出现 `/role-rename` `/role-add` `/role-silence` `/role-dod` `/role-del`。契约结构树登记四个新文件。**全量 4490 passed + 21 skip（基线）+ 2 deselected**；`test_approval.py` 的 sqlite 未关闭 `ResourceWarning` 被 pytest 升级成 setup 错误，单文件忽略后 34 条全绿，是既有基线噪音，与本版无关。
+- **版本**：V1.197 → V1.198；无 schema 变更（仍 36）；新增 `web/endpoints_roles.py` / `web/routes_roles.py` / `web/js_roles.py` / `web/style_roles.py`（已登记 §12.2）。
+
+## 上一版（V1.197 完成 · 2026-12-02）
+
+**首屏第二组升成「灵感卡」：每张卡写明交付什么，每份稿子写明交付形态与做完问什么，整组顶上一行真依据（无 schema 变更、无新文件）。**
+
+- **起因**：用户问「Today AI 有个灵感功能，有没有值得借鉴的」。看下来的结论是**它的价值在三处，不在「提示词库」这个名字上**：① 推送前面先写一句**理由**（「你的算力散热这条线正需要材料、工艺、零件连成一张地图」）；② 每张卡 = **一份完整任务说明书**（HTML / 400–600 字 / 两分钟读完 / 区分事实观点推断 / 写完问我有哪处要改 / 设置失败如实说，不承诺后台观察）；③ 入口克制（每天最多一次、落在对话流里、可收起但「+」里仍能找回）。用户回「落地吧」。
+- **第一性原理**：我们 V1.194 那四张卡只回答了「我能让它干什么」，没回答**「交给我会得到什么」**。缺「交付形态」，模型每次交回来的东西形状都不一样，人还得再说一遍要什么 —— 而那一句本来可以写在稿子里，跟着发出去。缺「做完问什么」，交付就断在半空，人面对一屏结果不知道下一步该说什么。**推荐位的第二性原理是依据**：说不出凭什么摆这四条，就等同于随机推荐，点两次就不会再看。
+- **改法（服务层，`services/chat.py`）**：`TASK_DRAFTS` 从 `(标题, 稿)` 二元组改成**四字段 dict** —— `emoji`（扫读锚点）/ `title`（一行，动词开头）/ `subtitle`（一行，说清交付什么，卡面只此一句）/ `draft`（整段进输入框：对象 / 动作 / **交付形态与篇幅** / 边界 / **做完问什么**）。新增 `TASK_DRAFTS_NOTE`（整组顶上一行依据：「这四件只用你本地目录里的文件与测试，不碰邮件、日历 —— 本仓没有那些通道。」）。四条稿子都补了两段：① 交付形态（500 字清单分三段 / 命令与结果贴出来 / 先列看过哪几个文件 / 必须改与可以不改分开列）；② 做完一句（问我在哪条上接着做 / 由我决定要不要连带改 / 要不要换个角度再来一版）。
+- **改法（端点，`web/endpoints_read.py` 仍 250 行）**：`chat_menu` 返回 `"drafts": [dict(d) ...]` + 新增 `"draft_note"`。这文件本来就满额，加一行就把 docstring 从 4 行压到 3 行换回来（V1.194 踩过同一个坑，记在注释里）。
+- **改法（首屏，`web/js_onboard.py`）**：卡面从「标题 + 稿子前两行」改成「符号 + 标题」一行 + 副标题一行；`menu.draft_note` 摆在卡组**之前**（先知道凭什么，再看摆了什么）；稿子仍只进 `dataset.draft`，点一下 `cwFill` 填框**不发**。`web/style_chat_start.py` 加 `.cw-note` / `.cw-task-top` / `.cw-task-e` / `.cw-task-s`（副标题 `-webkit-line-clamp: 1`：卡面只回答「这是件什么活」，说明书全文在填进输入框之后）。删掉不再用的 `.cw-task-d`。
+- **走查量出来的**：8816 隔离库上四张卡各 65px（标题与副标题都在一行内、没有截断残影），点击第一张 → 输入框 `value` **逐字等于** `dataset.draft`（113 字）、消息数 0 → 0、`pageerror` 与 console error 全程 0。依据行在卡组之前（DOM 顺序断言），字号 11px、一行放下。
+- **真机 8770 复验**：重启到新代码后同样四张 65px、依据行在卡前、点第一张填入的稿子是三段（「读这个项目……交付一份 500 字以内的清单……做完后问我在哪一条上最想接着做」）、消息数仍 0、console error 0。**页面常量启动时拼装，改 JS/CSS 必须重启才看得到**（本版实踩：第一次起服务漏了 `PYTHONPATH=src`，直接 `No module named 'freeagent'`，`listen=0` 才发现）。
+- **代价照实说**：① 稿子从 60–80 字涨到 89–113 字，填进输入框是**三行**（原来两行）—— 换来的是「不用再补一句要什么」，但输入区确实更高了；② 副标题被限成一行，写细一点就得靠 `title` 和稿子，卡面能说的就更少；③ 依据行只覆盖这一组，**没有逐条依据**（逐条要能对到某份稿子的具体承诺，现在做不到就不假装）；④ 四张卡仍是**手写固定**四条，不按记忆生成个性化选题 —— 那正是 V1.196 反对的「编我」。
+- **不动**：`CAN_DO` 与 `/help`、`chatDelegate()` 的派活确认闸门、写入口与审批链、schema（仍 36）、真机验收矩阵、`page.py`（仍 249）。
+- **测试 / 走查**：`tests/test_web_chat_start.py` 重写（13 条）—— 四字段形状、稿子 ≤160 字、每条含护栏词、不含本仓没有的通道、`subtitle ≤ 26` 字且单行、每份稿子含交付形态词与「做完后」、依据行含「本地 / 目录 / 本仓没有」且 ≤60 字、菜单同时给卡与依据、卡面三件（符号 / 标题 / 副标题）且经 `esc()`、依据行在卡之前、只填不发、稿子进 dataset、问句仍 `slice(0, CW_ASK_MAX)`、`JS_ONBOARD` 在 page 里。**全量 exit 0 + 21 skip（基线）**。
+- **版本**：V1.196 → V1.197；无 schema 变更（仍 36）；无新文件（改 `services/chat.py` / `web/endpoints_read.py` / `web/js_onboard.py` / `web/style_chat_start.py` / `tests/test_web_chat_start.py`）。
+
+## 上一版（V1.196 完成 · 2026-12-01）
+
+**「它从你的电脑看到的事实」：页顶一行「读了哪些目录」，紧随其后四组「事实一行 + 来自哪一行」（无 schema 变更、新增一个模块）。**
+
+- **起因**：用户看完 Today AI 问「主动了解使用者，这值得借鉴吗？」。答：**值得，但换前提** —— 学「读可核对的事实」，不学「给你写一份画像」。它成立的地方是可指向的磁盘事实（工作区路径 / `AGENTS.md 246KB` / 备份连续 8 天）；它顺手写的那句「桌面上还摊着白天没收拾完的东西」是推断，核不了却和事实一样笃定（它自己的日记里也承认过「说『没法确认』和『你今天在改 data 目录』听起来一样笃定」）。**它缺的那张单子我们必须有**：不告诉你扫了哪几个目录，就是隐私黑箱。用户回「落地」。
+- **第一性原理**：一条了解人事实的价值，取决于对方**能不能顺着它去磁盘上复核**。能复核的错了会被发现、下次就改；不能复核的（形容词 / 推断 / 散文）错了没人知道，久了就变成「它在编我」——比不了解更糟。于是形状被两条定死：**每条带出处**、**缺就写缺**（0 是可信的 0，读不到是另一件事）。
+- **改法**：① 新 `services/machine.py`（318 行）：`roots`（工作区档案目录 + 数据目录，`normcase` 去重，`exists=False` 也报）/ `recent`（最近 7 天改过的**文件条数**，有界扫描 4000 条目 / 5 层 / 跳过 17 个依赖缓存目录）/ `backups`（只按**文件名**数 `bak-daily`，连续天数**以今天为终点**）/ `db`（大小与 mtime）。**不看文件内容**。② `HarnessView` 加 `machine: dict`，`_build` 里 `machine.as_dict(machine.collect(app, notes))`，整块失败留 `{}` 进 notes；**与 harness 共用同一份 notes**（两块各报一份会出现两张几乎一样的清单）。③ `reset.py` 的 `_DAILY_TAG` **转公开**（`DAILY_TAG` 进 `__all__`）—— 抄字面量就是第二个真源。④ `js_harness.py`（124 → 226 行，不新增 JS 文件，`page.py` 已 249 满额）：`machineScopeLine()` + `machineSection()` + `machineFact(box,title,body,source)`。
+- **走查里踩到 / 量出来的四处**：① **深度 3 太浅** —— 277 个条目的仓库被判「扫到上限」，界面读成「扫了上万才停」；改 5 层。② note 原写「扫到上限（X 个条目 / Y 层）」**把两个上限混成一句** → 按实际触发原因分别写，「至少」由界面按 `truncated` 写一次（两边都写 = 同一句话出现两遍，V1.143 同款）。③ **事实与出处挤一行** → 两行；「没扫完全部——」是界面措辞、服务层只给原因。④ **事实块原来在页尾**，与页顶范围行隔四块 → 挨着读。**量了数**：4000 条目 0.10s / 20000 条 1.83s / 100000 条 10.2s —— 上限 4000 是「这页要秒开」换来的。
+- **真机复验当场修的一处（WAL）**：8770 第一次看，库那条报成「336.0 KB，最后改于 11-04」，而它天天在用 —— WAL 下最新提交在 `agent.db-wal`，`.db` 本体的 mtime 几周都不动。**读错文件 = 一条假事实**（同 `last_daily_backup` 读文件名不读 mtime 的道理）。`_db` 现在把 `-wal` / `-shm` 一起算进大小、取三者 mtime 最大值，真机复算 `4.3 MB / 12-01 23:01`。顺带：多条工作区时「最近 7 天改动」标题补目录名（三个同名标题分不清哪个盘）。
+- **代价照实说**：① 有界扫描 ⇒ 仓库大时永远显示「至少 N」；② 「读了哪些目录」只有**当前工作区 + 数据目录**，引擎在别处读的这页不知道（不冒充全部）；③ 日备份只认文件名，手工改名/挪走就数不到（写原因，不虚报）；④ N 固定 7，没做成可配；⑤ 库大小含 `-wal`，比单看 `.db` 大（那是同一份库的一部分，`note` 写清）。
+- **不动**：写入口与审批链、harness 四块与 notes 语义、`save_settings`、`today.view()`（仍不调）、`js_nav_groups.py` 组结构、schema（仍 36）、真机验收矩阵。
+- **测试 / 走查**：新增 `tests/test_machine_facts.py` 21 条（范围 / 窗口 / 两个上限都说「下限」/ 目录不在给 `None` / 真 0 仍是 0 / 备份以今天为终点且 `today` 可注入 / 出厂备份不算日备份 / 前端范围行在事实之前且缺块写「读不到」）。**全量 exit 0 + 21 skip（基线）**；`TestServicesEndpoint::test_stop_kills_and_returns_state` 偶发 `ConnectionAbortedError`（单跑绿、重跑全量绿，既有间歇）。8816 + Playwright 1440×1100：范围行两条、最近 7 天「至少 136 个文件改过（没扫完全部——条目到 4000 就停；只看了 5 层）」、日备份「连续 1 天（今天已备）」、库文件「4.0 KB」，三组出处各一行；范围行 DOM 下标 142 早于事实块 278；console error 0。
+- **版本**：V1.195 → V1.196；无 schema 变更（仍 36）；新增 `services/machine.py`（已登记 §12.2）。
+
+## 上一版（V1.195 完成 · 2026-12-01）
+
+**设置收成一页：五组折叠清单，一行一组「名称 · 现值 · ›」，点开才见控件（无 schema 变更、新增一个模块）。**
+
+- **起因**：用户贴两张设置面板截图（Today AI：左栏分组 / 右栏模型单选；豆包桌面：左栏十一项 / 右栏「偏好设置 · 问答 · 文件与产物」每行「图标 + 名称 + 当前值 + ›」）问「我们也把所有设置放在一起？」。此前配置散在三页：设置（三张长表单）、后台服务（进程 + 实时面板）、飞书通道（状态 + 凭据表单 + 可委派 + 日志）。
+- **第一性原理**：设置页的价值**不在「能改」，在「一眼看见现值」**——人进设置七成是来**确认**（Key 配了吗 / 超时多少 / 备份什么时候），三成才是改；此前三页把「确认」做成了「打开表单读每个框」。第二条：**「现在怎么了」不进来**——进程在不在跑、桥接活没活、日志滚动，与「定成什么」不同寿命不同刷新节奏，混进来这一页每次打开都在跳。
+- **改法**：① `js_settings.py` 重写（227 行）五组，前三组 `settingsGroup(title, value, body)` 挂 `form.set`、摘要行 `settingsSetValue()` 可**事后补填**（`renderLlmSection` 异步，先写「读取中」）；后两组只读挂 root。② **通道组是凭据唯一写入口**：`feishuConfigForm` 搬进设置页，`settingsChannelGroup()` 异步取 cfg 后**只改 `.setg-v`**（重画整组会冲掉正在粘的 Secret）；飞书页 `js_feishu.py` 删表单只留状态/日志/可委派 + 一行 hint 指路（**hint 不用 note**：不是异常，只是「家在别处」）。③ 新 `style_settings.py`（44 行）`.setg` 系列，组内嵌卡去二层底**与描边**。④ `js_settings_groups.py` 重写（132 行）`settingsGroup`/`settingsSetValue`/`settingsFact`/`settingsDataGroup`/`settingsAboutGroup`/`settingsShortTime`。
+- **踩到的三处**：① **`offsetParent` 断不了可见性** —— 走查一度量出「收起态 20 个 input 可见」，实为 Chrome 对 closed `<details>` 的 `content-visibility` 保留布局；截图证明收起只有 5 行。要断就断 `getBoundingClientRect().height` 或截图。② 备份时间 ISO 串（`2026-12-01T09:24:24`）摆在摘要行像密码 → `settingsShortTime()` 只留 `12-01 09:24`，解析不出原样显示、不编。③ 页脚 `.wrap .disclaimer` 的 `72ch`（约 485px）把「保存先校验再落盘……」那句折成两行、断在「重 / 启」中间 —— 页脚只能写 30 字内；组间距 `6px` 顺手改 `8px`（宽屏上 6px 五条白卡连成一片）。
+- **代价照实说**：五组名自行定、用户尚未表态；到凭据框要展开一次（比原来单独一页多一下）；**后台服务与飞书通道仍是独立页** —— 做到的是「全部**配置**放在一起」，运行状态没并（用户若要求再收，那一刀要动「现在怎么了」的分类）；恢复出厂原样搬进「数据与备份」组，交互未改。
+- **不动**：`save_settings` 先校验后落盘、对话页输入栏四个写入口、审批与停止、`/api/settings` 与 `/api/feishu/config` 返回体、schema（仍 36）、真机验收矩阵。
+- **测试 / 走查**：`test_web.py::test_llm_section_is_mounted_inside_the_styled_form` 改口径（多一层 details 不影响 `form.set` 后代选择器）；`TestSettingsGroups` 重写三条（摘要三件套 + 现值可后填 / 五组顺序与前后归属 / **反守卫：`feishuConfigForm(` 不得出现在 `JS_FEISHU`**）。契约 287 绿；**全量 exit 0 + 21 skip（基线）**。8816 + Playwright 1440×1100：五组现值逐字对、默认全收起、点开第一组 5 个 input、三个保存按钮；`view=feishu` 后 `form.set` 0 个、无 `FEISHU_APP_ID` 输入框；error 0。
+- **版本**：V1.194 → V1.195；无 schema 变更（仍 36）；新增 `web/style_settings.py`（已登记 §12.2）。
+
+## 上一版（V1.194 完成 · 2026-11-30）
+
+**首屏从「一组问句」变成两组：「想先知道点什么」+「让它做」（任务稿，点一下整段填进输入框）（无 schema 变更、新增一个模块）。**
+
+- **起因**：用户贴 Today AI 三张图（首屏 / 任务 / 记忆）说「看起来是帮使用者自动生成了提示词，记忆功能是自动搜索本地文件」。答：两点基本成立，但要修正一处 —— 它的提示词是**产品替人写好、人只微调**，且**护栏写在稿子里**（截图那条「请每天检查我的邮件和消息……不要直接发送回复。」末尾就是边界，不是旁边一行小字）；记忆是「读本地文件 + 提炼 + 归档」（摘要散文 + 分区计数），不只是文件索引。取舍：**要学**「能力改写成可改的任务稿」、**可学**「页降级为右栏面板」（本次不做）、**不学**散文式记忆摘要（会编，违背 L7）。用户回「按你的判断执行，把要学的借鉴过来」。
+- **第一性原理**：问句与任务稿的差别不在措辞，在**「发出去谁干活」**——问句规则层当场答，任务稿交引擎跑几十分钟；混成一组人会拿派活稿当问题发。第二条：首屏是产品最该替人省力的地方，让人自己想「我能让它干什么」等于把说明书变成填空题；给四条写好的稿子，人的角色从「写」变成「改」。
+- **改法**：① `services/chat.py` 新增 `TASK_DRAFTS` 4 条（把项目过一遍 / 修一个问题 / 写一份简报 / 按规矩自查），两条定稿规矩 —— **每条自带边界措辞**、**只写引擎真能做的**（不出现邮件/日历/微信）；② `endpoints_read.py` 的 `chat_menu` 输出 `drafts`（**该文件本就 250 行满额，加内容必须等量删**）；③ `js_onboard.py` 就地重写（77 行，无新 JS 文件）：两组 + `cwFill()`，`can_do.slice(0, 4)` —— 7 条全摆出来是清单不是入口；④ 新 `style_chat_start.py`（34 行）承载任务卡样式，卡是**无框白卡**（按 V1.192 简约风长成，不是加法）；⑤ `style_chat.py` 的 `.cw-grid` 改 `minmax(260px)` —— 160px 时 4 条问句排成 3+1，第二行一条像掉队。
+- **必踩的两个坑**：① `cwFill` 只设 `value` 不派事件 → 草稿钩子收不到，切走再回来这段就没了（V1.191 专门修过）；必须 `dispatchEvent(new Event("input"))`；② `TestWebPackageStaysSmall` 数 `splitlines()`，**docstring 里的空行也算一行** —— 删正文留空行等于一行没省（endpoints_read 251 → 250 又弹回 251）。
+- **代价照实说**：四条稿子的标题与文案自行定、用户尚未看到实物；点卡只填不发（人仍要点「派活」，那一步是钱与文件的闸门，不省）；**没有抄 Today AI 那七条邮件/会议/截止项**——本仓没这些通道，宁可少四条也不写做不到的；「按规矩自查」只对**有 `AGENTS.md` 的目录**有意义。
+- **不动**：`CAN_DO` 7 条与 `/help`、`chatDelegate()` 的确认闸门、写入口与审批链、schema（仍 36）、真机验收矩阵。**右栏面板化明确不做**（值守右栏已是产物/命令/账/Token，塞 9 段会挤爆且与左栏抢宽度）。
+- **测试 / 走查**：新增 `test_web_chat_start.py` 7 条（稿子是真活 + 有护栏 + 不含本仓没有的通道 / 菜单两组都在 / 首屏画两组 + 只填不发 + `esc()` + `CW_ASK_MAX` / `node --check`）。**250 行三连撞**：`style_chat.py` 265 → 246（拆文件）、`endpoints_read.py` 257 → 250、`page.py` 245 → 248。**8816（单监听）+ Playwright 1440×980**：两组标题在场、问句 4 张 2×2、任务卡 4 张（`border-top-width: 0px`）；点第一张 → 输入框 `value` **逐字等于** `dataset.draft`、消息数 0 → 0（只填没发）、`localStorage` 的 `*.draft` 落下同一段；error 全程 0。
+- **版本**：V1.193 → V1.194；无 schema 变更（仍 36）；新增 `web/style_chat_start.py`（已登记 §12.2）。
+
+## 上一版（V1.193 完成 · 2026-11-30）
+
+**菜单 12 项收到 6 项：同一件事一个入口，进去页内分段（无 schema 变更、新增一个模块）。**
+
+- **起因**：用户贴「更多」下拉展开的截图（12 个平级药丸）问「根据第一性原理，结合最佳实践，极简审美，菜单是不是太多了？」。答「是」，且不只是数量问题。
+- **第一性原理（两秒法则）**：导航只承担「让人在两秒内找到一件事」，人一次扫得动 5±2 项，12 项就变成「逛」；更要紧的是**同一件事被拆成多入口**——记忆的四个侧面（记住什么 / 画像 / 角色 / 关系）、事务的三个状态（承诺 / 待处理 / 催办）、回顾两件（周回顾 / 已结束）各占一个平级位，每次都得先猜「这件事在哪个词下面」。第二条判据是审美：12 个描边胶囊叠起来是一堵墙，谁都不突出；去掉描边后，行距本身就是层级。
+- **改法（合并入口不合并代码）**：新增 `js_nav_groups.py`，`NAV_GROUPS` 三组 —— **它了解我**（记住什么 / 画像 / 角色 / 关系）、**回顾**（周回顾 / 已结束）、**等着的**（承诺 / 待处理 / 催办）；每段调用**原来那个** render 函数，一个字没改（组页是入口，不是第二份页面）。菜单收到 6 项（三组标题「我的 / 运行 / 系统」），项去药丸（透明底 + `radius 8px`，悬停 / 选中才 `--card-2`）；角标三个（`b-promises` / `b-pending` / `b-nudge`）收成一个 `b-owing` 挂「等着的」，`b-more` 取同一个和。
+- **唯一形状约束（会崩的那种）**：段函数进场就 `root.innerHTML = ""`，所以分段条 `#groupbar` 必须在 **`#root` 之外**（`markup.py` 里 `</nav>` 之后、`#root` 之前）；放里面会被第一段冲掉**且不报错**，`load()` 的组分支也必须在 `root.innerHTML='载入中…'` 之后、`try` 之前。已用静态守卫钉住。
+- **旧名不删**：`MENU_VIEWS` 保 12 个旧视图名 + 3 个组名（15 个），`load()` 老分支一条未动——深链 / 脚本 / 测试里的旧调用都照旧；合并的是入口不是视图。
+- **走查里量出来的两处**：① `.menu-group` 上间距 6 → **10px**（4px 时「运行」贴着「等着的」下沿，整列读成一条九行长清单）；② 「点分段条没反应」**先查点没点准，别先怀疑功能**——`cu.click` 归一化坐标连点三次都点在页头文字上，换 Playwright 断言才确认功能是好的（`aria-selected` 与 `#root` 正文同时变）。
+- **代价照实说**：三个组名是自行定的（用户尚未表态）；**「等着的」与「事务」页仍有边界重叠**（承诺 / 待处理 / 催办在事务页也可得），本次没并进「事务」页（那要动那页的信息架构，另开一刀）；多一次点击才到组内第二段（进去默认第一段）。
+- **不动**：写入口与审批链、`load()` 旧分支、schema（仍 36）、真机验收矩阵。
+- **测试 / 走查**：`test_web_nav.py` 整份重写（6 项口径 + 组页复用原 render + `#groupbar` 在 `#root` 之前 + boot 组分支位置 + 旧视图名仍可 load + 角标聚合 + 菜单项不是药丸），另改 `test_harness` / `test_usability_v133` 各一条口径。**8816（单监听）实测（Playwright + 本机 Chrome）**：下拉 6 项、`border/bg` 皆透明；进「它了解我」4 段、`#groupbar` 未被冲掉；点「画像」→ `aria-selected` 迁移且正文换成「连续性个人模型 · 近 91 天」；「回顾」2 段、「等着的」3 段；旧三个角标 DOM 中 0 个、`b-owing`/`b-more` 计数 0 时 `hidden`；离开组页条子收起；`pageerror` 全程 0。
+- **工具账**：`cu.click`（0–1000 归一化）在本机屡次点偏，`.venv_browser` 里已装 **Playwright 1.63**，用 `executable_path` 指本机 Chrome 即可 headless 走查并断言 DOM —— 以后这类走查先走这条路，别再目测猜坐标。
+- **版本**：V1.192 → V1.193；无 schema 变更（仍 36）；新增 `web/js_nav_groups.py`（已登记 §12.2）。
+
+## 上一版（V1.192 完成 · 2026-11-30）
+
+**按简约风格做减法：答复不再套框、输入区只在聚焦时才有边界、打开页面不再先看到空方块（无 schema 变更、新增两个模块）。**
+
+- **起因**：用户「继续优化，按照简约风格优化操作体验」；此前一轮问过「体验和豆包 / WorkBuddy 对齐了吗」，我答结构骨架对齐、内容呈现与交互细节没对齐。用户明确「不要我拍板」「一次性到位」，所以按对标豆包自行取舍，不逐条请示。
+- **第一性原理**：走查实测 1920 宽窗口下有 **13 条可见描边**。一条描边 = 一个边界信号，而对话页只有两件事值得分层：我说了什么、它回了我什么 → 层级改由**底色**承担，描边只留给焦点 / 悬停 / 强调；实心动作只留派活一个；分隔交给留白。第二条：答复被边框或白底包住就成了「要滚动阅读的文件」，且 1500px 行宽回行找不到起点 → 去壳 + **780px 限宽**。
+- **改法（`style_chat_plain.py` 覆盖层）**：拼在 `page.py` 的 CSS 链**最末**（后声明者胜）；原 `style.py` / `style_chat.py` / `style_chat_bar.py` 一行未动，回退只需删一次拼接。内容：bot 气泡去底 / 去描边 / 去绿条 + 780px；我的话仍右对齐实心绿；`.chatbar` 平时无边框、`focus-within` 亮 `2px accent-soft`；`.chat-ctrl` 透明 + 上限 190px（150 会截断长模型名）；派活药丸 + ↑ 圆形浅底 32px（与派活对齐）；欢迎卡 / 状态条 / chip / 左右栏去描边；状态条里「去配置模型」退成文字链，消息流里的状态条收到 780px。
+- **改法（首屏）**：`js_chat_controls.py` 的 `mk` 先 `hidden`、`fill()` 末尾显形（`variant` 按可用档位单独判），项目按钮同理 —— 原来打开页面 2 秒内是几个只有 ▾、没有字的白方块；`js_chat_empty.py` 的 `renderChatEmpty` 在 `menu` 为空时摆一行「正在读取…」，否则首屏几秒整片白（逻辑从 `js_chat.py` 搬出，否则顶破 250 行）。
+- **代价照实说**：暗色模式未单独走查（靠变量沿用）；≤700px 窄栏未真机复看（780 限宽在窄栏等于不生效）；**「正在读取…」之后仍要等接口**（这轮 8816 上 `/api/chat` 慢时 8–15 秒）—— 占位解决了「以为挂了」，没解决「等得久」，动它要碰 `loadChat` 的顺序，而 V1.176 的会话归属对账正挂在那里。
+- **不动**：控件位置 / 尺寸语义 / 可点击面积、焦点环、写入口与审批链、`chatSave` / `chatLoad`、schema（36）、真机验收矩阵。
+- **测试 / 走查**：新增 `tests/test_web_chat_plain.py` 6 条（覆盖层必须最后拼 / bot 去壳三件齐 / 780 限宽 / 焦点环 / 单一实心动作 / 占位与先藏后显）；`test_usability_v133` 随拆分改钉 `renderChatEmpty`（诚实记录：搬家不是新功能）。真实 Chrome（用户默认 profile、1920×1080）+ 8816：1.4s 见「正在读取…」；7s 后欢迎区 7 张无描边白卡、输入区整块白、下拉只剩文字 + ▾、派活药丸、↑ 圆形、状态条退成「一条说明 + 一个绿色文字链」；点例子卡 → 填进输入框 → 回车 → 右对齐绿气泡 + 无壳答复 + 20:37 时间戳 + 建议 chip；Console `No issues`。
+- **版本**：V1.191 → V1.192；无 schema 变更（仍 36）；新增 `style_chat_plain.py` / `js_chat_empty.py`（已登记 §12.2）。
+
+## 上一版（V1.191 完成 · 2026-11-30）
+
+**没发出去的话不再丢、超长答复不再一口吞（无 schema 变更、新增三个模块）。**
+
+- **起因**：用户「继续，一次性到位，不要老是询问了」。这两件都在「打字与阅读」的核心路径上：切去「今天」看一眼台账再回来，输入框那段话就没了；两千字答复吃掉整屏。
+- **第一性原理**：草稿是**用户没完成的动作**，不属于任何一次渲染 —— 所以活在 `localStorage`，不寄在输入框的 DOM 上；折叠按**像素高度**判不按字数（同一字数在 691 窄栏 12 行、宽屏 6 行，按字数折会在宽屏白折，lens L4）。
+- **改法（草稿 `js_chat_draft.py`）**：**「包同名 `buildBar`」那一版走查当场否掉** —— `buildBar` 不是每次重画都跑，包它等于没挂（`#chatinput.oninput` 仍是 `null`、`localStorage` 里一条草稿都没有）。改**事件委托**（`document` 捕获）：`input` 存（防抖 250ms）/ `focusin` 填回 / 裸回车与发送键**有内容时**才清 / `chatScroll` 重画后兜一次。key = `chatKey() + ".draft"`，跟会话走。
+- **改法（折叠 `js_chat_fold.py` + `style_chat_fold.py`）**：渲染后量 `scrollHeight > 260px` 就 `.is-folded` + 气泡下方**常显**「展开全文」，点它切类文字变「收起」；只折 `.msg.bot`；CSS 底部 `mask-image` 渐隐（否则像被硬切断）。样式单开：`style_chat.py` 已 245 行。
+- **代价照实说**：折叠不落库，刷新重新折起；草稿只留最后一次敲键的内容、跨设备不同步；输入框已有字时填回一律让路。
+- **不动**：`js_chat.py` 一行未加、`chatSave` / `chatLoad` 本体、写入口与审批链、schema（36）、真机验收矩阵。
+- **测试 / 走查**：`TestChatDraft` 6 条（**反向钉「不许再包 buildBar」**、分 key、空值删 key、只在有内容时清、填回不覆盖、钩子触发）+ `TestChatFold` 6 条（像素阈值 / 只折 bot / 幂等 / 按钮独立 / 渐隐 / 钩子触发）。**8816 实测**：22 字草稿落库 → **刷新**自己回来 → **切「今天」再回**仍是 22 字 → 回车发出后输入框空、draft key 已删、消息 14→16；注入 324px 长答复 → `is-folded` / maxHeight 260 / 高 260 / 「展开全文」→ 点开 326px「收起」→ 再点回 260「展开全文」，0 console error。
+- **版本**：V1.190 → V1.191；无 schema 变更（仍 36）；新增 `js_chat_draft.py` / `js_chat_fold.py` / `style_chat_fold.py`（已登记 §12.2）。
+
+## 上一版（V1.190 完成 · 2026-11-30）
+消息下方带时间戳（`js_chat_ts.py` 覆盖 `addMsg` 补 `ts`，不覆盖 `chatSave`；`chatTsPaint` 复用 `chatMsgRowIndex`；老历史无 `ts` 不显示）。详见设计文档头部 V1.190 变更块。
+
+## 上一版（V1.189 完成 · 2026-11-30）
+
+**往上翻看历史时不再被拽回底部，「↓ 回到最新」浮标接住新内容。** `chatScroll` 原来是无条件滚到底；新模块在 `js_chat` 之后用同名函数覆盖，黏在底部（<80px）才跟随，否则只计「N 条新内容」并挂浮标。`scroll` 不冒泡故绑 `document` 捕获阶段；`#chatlog` 重建即复位；浮标 `bottom` 按输入栏高度现算。8816 实测：上翻后发消息 `scrollTop` 保持 116（`max` 涨到 381），点浮标 `284=284` 回底。详见设计文档头部 V1.189 变更块。
+
+## 上一版（V1.188 完成 · 2026-11-30）
+
+**消息级「重新生成」—— 只给最后一条答复，点 ↻ 把你上一句话重新发一次（无 schema 变更、无新文件）。** 截断仍只走 `chatPickDelete`、发送仍只走 `sendChat`；「最后一条」按 `lastBot` 下标判而不是 `history_.length - 1`（答复后面常跟一行 chips，用长度判 ↻ 永远不出现），截断起点也取 `lastBot` 不取 DOM 行下标（真机实测错位过一次，截到了上上句）。隔离库 8816 分时采样 `t0=8 → t400=6 → t2600=8` 证明截断与重发都真的发生。详见设计文档头部 V1.188 变更块。
+
+## 上一版（V1.187 完成 · 2026-11-30）
+
+**对标豆包 / WorkBuddy 的易用性一刀：窄屏发不出消息这个真 bug 修掉了，会话自己会起名字，恢复出来的历史真的画出来（无 schema 变更）。** ① 工具行 `flex-wrap` + `.chatbar-tools > * { flex: 0 0 auto; }`（修前 `#chatsend` 只有 11px 宽、`right=696 > clientW=676`，物理上点不到）；② 派活 `margin-left:auto` + `nowrap` + 32px 高（原来竖排溢出输入框）；③ ↑ 去 primary 改描边、实心只留派活；④ 推理档 0 档位 `hidden`；⑤ 会话自动命名 `chatAutoTitle`（只补「空 / 新会话 / 未命名」，写入只走 `session_rename`）；⑥ `renderChatShell` 的 `history_.forEach` 原来在 else 分支里 —— 首次进入页面读到 localStorage 却不渲染（空白 + 无欢迎区），改成恢复后无条件渲染。拆分 `style_chat_bar.py` / `js_chat_title.py`（撞 250 行）。详见设计文档头部 V1.187 变更块。
+
+## 上一版（V1.186 完成 · 2026-11-30）
+
+**委派总览整页删除 —— 实时面板跟执行器搬进「后台服务」页、日常可选模型清单住「设置」页（折叠 + 展开才请求 `/api/oc/options`）、派发卡与 `/api/oc/dispatch` 一并下线（`tasks` 表 0 行，真实在跑的一直是 `/api/agent/start`）；导航只剩 对话 / 设置 / 后台服务 / 飞书通道 / 更多。** 起因是用户「最终目的要移除工作台和委派总览，全部移入对话」；走查后的文案残留清理（`load("workbench")` 白屏、四处「工作台」指代）也在这版记着。详见设计文档头部 V1.186 变更块。
+
+## 上一版（V1.184 完成 · 2026-11-30）
+
+**彻底集中到对话页（V1.184，被 V1.185/186 覆盖）：三档收成 `oc_selection.json` 一个真源、授权卡 / 提问 / 停止搬进对话页等待条、委派总览四段改只读。** 真机症状根因：委派总览写 `oc_selection.json`、对话页派活读空的 `workbench.json` → 引擎按自己默认跑成 Big Pickle；`tasks` 表 0 行。详见设计文档头部 V1.184 变更块。
+
+## 上一版（V1.183 完成 · 2026-11-30）
+
+**工作台退出「配置台」—— 模型 / 授权档的可写控件收成一行只读摘要；派活确认卡自带「带不带私人记录」勾选（V1.183；无 schema 变更；新增一个 JS 模块）。**
+
+- **起因**：用户看工作台截图问「工作台操作界面还需要保留吗？」；再问「为什么不可以类似豆包，全部集中到对话界面呢？」。我给的是**不并页**的判断（并页要动审批卡 → 动真机验收矩阵；四个信息面挤不进一屏；这个仓已经连续十个版本在叠 UI，而人文档欠账在涨），并给出「先去掉重复的写能力」的落法，用户回「你落地吧」。
+- **第一性原理**：一处状态一个真源（lens L3）。`workbench.json` 只该有一个写入口 —— 对话页输入栏那四个下拉。工作台这排控件是第二个，V1.174 的错误就是这么咬出来的。隐私开关必须在按下派发那一刻能关（原生 `window.confirm` 放不下勾选框）→ 自己做一张确认卡。
+- **改法**：① `js_workbench_page.py` 删 `wbModels()` / `#wb-model` / `#wb-mode` / `#wb-models` 与授权档下拉，换 `#wb-config` 一行摘要（「模型 · 档位 · 去「对话」改」），保留「自动档下跑命令不弹卡 / 换档只对下一轮生效」那句安全说明。② `js_workbench_card.py` 加 `wbPrefs` 快照，`wbSend` 改读快照不读已删 DOM。③ 新 `web/js_chat_delegate.py` 接走 `chatDelegate()` 与新增 `chatConfirmCard()`（遮罩卡 + `#chat-confirm-inject` 勾选 + Esc / 点遮罩 / 取消共用一个 done(false)），`inject: ans.inject` 随 `/api/agent/start` 发出；`js_chat_search.py` 删旧副本（177 行）。④ `style_chat.py` 加 `.chat-mask` 系列；`page.py` 拼装新模块。
+- **代价照实说**：工作台不能再改模型 / 授权档（去对话页改）；「载入清单」点选下线（对话页下拉本就由 `/api/oc/options` 填充，能力没少）；派活确认从原生 confirm 换成自建卡。**项目选择器仍写 `prefs`** —— 它同时是档案入口，要连带改名 / 备注 / 新建一起重构才敢切，已列为下一刀。
+- **不动**：审批卡与停止仍在工作台（并页要先过硬真机验收矩阵）、确认语义、写入口端点、schema（仍 36）。
+- **测试 / 走查**：`test_usability` 78 绿（改 3 条 + 新增 `TestWorkbenchConfigIsReadOnly` 3 条、`TestDelegateConfirmCard` 4 条）；`test_web_escape` 1 条改为「清单渲染已下线、别原样加回来」的守卫；`test_web_usability_js` / `test_web_chat_sessions` 各改 1 条引用来源；契约 60 绿（新文件已登记 §12.2）；定向 563 绿；全量 `-p no:unraisableexception --deselect tests/test_concurrent_fk.py` exit 0（21 skip：19 变异探针 + lark 未装 + 符号链接），`test_concurrent_fk` 是既有 flaky（上一轮已用 HEAD 树复现，与本轮无关）。隔离库 8815 浏览器实测：工作台顶栏只剩「本轮配置 / 引擎默认 · 逐次授权 · 去「对话」改」，模型框、授权档下拉、载入清单都不在；注入勾选、停止、安全说明、指路文案都在；在对话页点「派活」弹出自己那张卡（标题 / 提示 / 目录 / 档位 / 要它做的事逐条对齐、勾选默认开），Esc 关掉后输入框内容原样保留、0 console error。真机 8770 未重启复验（页面常量启动时拼装）。
+- **版本**：V1.182 → V1.183；无 schema 变更（仍 36）；新增 `web/js_chat_delegate.py`（已登记 §12.2）。
+
+## 上一版（V1.182 完成 · 2026-11-30）
+
+**派活自己开一条会话 —— 没有会话时先建再说，左栏才看得见「今天派的活」（V1.182；无 schema 变更；新增一个端点模块）。**
+
+- **起因**：用户今天 11:26 派了活（brief「了解项目最新进展-11.30」）、产物已出，左栏工作区却一条会话都看不到，问「左侧的工作区，看不到任何会话呢？」。
+- **铁证（只读查真库 `C:\Users\fanli\.freeagent\agent.db`）**：`chat_sessions` **0 行**；`workbench_turns` 5 行且 `session_id` 全为空串；`workbench.json` 的 `session_id` 也是 `""`。目录不是原因——`resolve_workdir` 与档案逐字相同（同一字符串、`normcase` 相等）。
+- **第一性原理**：一处状态一个真源（lens L3）。会话档案的唯一写入口此前只有两个显式动作（`session_new` / `session_import`），而「派活」这条真实入口绕过了它——**会话表是空的，左栏当然空**，与产物是否存在无关。V1.176 只写了「派活时把 turn 关联当前 session_id」，漏了「当前还没有会话时先开一条」。
+- **改法**：① `ChatSessionRepo.ensure`（幂等建行；已存在则原样返回，**连 title 都不改**——改名只走 `rename`）。② 新 `web/endpoints_agent_session_keep.py`：`ensure_session` 先看 `prefs.session_id` 是否属于同目录（`same_dir`），是则复用并 `switch_session` 指回引擎；否则 `ensure` + `new_session`，成功才建行并写偏好；起引擎失败 log 警告 + 返空串，**不阻断派活**。`dispatch_session` 只是「给了就用、没给就 ensure」。③ `agent_start` 在判完要不要动手之后、落轮次之前调它，routed 分支返回体带 `session_id`。④ `WorkbenchTurnRepo.loose_by_directory`（`LOWER(directory)` + `session_id='' OR IS NULL`）数出不归属任何会话的旧轮次；`agent_sessions` 输出体带 `loose`，左栏画一条「没归进会话的旧委派（N 轮）」引到工作台「最近的活」。⑤ 前端 `chatDelegate()` 拿到新 id 时 `chatLoad` 取旧消息 → `chatUseSession` 换 key → `chatSave` 写回 → 重画左栏。
+- **代价照实说**：今天已有的 5 条无归属轮次**不补写数据**（写库属 DML，需按本文件登记例外），只在左栏以一条读数呈现；`loose` 读不到时 `readable=False` + 原因，**不报 0**（不替库保证「没有旧活」）。上游 3 选项提问 120 秒超时无人应答，按「含旧数据兜底」推进，用户尚未口头确认。
+- **不动**：审批 / 授权两档、`chatDelegate()` 的确认闸门、`agent_start` 的路由判据、schema（仍 36）、真机验收矩阵；`list_by_directory` 仍精确匹配（本次实测目录两边逐字一致，未触发；是否改大小写不敏感留待下次）。
+- **测试 / 走查**：`test_agent_sessions.py` 新增 9 条（ensure 幂等不改标题 / loose 只数无归属且大小写不敏感 / 复用不新建 / 建一条且写偏好且第二次不再建 / 别目录会话不借用 / 引擎失败不建行不写偏好 / dispatch 给了就用 / 输出体带 loose / 读不到不报 0），`test_web_chat_sessions.py` 新增 3 条静态守卫（派活前 resolve 且早于落轮次 / loose 行先看 readable / 换 key 先取后写并重画左栏）；定向 210 绿 + 契约 60 绿。全量在这个 venv 里的红与基线对照：用 `git archive HEAD` 解出**改动前**的树单独跑，`test_concurrent_fk` 三个用例轮着红（每轮红的用例不同 = 共享连接的竞态），确认是既有 flaky、非本轮引入；浏览器走查与真机 8770 均未复验（本轮中途设备离线），照实记账。
+- **版本**：V1.181 → V1.182；无 schema 变更（仍 36）；新增 `web/endpoints_agent_session_keep.py`（已登记 §12.2）。
+
+## 上一版（V1.181 完成 · 2026-11-27）
+
+**对话左栏两级会话列表向豆包工作收口 —— 项目是分组头、会话缩进排其下；「改 / 删」收进行尾小块，悬停会话行才露出（V1.181；纯视图层；无 schema 变更、无端点变更；新增一个样式模块）。**
+
+- **起因**：用户看对话页截图要求「操作界面，借鉴一下豆包工作，优化一下」。截图里会话行的「改 / 删」两个裸按钮常驻在行上，与项目行卡片底同级，两级层级只靠缩进撑着；日期挤在标题同一行。
+- **第一性原理**：层级靠字重 / 留白分组（lens L4：可观察事实从结构读）。项目是分组头、会话是条目，视觉权重必须分开；行内次要操作参照消息级按钮 `.msg-acts` 的习惯——平时隐去、悬停所在行才露。写入仍走既有 `session_rename` / `session_delete` 端点，本版只动视图层，一处状态一个真源。
+- **改法**：① `js_chat_sessions.py` 会话行拆成 `.chat-rail-sess-main`（标题 + 日期上下排）与 `.chat-rail-sess-acts`（改 / 删）；项目行包进 `.chat-rail-group` 分组头；选中态改挂 `is-current` 类，去掉内联 `style.borderLeft`。② 新 `web/style_chat_rail.py`（`STYLE_CHAT_RAIL_CSS`）承载两级分组与 hover 操作样式；`style_chat.py` 删掉这组规则（撞 250 行上限，同 V1.161 / V1.162 拆法）。③ `page.py` import + 拼装接在 `STYLE_CHAT_CSS` 之后；§12.2 结构树登记新文件。
+- **代价照实说**：改 / 删不再一眼可见，要悬停到会话行才出现；无鼠标触屏环境入口略隐蔽（与消息级删除同一权衡，已接受）。写入端点、确认弹窗、会话归属逻辑一字未动。真机 8770 是启动时拼装页面常量的长跑进程，需重启才见新左栏，本轮未复验。
+- **不动**：写入口、审批 / 授权两档、端点、schema（仍 36）、真机验收矩阵；会话切换 / 历史迁移 / 多会话分 key 逻辑未改。
+- **测试 / 走查**：定向 `test_usability` + `test_web_chat_sessions` + `test_web` + `test_doc_contract` + `test_web_js_syntax` 全绿（含 web 单文件 250 行上限与契约结构树守卫）。全量回归在当前 venv 报一批 sqlite 连接未关闭的 unraisable 告警——已用临时拷贝跑干净基线复现同批告警，确认是环境既有问题、非本次改动引入；本轮浏览器工具不可用，未做隔离库走查，真机 8770 未复验，照实记账。
+- **版本**：V1.180 → V1.181；无 schema 变更（仍 36）；新增 `web/style_chat_rail.py`（已登记 §12.2）。
+
+## 上一版（V1.180 完成 · 2026-11-27）
+
+**收掉「···」菜单里的「交给它执行」—— 派活只有输入栏一枚「派活」按钮（V1.180；纯展示接线；无 schema 变更、无新文件）。**
+
+- **起因**：用户看截图问「这个交给他执行，还需要吗？下面有派活按钮了。」—— 菜单首项与输入栏按钮都在派活，同一个动作摆了两个入口。
+- **第一性原理**：一个动作只留一个入口（lens L3）。菜单那项是 V1.152 的旧路（原话 + 当前目录直接派），输入栏那枚按钮是 V1.171 的新路（先 `/api/agent/intake` 认项目 / 补目录 / 回填 brief，再调同一份 `chatDelegate()` 弹确认）。两条最终落到同一实现，但旧路更弱、留着只会让人两处找同一动作。按钮已在右下角紧挨发送箭头（V1.172），菜单只留「对这段对话做事」（工作区 / 产物 / 搜索 / 清空 / 多选）。
+- **改法**：① `js_chat_search.py` 的 `chatToolsMount()` 删 `add("交给它执行", chatDelegate)`，注释写明唯一入口在输入栏；`chatDelegate()` 本体一字未动。② `js_workbench_page.py` 指路文案改为「点输入栏的『派活』」，不把人引到已删的菜单项。③ 测试同步：旧断言反转为「菜单不含旧入口」，`TestChatIntake` 加一条钉住单一入口 + 文案一致。
+- **代价照实说**：从菜单派活的旧习惯没了；改点按钮会多一次 `/api/agent/intake` 模型请求，但换来不必先去工作台选目录；确认弹窗这道花钱 / 改文件的闸门仍在 `chatDelegate()`，没绕过。真机 8770 是启动时拼装页面常量的长跑进程，需重启才见新菜单，本轮未复验。
+- **不动**：`chatDelegate()` 本体、确认闸门、写入口、审批 / 授权两档、端点、schema（仍 36）、真机验收矩阵、§12.2 文件树；菜单其余五项与关闭逻辑未改。
+- **测试 / 走查**：`tests/test_usability.py` 改 1 条、加 1 条守卫；定向 134 绿（含 `node --check` 与契约 68 绿）+ 全量回归 exit 0、20 skip 与基线一致。本轮浏览器工具不可用，未做隔离库走查；真机 8770 未复验，照实记账。
+- **版本**：V1.179 → V1.180；无 schema 变更（仍 36）；无新文件。
+
+## 上一版（V1.179 完成 · 2026-11-27）
+
+**对话右栏借工作台的只读事实 —— 引擎状态 / Token / 产物定位 / 变更账三态 / 命令，动作控件一件不搬（V1.179；新增一个 JS 模块；无 schema 变更）。**
+
+- **起因**：用户看工作台三栏截图问「工作台，看起来信息比较完善，是否应该在会话界面借鉴一下？」；再问就回「你觉得呢？5why分析一下」—— 自行按 5-why 定，不再追问。
+- **第一性原理（5-why）**：① 右栏薄是 V1.159 把对话页收成「中间对话、两侧备着」，只摆 turn 四字段；② V1.175 只把它当进度投影；③ 工作台才是唯一真源（授权卡 / 停止 / 步骤 / 账 / 文件清单都在那），对话页摆动作控件就是第二真源且要接审批链 → 动真机验收矩阵；④ 本仓最坏失效形态是「看起来在工作，其实两份对不上」（lens L3，V1.115 不另存 touched_files、V1.139 不给档案加 turns 列同理），漂移方向必然是「界面说没改、实际改了」；⑤ 命令列 / 改动账是安全项：自动档下命令不弹卡，读不到账显示 0 等于替引擎保证「没改」，违背 fail-closed + 可反驳（V1.116 / V1.135）。结论：借三块只读事实，不借动作控件；左栏累积块也不借（与 Harness 页重叠、左栏两级会话会挤）。
+- **改法**：① 新 `web/js_chat_side.py` 承载右栏渲染（`js_chat_shell.py` 已贴 250 行，删掉本地 paint 后降 178 行）：定位复用工作台同一受控端点（一处能力一份实现，不在前端拼命令）、账三态与工作台逐字同口径、引擎行不摆 pid / 会话 / 目录、Token 先看 state（unreadable 说原因不显示 0）。② `js_chat_shell.py` 删本地 `chatSidePaint()`，三处调用（挂面板 / 切项目 / 轮询）不变。③ `page.py` 在 `JS_CHAT_SHELL` 之后拼 `JS_CHAT_SIDE`。④ `style_chat.py` 加 chat 自有类名，不用工作台 `.wb-view` 作用域。⑤ 「产物（本轮）」（steps 现算）与「变更（本会话）」（会话账）分开标，免得两个改动数被读成矛盾；顺手修存量 bug：旧右栏读不存在的 `turn.touched_files`，端点只输出 `files`，本版改读 `turn.files`。
+- **代价照实说**：右栏长了一截（引擎行 + 账 + 命令），但动作仍得去「委派总览」；账读不到时只说原因，不替引擎下「没改」结论；定位按钮真点会开系统文件管理器，走查用 stub 验接线、未真起 explorer。真机 8770 是启动时拼装页面常量的长跑进程，需重启才见新右栏，本轮未复验。
+- **不动**：写入口 / 审批闸门 / 授权两档 / 端点 / schema（仍 36）/ 真机验收矩阵；ask 卡仍只给路标不摆按钮。
+- **测试 / 走查**：`tests/test_usability.py` 新增 `TestChatSide` 7 条（模块拼装且本地 paint 已删 / 只读 state 无新端点 / 定位复用 wbReveal 且路径进 dataset 不进 innerHTML / 账三态文案与工作台一致且不编 diff / 引擎行无 pid·session·directory 且 Token 三态 / 两个改动标签分开且 repaint 清空 / CSS 只挂 chat 自有类名），旧类三处函数体来源同步改指新模块；定向 133 绿 + 契约 68 绿 + 全量 exit 0、20 skip 与基线一致。隔离库 8811 浏览器走查：右栏出现「状态：stopped」「Token 读不到：引擎还没就绪，没有会话可读用量」、产物两行带「定位」、账读不到如实说原因、命令原文、切视图重绘两次不堆叠、点定位 stub 收到同一路径、0 console error；截图肉眼确认。**踩坑**：首轮走查页面竟是旧代码 —— 8811 上两个 LISTENING（Windows SO_REUSEADDR 允许重复绑定），请求打到了上次遗留的 8811 进程；kill 两个 PID 重启、确认只剩一个监听才看到新界面。以后改完代码走查前先看端口监听数。
+- **版本**：V1.178 → V1.179；无 schema 变更（仍 36）；新增 `web/js_chat_side.py`（已登记 §12.2）。
+
+## 上一版（V1.178 完成 · 2026-11-27）
+
+**对话工具「···」收进页头 —— 从悬浮压住正文右上角改为与「刷新」同排的稳定工具位，多选工具条不再把它挤到边缘（V1.178；纯展示接线；无 schema 变更、无新文件）。**
+
+- **起因**：用户截图多选工具条右端「···」被挤在边缘、和「取消」贴在一起，问「看起来还行，但那3个点（菜单），位置有点难受，能否优化一下？」；给三个选项后用户回「最佳实践是什么？要符合人性，又要具备审美」—— 按最佳实践自行定。
+- **第一性原理**：工具位要稳定 —— 旧 `.chat-tools` 绝对定位在 `.chat` 右上角，与顶部横幅 / 多选工具条争同一块地，被挤到边缘像工具条的最后一个按钮；页头是与「刷新」同组的稳定动作区，不随 `#root` 重绘。显隐只留一个真源：`load()` 里 `chatTools.hidden = view !== "chat"` 一行同时管隐藏与放开，删掉冗余第二段 `ct.hidden = false`。
+- **改法**：① `markup.py` nav 内 spacer 之后、`#refresh` 之前插 `#chat-tools-slot`。② `js_chat_search.py` 的 `chatToolsMount()` 改挂槽位（`slot.appendChild(box)`），初建按 view 定 hidden；关闭监听仍现查 DOM（V1.160 教训），click/keydown 两处字符串原样保留。③ `js_boot.py` `load()` 在显示 nav 后按 `view !== "chat"` 收起/放开（248 行守住上限）。④ `style_chat.py` 删 `.chat-tools` 绝对定位改 `inline-flex`；`.chat-tool-menu` 向下弹 `top: calc(100% + 8px); right: 0`。
+- **代价照实说**：页头多一枚 36px 按钮，换来它不压正文、不与多选工具条重叠；菜单弹出位置移到页头下。真机 8770 是启动时拼装页面常量的长跑进程，需重启才见新布局，本轮未复验。
+- **不动**：写入口 / 审批闸门 / 授权两档 / 端点 / schema（仍 36）/ 真机验收矩阵 / §12.2 文件树；菜单六项动作与关闭逻辑未改。
+- **测试 / 走查**：`tests/test_usability.py` 新增 `TestChatToolsInHeader` 4 条（槽位紧邻刷新 / 挂载用槽位不用 `.chat` / 显隐单一真源且旧断言已清 / 旧绝对定位 CSS 已移除）；定向 126 绿 + 契约 68 绿 + 全量 exit 0、20 skip 与基线一致。隔离库 8811 浏览器走查：页头「···」与刷新同排（y=66）、菜单向下弹（y=110）、多选工具条在下一行（y=118）零重叠、Esc 关菜单、切走隐藏再回自动放开、菜单点「多选删除」正常出工具条、0 console error；真机未复验。
+- **版本**：V1.177 → V1.178；无 schema 变更（仍 36）；无新文件。
+
+## 上一版（V1.177 完成 · 2026-11-24）
+
+**对话消息逐个操作（豆包式：复制 / 编辑 / 删除）—— 鼠标悬停消息行出三个小按钮，纯界面、只动 localStorage，不碰引擎会话与 .git 快照（V1.177；无 schema 变更；新增一个模块）。**
+
+- **起因**：用户连发值守 / WorkBuddy / 豆包截图问「会话可以回退吗」，最终拍板「做成豆包那样就可以了」—— 即消息级操作（复制 / 编辑 / 删除），不做 WorkBuddy 那种连代码一起退的 revert。
+- **第一性原理**：一处状态一个真源（lens L3）。`history_` 是对话唯一真源，截断它的代码只应有一份 —— 多选删除已有 `chatPickDelete`（filter 删所选 / slice 删这条及之后，且重建指代基线），编辑与删除都复用它，不另写一遍。可观察事实不从形状推断（lens L4）：`#chatlog` 子节点不全是历史项（规则层横幅 `.chat-status` 是 prepend 的），故先 filter `.msg`/`.chips` 再取下标。契约 11.12.8 把「撤销代码」归引擎（只在 git 仓库生效），本版做「删掉界面上这几句话」，两件事不混。
+- **改法**：① 新 `web/js_chat_msg_actions.py` 靠顶层 `mouseover` 事件委托给每条消息挂 `.msg-acts`（覆盖首屏回放 / sendChat 新增 / 切会话重建全部时机，不改满 250 行的 `js_chat.py`），三按钮 ⧉复制 / ✎编辑 / ✕删除，onclick 均 `stopPropagation`。复制走 `navigator.clipboard` + `execCommand` 两路降级、都不通则 fail-closed 说原因；删除 `confirm` 后复用 `chatPickDelete(null)` filter 路径；编辑只对 `who==="me"`，`confirm` 后 `await chatPickDelete(idx)` slice 路径再回填 `#chatinput`。② `chatPickDelete` 末尾改 `return load("chat")`，让编辑能 await 到新输入框建好再回填（其余调用点忽略返回值，行为不变）。③ `page.py` 加 import + 拼装在 `JS_CHAT_SELECT` 之后；`style_chat.py` 加 hover 显隐样式。
+- **代价照实说**：删除 / 编辑只动界面与 localStorage，不撤销引擎会话、不回滚代码产物 —— 用户已明确接受这个边界。编辑语义是「删掉这条及之后 + 原文回填重问」，会一并删掉它后面的消息，确认框说清条数。复制在没有剪贴板权限的非安全上下文会如实报失败。真机引擎路径未复验。
+- **不动**：引擎 revert / 写闸门 / schema / 端点 / 授权两档 / 真机验收矩阵；`js_chat.py` 满 250 行一行未加。
+- **测试 / 收尾**：`tests/test_chat_js.py` 新增 `TestChatMsgActionsWiring`（6 条）+ `TestChatMsgActionsSemantics`（6 条），静态守卫钉模块进页面 / 事件委托 / 三按钮 / 编辑只对 me / stopPropagation / 下标 filter / 复制两路降级 / 删除复用单真源 / 编辑 await+回填 / return load / 动态文本不进 innerHTML；定向 `test_chat_js + test_web_js_syntax` 36 绿（含 node --check）；契约与全量回归待跑。
+- **版本**：V1.176 → V1.177；无 schema 变更（仍 36）；新增 `web/js_chat_msg_actions.py`（已登记 §12.2）。
+
+## 上一版（V1.176 完成 · 2026-11-24）
 
 **多会话（项目→会话两级）—— 一个会话 = 对话消息 + 该会话委派轮次；切会话换引擎 session 真隔离；老对话归入「历史会话」不丢数据（V1.176；schema v36；新增两个模块）。**
 

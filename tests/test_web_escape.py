@@ -59,59 +59,57 @@ class TestEscMapsTheRightEntities:
         )
 
 
-class TestWorkbenchRenderEscapes:
-    """工作台清单里的原文（引擎输出 / 本机目录名）不许进 ``innerHTML``。
+class TestChatRenderEscapes:
+    """对话右栏渲染里的原文（引擎输出 / 本机目录名）不许进 ``innerHTML``。
 
-    V1.116 把「碰过的文件 / 跑过的命令」摆到界面上，注释写着「全部走
-    textContent」，实现却把原文塞进 ``el()`` 的第三参（那是 innerHTML）。
-    命令与路径来自引擎、目录名来自本机文件系统 —— 任一带尖括号的串都会被
-    当成 HTML 解析。这里按源码钉死这几处必须过 :func:`esc`。
+    工作台整页下线（V1.185），这套转义守卫不能跟着掉 —— 同样的路径、
+    命令、步骤名、答复正文现在由 ``js_chat_side`` / ``js_chat_files`` 渲染。
+    照 V1.116 那条教训：原文一律过 ``esc`` 或 ``textContent``。
     """
 
     def test_file_paths_are_escaped(self):
-        from freeagent.web.js_workbench import JS_WORKBENCH
+        from freeagent.web.js_chat_side import JS_CHAT_SIDE
 
-        assert 'el("div", "note", esc(f))' in JS_WORKBENCH
-        assert 'el("div", "note", f)' not in JS_WORKBENCH
+        assert 'el("span", "chat-side-file", esc(path))' in JS_CHAT_SIDE
+        assert "loc.dataset.path = path" in JS_CHAT_SIDE
 
     def test_commands_are_escaped(self):
-        from freeagent.web.js_workbench import JS_WORKBENCH
+        from freeagent.web.js_chat_side import JS_CHAT_SIDE
 
-        assert '"$ " + esc(c)' in JS_WORKBENCH
-        assert '"$ " + c' not in JS_WORKBENCH
+        assert 'esc(typeof c === "string" ? c : (c.text || ""))' in JS_CHAT_SIDE
 
-    def test_directory_names_are_escaped(self):
-        from freeagent.web.js_workbench_dirs import JS_WORKBENCH_DIRS
+    def test_workspace_file_names_are_escaped(self):
+        from freeagent.web.js_chat_files import JS_CHAT_FILES
 
-        assert 'el("button", "dir-row", esc(name))' in JS_WORKBENCH_DIRS
-
-    def test_model_note_is_escaped(self):
-        from freeagent.web.js_workbench_page import JS_WORKBENCH_PAGE
-
-        assert "esc(data.model.note)" in JS_WORKBENCH_PAGE
+        assert "esc(e.name)" in JS_CHAT_FILES
+        assert 'el("div", "chat-side-file", e.name)' not in JS_CHAT_FILES
 
     def test_step_name_and_target_are_escaped(self):
-        from freeagent.web.js_workbench_card import JS_WORKBENCH_CARD
+        from freeagent.web.js_chat_side import JS_CHAT_SIDE
 
-        assert "esc(s.name" in JS_WORKBENCH_CARD
-        assert "esc(s.target)" in JS_WORKBENCH_CARD
+        assert "esc(s.name" in JS_CHAT_SIDE
+        assert "esc(s.target)" in JS_CHAT_SIDE
 
-    def test_enter_submits_textarea_and_answer(self):
-        from freeagent.web.js_workbench_card import JS_WORKBENCH_CARD
-        from freeagent.web.js_workbench_page import JS_WORKBENCH_PAGE
+    def test_answer_goes_through_textcontent(self):
+        from freeagent.web.js_chat_side import JS_CHAT_SIDE
 
-        # V1.157：第二个输入框已收，「仍交给引擎」重发用最近一轮原文。
-        assert "wbSend(false)" not in JS_WORKBENCH_PAGE
-        assert "(wbTurn && wbTurn.brief)" in JS_WORKBENCH_CARD
-        assert "wbDecide(turn.id" in JS_WORKBENCH_CARD
+        assert "pre.textContent = turn.text" in JS_CHAT_SIDE
+        assert ".innerHTML = turn" not in JS_CHAT_SIDE
 
-    def test_stop_and_send_buttons_carry_ids(self):
-        from freeagent.web.js_workbench_page import JS_WORKBENCH_PAGE
+    def test_model_labels_are_escaped(self):
+        from freeagent.web.js_chat_controls import JS_CHAT_CONTROLS
 
-        assert 'stop.id = "wb-stop"' in JS_WORKBENCH_PAGE
-        assert 'send.id = "wb-send"' not in JS_WORKBENCH_PAGE, "第二个输入框已收"
+        # 对话页下拉走 option + textContent（不是 innerHTML），标签再怪也进不了 DOM。
+        assert "o.textContent = label" in JS_CHAT_CONTROLS
 
+    def test_decide_and_stop_live_only_in_chat(self):
+        from freeagent.web.js_chat_ask import JS_CHAT_ASK
+        from freeagent.web.page import INDEX_HTML
 
+        # V1.184：批卡 / 答问 / 停止只在对话页等待条上；V1.185 起工作台整页已删。
+        assert "chatDecide(turn.id" in JS_CHAT_ASK
+        assert "chatStop(turn.id)" in JS_CHAT_ASK
+        assert "wbDecide" not in INDEX_HTML and "wb-stop" not in INDEX_HTML
 def _js_body(path: Path) -> str:
     """取模块里 ``r\"\"\"...\"\"\"`` 包住的那段 JS；纯 Python 模块返回空串。"""
     raw = path.read_text(encoding="utf-8")

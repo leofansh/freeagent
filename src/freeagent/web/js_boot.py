@@ -47,12 +47,11 @@ async function refreshBadges() {
     s = await api("/api/summary");
   } catch (e) { return; /* 角标失败不影响主功能 */ }
   setBadge("b-today", s.today);
-  setBadge("b-promises", s.promises_overdue);
-  setBadge("b-pending", s.pending);
-  setBadge("b-nudge", s.nudge);
-  // 承诺/待处理/催办都下沉在「更多」里：三个计数聚合到更多按钮上，
-  // 否则菜单项藏着角标，用户不展开就永远看不到有待办。
-  setBadge("b-more", (s.promises_overdue || 0) + (s.pending || 0) + (s.nudge || 0));
+  // V1.193：承诺 / 待处理 / 催办 合成「等着的」一个入口，三个计数聚合到它上面；
+  // 再聚合到「更多」按钮，不展开也看得见有事等着。
+  const owing = (s.promises_overdue || 0) + (s.pending || 0) + (s.nudge || 0);
+  setBadge("b-owing", owing);
+  setBadge("b-more", owing);
 }
 
 function setBadge(id, n) {
@@ -74,10 +73,11 @@ async function load(next) {
   // 页脚是跨视图持久的元素：不清空的话，上一视图的说明（含终端命令）
   // 会原样漏到下一视图 —— 承诺页底部挂着「角色可在终端 …」就是这么来的。
   $("#foot").textContent = "";
-  // 切走时停掉工作台的轮询：否则它会在一个已经不存在的 DOM 上一路重画
-  // （typeof 守卫：模块没进页面时不能炸）。
-  if (typeof wbStopPoll === "function") wbStopPoll();
   $("#nav").hidden = false;
+  // 对话工具「···」挂在页头槽位（V1.178）：槽位在静态 nav 里跨视图常驻，
+  // 不随 #root 重绘，所以切走时必须显式收起，否则会挂在别的页头上。
+  const chatTools = $("#chat-tools");
+  if (chatTools) chatTools.hidden = view !== "chat";
   document.querySelectorAll("#nav button[data-view]").forEach((b) =>
     b.setAttribute("aria-selected", String(b.dataset.view === view)));
   // 当前视图在下拉里时，选中态挂在「更多」上；切走后收起浮层。
@@ -85,6 +85,15 @@ async function load(next) {
   closeMore();
   const root = $("#root");
   root.innerHTML = '<div class="empty">载入中…</div>';
+  // 组页（V1.193）：它了解我 / 回顾 / 等着的。分段条在 #root 之外（段函数
+  // 进场会清空 #root），所以这里只负责把它显出来并渲染第一段。
+  if (groupIsActive(view)) {
+    await loadGroup(view);
+    if (superseded()) return;
+    await refreshHeader();
+    return;
+  }
+  hideGroupBar();
   try {
     if (view === "settings") {
       // 设置页不放「新建事务」表单：那是事务入口，设置页不是
@@ -103,21 +112,10 @@ async function load(next) {
       await refreshHeader();
       return;
     }
-    if (view === "workbench") {
-      // 工作台（21.4）：选目录 / 模型 / 授权档，一句话进去干活。
-      // 提前 return，不加「新建事务」表单 —— 那一页不是事务入口。
-      await loadWorkbench();
-      if (superseded()) return;
-      return;
-    }
-    if (view === "oc") {
-      // 委派总览页：四段选择 + 日常可选模型。选项来自 /api/oc/options，
-      // 与飞书那四张卡同一个来源（services/oc_discovery）。
-      loadOcSelection(root);
-      return;
-    }
     if (view === "services") {
       // 后台服务页：进程状态与启停。控制与配置分离的「控制」那一半。
+      // V1.186 起它也是「已派出的活」的家：执行器那条委派的进度 / 授权卡 /
+      // 提问原本长在委派总览页，那页整页删除后跟着执行器走（谁跑就给谁看）。
       loadServices();
       return;
     }
@@ -199,6 +197,12 @@ async function load(next) {
     // 周回顾（V1.133）与 Harness（V1.143）同构：都只读摆事实、提前 return
     // 不加新建表单 —— 这一页不是事务入口。合并成一条分支是因为本文件撞
     // 250 行上限（TestWebPackageStaysSmall 守着），不是两页有别的共性。
+    // 学习账（V1.204）：正常入口在「它了解我」组里，这条只为深链 #learning。
+    if (view === "learning") {
+      await renderLearning(root);
+      if (superseded()) return;
+      return;
+    }
     if (view === "week" || view === "harness") {
       await (view === "week" ? renderWeek(root) : renderHarness(root));
       if (superseded()) return;

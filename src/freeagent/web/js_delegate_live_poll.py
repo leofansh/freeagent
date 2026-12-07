@@ -127,7 +127,10 @@ function paintLivePanel(box, data, repaint) {
     if (!items.length) {
       frag.appendChild(el("div", "note",
         "现在没有在跑的委派，也没有等你批的东西。" +
-        "上面建好并「开始做」之后，这里会实时显示进度与授权卡。"));
+        // V1.186：委派总览页的派发卡下线了，空态不再指「上面」那枚按钮 ——
+        // 现在的出路是飞书那条（`/delegate`），或 CLI 的同一句命令。
+        "派出去的活在飞书里发起；任务列表里点「开始做」交给执行器之后，" +
+        "这里会实时显示进度与授权卡。"));
     } else {
       frag.appendChild(el("div", "title", "正在跑 / 等你决定"));
       items.forEach((it) => frag.appendChild(liveItemView(it, repaint)));
@@ -215,7 +218,8 @@ function bindLiveVisibility() {
   window.addEventListener("pageshow", (ev) => { if (ev.persisted) liveWake(); });
 }
 
-// 挂载。root 是委派总览页的容器（切页签时会被 replaceChildren 换掉）。
+// 挂载。root 是本页的容器（切页签时会被 replaceChildren 换掉）。
+// V1.186 起宿主是「后台服务」页 —— 执行器就是那几张服务卡里的进程。
 function mountLivePanel(root) {
   const box = el("div", "");
   box.id = "livepanel";

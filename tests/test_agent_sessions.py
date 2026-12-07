@@ -18,6 +18,7 @@ import pytest
 from freeagent.domain import FreeAgentError
 from freeagent.services import engine_host
 from freeagent.web import endpoints_agent, endpoints_agent_sessions as sessions
+from freeagent.web import endpoints_agent_session_keep as keep
 from freeagent.web.endpoints_agent_projects import load_prefs, save_prefs
 
 
@@ -139,6 +140,119 @@ class TestSessionEndpoints:
         assert out["kind"] == "agent_sessions"
         assert out["available"] is True
         assert [s["title"] for s in out["sessions"]] == ["甲的会话"]
+
+
+def _keep_app(app, monkeypatch, *, directory):
+    """真仓储 + 假引擎；目录必须**真的存在**（ensure_session 要过 resolve_workdir）。"""
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    save_prefs(app, {"directory": directory})
+    fake = _FakeHost()
+    monkeypatch.setattr(keep, "_host", lambda a: fake)
+    return app, fake
+
+
+class TestSessionKeepOnDispatch:
+    """V1.182：派活前确保有会话 —— 已有就复用、没有就建一条、起不来就不建。"""
+
+    def test_reuses_existing_session_instead_of_new_one(self, app, monkeypatch, tmp_path):
+        """人正在这条对话里聊，派活当然归它 —— 另建会话等于换掉上下文。"""
+        here = str(tmp_path / "proj")
+        app, fake = _keep_app(app, monkeypatch, directory=here)
+        app.chat_session_repo.create(
+            session_id="eng-9", directory=here, title="人改过的名字",
+            now=app.clock.now())
+        save_prefs(app, {"directory": here, "session_id": "eng-9"})
+        sid = keep.ensure_session(app, directory=here)
+        assert sid == "eng-9"
+        assert fake.created == 0, "已有会话却又新建了一个"
+        assert fake.switched == ["eng-9"]
+
+    def test_creates_one_session_when_none(self, app, monkeypatch, tmp_path):
+        here = str(tmp_path / "proj")
+        app, fake = _keep_app(app, monkeypatch, directory=here)
+        sid = keep.ensure_session(app, directory=here, title="了解项目进展")
+        assert sid == "eng-1"
+        row = app.chat_session_repo.get(sid)
+        assert row["directory"] == here
+        assert row["title"] == "了解项目进展"
+        assert load_prefs(app)["session_id"] == sid
+        # 再来一次：复用，不许越派越多（左栏会变成一堆同名会话）
+        assert keep.ensure_session(app, directory=here) == sid
+        assert fake.created == 1
+
+    def test_session_from_another_directory_is_not_reused(self, app, monkeypatch, tmp_path):
+        here = str(tmp_path / "here")
+        there = str(tmp_path / "there")
+        Path(there).mkdir(parents=True, exist_ok=True)
+        app, fake = _keep_app(app, monkeypatch, directory=here)
+        app.chat_session_repo.create(
+            session_id="eng-old", directory=there, title="别处",
+            now=app.clock.now())
+        save_prefs(app, {"directory": here, "session_id": "eng-old"})
+        sid = keep.ensure_session(app, directory=here)
+        assert sid != "eng-old", "别的目录的会话不许拿过来派活"
+        assert app.chat_session_repo.get(sid)["directory"] == here
+
+    def test_engine_failure_creates_no_row_and_says_nothing(self, app, monkeypatch, tmp_path):
+        """起引擎失败不替引擎下结论：不建假会话，派活照原路走（返回空串）。"""
+        here = str(tmp_path / "proj")
+        Path(here).mkdir(parents=True, exist_ok=True)
+        save_prefs(app, {"directory": here})
+
+        class _Boom:
+            def ensure(self, **kwargs):
+                raise RuntimeError("引擎没装")
+
+        monkeypatch.setattr(keep, "_host", lambda a: _Boom())
+        assert keep.ensure_session(app, directory=here) == ""
+        assert app.chat_session_repo.list_by_directory(here) == []
+        assert "session_id" not in load_prefs(app)
+
+    def test_dispatch_uses_the_given_session(self, app, monkeypatch, tmp_path):
+        here = str(tmp_path / "proj")
+        Path(here).mkdir(parents=True, exist_ok=True)
+        save_prefs(app, {"directory": here})
+        monkeypatch.setattr(
+            keep, "_host", lambda a: pytest.fail("给了会话就不该去起引擎"))
+        assert keep.dispatch_session(app, directory=here, given="eng-9") == "eng-9"
+
+
+class TestSessionKeepReads:
+    def test_repo_ensure_does_not_overwrite_human_title(self, app):
+        """自动流程只补缺，不改人的改名（改名的写入口只有 rename 一处）。"""
+        repo = app.chat_session_repo
+        repo.create(session_id="s1", directory="D:/p", title="人改过的名字",
+                    now=app.clock.now())
+        row = repo.ensure(session_id="s1", directory="D:/p",
+                          title="自动起的名字", now=app.clock.now())
+        assert row["title"] == "人改过的名字"
+
+    def test_loose_counts_only_turns_without_session(self, app):
+        app.turn_repo.add(turn_id="t1", brief="旧活", directory="D:/P", mode="ask",
+                          started_at=app.clock.now(), session_id="")
+        app.turn_repo.add(turn_id="t2", brief="有归属", directory="D:/P", mode="ask",
+                          started_at=app.clock.now(), session_id="eng-1")
+        # 目录大小写不同也算同一个（Windows 路径大小写不敏感）
+        n, last = app.turn_repo.loose_by_directory("D:/p")
+        assert n == 1
+        assert last
+
+    def test_state_block_reports_loose_instead_of_empty(self, app, monkeypatch, tmp_path):
+        """「活干了、界面说没有」的反面：空会话表 + 有旧轮次 = 一条读数。"""
+        here = str(tmp_path / "proj")
+        app, _ = _keep_app(app, monkeypatch, directory=here)
+        app.turn_repo.add(turn_id="t1", brief="今天这次", directory=here,
+                          mode="ask", started_at=app.clock.now(), session_id="")
+        out = sessions.agent_sessions(app, {"directory": [here]})
+        assert out["sessions"] == []
+        assert out["loose"]["readable"] is True
+        assert out["loose"]["count"] == 1
+
+    def test_loose_unreadable_does_not_claim_zero(self, app):
+        """读不到 ≠ 没有：拿 0 冒充等于替库保证「没有旧活」。"""
+        loose = keep.loose_for(app, "")
+        assert loose["readable"] is False
+        assert loose["reason"]
 
 
 class TestEngineHostSessionSwitch:

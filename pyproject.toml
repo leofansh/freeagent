@@ -32,6 +32,11 @@ steward-feishu-doctor = "freeagent.feishu.doctor:main"
 freeagent = "freeagent.cli.app:main"
 freeagent-feishu = "freeagent.feishu.bridge:main"
 freeagent-feishu-doctor = "freeagent.feishu.doctor:main"
+# MCP 服务（V1.220）：把 OpenMOS 报表目录变成一个 `query_report` 工具给引擎用。
+# 起法是 opencode 按 mcp 配置**拉起一个子进程**（stdio），不是用户手工敲的；
+# 留这条入口是为了能人验：`steward-openmos-mcp --check` 打印工具声明。
+steward-openmos-mcp = "freeagent.services.openmos_mcp:main"
+freeagent-openmos-mcp = "freeagent.services.openmos_mcp:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

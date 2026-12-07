@@ -26,9 +26,12 @@ STYLE_CHAT_CSS = r"""
     margin: 22px 0 10px; font-size: 12px; letter-spacing: .04em;
     color: var(--ink-3);
   }
+  /* 问句组排两列（V1.194）：原来 minmax(160px) 在 620 宽的欢迎区里出三列，
+     四条问句就排成 3 + 1，第二行孤零零一条像掉了队。两列 2×2 才对称；
+     容器窄到 520 以下自然折成一列。 */
   .cw-grid {
     display: grid; gap: 8px;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   }
   .cw-card {
     text-align: left; padding: 11px 13px; cursor: pointer;
@@ -37,6 +40,7 @@ STYLE_CHAT_CSS = r"""
     font: inherit; font-size: 13px; line-height: 1.45;
   }
   .cw-card:hover { border-color: var(--accent); background: var(--accent-soft); }
+  /* 「让它做」那组任务稿卡的样式单开一份：style_chat_start.py（撞 250 行）。 */
 
   /* 规则层（离线）状态条：中性冷灰而不是警示色。它是「说明」不是
      「出错」，套 .note 的米黄会让人以为哪里坏了（V1.126 同一条）。 */
@@ -73,35 +77,35 @@ STYLE_CHAT_CSS = r"""
   .attach-hint { float: right; color: var(--ink-3); font-size: 12px; }
   .attach-note { padding: 7px 4px 2px; font-size: 12px; line-height: 1.5; color: var(--ink-3); }
 
-  /* 对话工具"…"（V1.149）：搜索 / 清空 / 多选从输入栏挪到右上角。 */
+  /* 对话工具「···」（V1.149 引入，V1.178 改挂页头）：搜索 / 清空 / 多选
+     同属「对这段对话做事」。原先它 absolute 压在 .chat 右上角，多选工具条
+     一到顶部就把它挤到边缘，看着像工具条的最后一个按钮；现在挂进 nav 的
+     #chat-tools-slot，和「刷新」同处页头动作区 —— 位置稳定，不与正文争地。
+     浮层继承 .menu-pop 的 absolute，锚在本容器上向下弹（原为向上/右贴边）。 */
   .chat { position: relative; }
-  .chat-tools { position: absolute; top: 0; right: 0; z-index: 25; }
-  .chat-tool-menu { left: auto; right: 0; min-width: 220px; }
+  /* V1.189：往上翻看历史时不再把人拽回底部，改挂一枚「↓ 回到最新」浮标。
+     [hidden] 那条规则必须单独写：本组给了 display，作者样式会压过 hidden 属性
+     （V1.119 在导航上踩过同一坑）。位置由 chat_scroll 现算，这里只兜个底。 */
+  .chat-bell {
+    position: absolute; right: 20px; bottom: 104px; z-index: 3;
+    padding: 6px 12px; font: inherit; font-size: 12px;
+    color: var(--ink); background: var(--card);
+    border: 1px solid var(--line); border-radius: 999px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, .10); cursor: pointer;
+  }
+  .chat-bell:hover { border-color: var(--accent); color: var(--accent); }
+  .chat-bell[hidden] { display: none; }
+  /* V1.190：消息时间戳贴在该行下方。11px、低对比 —— 它是「可观察事实」不是内容，
+     抢了气泡的注意力就本末倒置；自己的话靠右，与气泡同侧。 */
+  .msg-ts { margin-top: 3px; font-size: 11px; color: var(--ink-3); }
+  .msg.me .msg-ts { text-align: right; }
+  #chat-tools-slot { display: inline-flex; align-items: center; }
+  .chat-tools { position: relative; display: inline-flex; align-items: center; }
+  .chat-tool-menu { top: calc(100% + 8px); left: auto; right: 0; min-width: 220px; }
   .chat-tool-menu button { white-space: nowrap; }
-  /* 右端发送箭头（V1.150）：左 + 右 ↑，与 OpenCode 的输入栏同款骨架。 */
-  .chatbar .send-arrow {
-    width: 38px; height: 38px; padding: 0; border-radius: 10px;
-    font-size: 18px; line-height: 1;
-  }
-  /* V1.153：输入框与 + / ↑ 做成一体容器，工具在下方那一行（OpenCode 同款）。 */
-  .chatbar {
-    display: flex; flex-direction: column; gap: 6px; align-items: stretch;
-    border: 1px solid var(--line); border-radius: 14px;
-    background: var(--card); padding: 10px 12px;
-  }
-  .chatbar:focus-within { border-color: var(--accent); }
-  .chatbar textarea {
-    border: none; background: transparent; padding: 0 2px;
-    min-height: 40px; max-height: 140px;
-  }
-  .chatbar textarea:focus { outline: none; }
-  .chatbar-tools { display: flex; align-items: center; gap: 8px; }
-  .chatbar-tools #visionbar { margin-right: auto; }
-  .chat-ctrl {
-    max-width: 150px; padding: 6px 8px; font: inherit; font-size: 12px;
-    color: var(--ink-2); background: var(--card-2);
-    border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
-  }
+  /* 输入栏那一行的样式（箭头 / 派活 / 工具行 / 选择器）已拆到 style_chat_bar.py
+     （V1.187：本文件加两条规则后到 260 行，撞 250 上限）。 */
+
 
   /* 三栏外壳（V1.154）：左工作区 / 中对话 / 右产物，两侧可收。 */
   .chat-shell { display: flex; gap: 12px; height: calc(100vh - 150px); min-height: 420px; }
@@ -120,16 +124,26 @@ STYLE_CHAT_CSS = r"""
     border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
     overflow-wrap: anywhere;
   }
+  /* 两级会话栏的分组 / 悬停操作样式拆到 style_chat_rail.py（V1.181）。 */
   .chat-side-files { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
   .chat-side-file { cursor: default; }
   /* 派活后留对话页（V1.175）：右栏补的标签 / 授权路标 / 答复正文。 */
   .chat-side-lbl { color: var(--ink-3); font-size: 12px; margin-top: 10px; }
   .chat-side-ask { color: var(--warn); font-size: 12.5px; margin-top: 8px; line-height: 1.5; }
+  /* 引擎的回答（V1.184）：原先与 .chat-side-file 同底同边，贴着账卡被读成同一条。 */
   .chat-side-answer {
-    font: inherit; font-size: 12.5px; color: var(--ink-2);
-    background: var(--card-2); border: 1px solid var(--line); border-radius: 8px;
-    padding: 8px 9px; margin-top: 10px; overflow-wrap: anywhere;
+    font: inherit; font-size: 12.5px; color: var(--ink); line-height: 1.55;
+    background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: 8px; padding: 8px 9px; margin-top: 6px; overflow-wrap: anywhere; }
+  /* 可定位的文件行（V1.179）：路径 + 次数 + 「定位」按钮同一行。
+     样式只挂对话右栏自己的类名，不用工作台的 .wb-locate（那里规则限 .wb-view，
+     挂过来不会生效）；按钮仍复用全局 .chip 的观感。 */
+  .chat-side-row {
+    display: flex; align-items: center; gap: 6px; margin-top: 6px;
   }
+  .chat-side-row .chat-side-file { flex: 1; min-width: 0; padding: 5px 7px; font-size: 12px; }
+  .chat-side-count { color: var(--ink-3); font-size: 11.5px; white-space: nowrap; }
+  .chat-locate { flex: none; padding: 3px 7px; font-size: 11.5px; }
 
   /* 对话页撑满（V1.159）：.wrap 的 940px 是给列表类视图的阅读宽度，
      三栏外壳要占整屏。:has 不支持时静默保持旧宽度（fail-open 到现状，
@@ -193,4 +207,43 @@ STYLE_CHAT_CSS = r"""
     overflow-wrap: anywhere;
   }
   .chat-proj-dirrow:hover { border-color: var(--accent); }
+
+  /* 消息级操作（V1.177）：豆包式 hover 出复制 / 编辑 / 删除。absolute 贴
+     气泡右上角；opacity + pointer-events 一起切，否则透明按钮仍会吃掉点击。 */
+  .msg { position: relative; }
+  .msg-acts {
+    position: absolute; right: 6px; top: 6px; z-index: 5;
+    display: flex; gap: 2px; opacity: 0; pointer-events: none;
+  }
+  .msg:hover .msg-acts, .msg-acts:focus-within { opacity: 1; pointer-events: auto; }
+  .msg-act {
+    width: 24px; height: 24px; padding: 0; font: inherit; font-size: 13px;
+    line-height: 1; color: var(--ink-2); background: var(--card);
+    border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+  }
+  .msg-act:hover { color: var(--accent); border-color: var(--accent); }
+
+  /* 派活确认卡（V1.183）：原生 confirm 放不下勾选框，自建一张居中卡。
+     遮罩层盖住整页，Esc / 点空白 / 取消都走同一个 done(false)。 */
+  .chat-mask {
+    position: fixed; inset: 0; z-index: 40; display: flex;
+    align-items: center; justify-content: center;
+    background: rgba(15, 20, 26, 0.35);
+  }
+  .chat-mask-card {
+    width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 64px);
+    overflow-y: auto; padding: 16px 18px; background: var(--card);
+    border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: 0 12px 40px rgba(15, 20, 26, 0.18);
+  }
+  .chat-mask-title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+  .chat-mask-hint { font-size: 12px; color: var(--ink-2); margin-bottom: 10px; }
+  .chat-mask-row { display: flex; gap: 8px; font-size: 12px; padding: 3px 0; }
+  .chat-mask-k { flex: 0 0 68px; color: var(--ink-2); }
+  .chat-mask-v { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .chat-mask-check {
+    display: flex; align-items: flex-start; gap: 6px; margin: 10px 0 4px;
+    font-size: 12px; color: var(--ink-2); line-height: 1.5;
+  }
+  .chat-mask-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 """

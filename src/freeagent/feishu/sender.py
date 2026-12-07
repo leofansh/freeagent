@@ -1080,6 +1080,109 @@ def _tool_card(subject: str, detail: str, credential: str) -> dict[str, Any]:
     }
 
 
+#: 帮助卡尾部那三个按钮。都是**只读视图**，走 :data:`VIEW_CHOICE_ACTION`
+#: 那条已经注册过的路径（点一下 = 把 ``view`` 当成一条消息交给通道），
+#: 所以不需要新的回调分支，也不需要审批凭据。
+HELP_QUICK_VIEWS: tuple[tuple[str, str], ...] = (
+    ("今天", "/today"),
+    ("全部事务", "/all"),
+    ("角色脉络", "/roles"),
+)
+
+
+def help_card(*, chat_id: str) -> dict[str, Any]:
+    """命令表卡片：一组一个小标题 ＋ 一块等宽正文。
+
+    ## 为什么改卡（V1.205 之前这里是一整段文本）
+
+    50 多条命令排成一段，飞书虽然会自动折成「展开」，但那是**从头读到尾**
+    才能找东西 —— 用户的原话是「方便使用是关键」。
+
+    ## 为什么**不用** ``collapsible_panel``（真机实测，2026-12-06）
+
+    折叠面板要飞书客户端 V7.9+。本机客户端不支持时，它**不会报错**，而是
+    把每个面板渲染成「请升级至最新版本客户端，以查看内容」的占位图 ——
+    API 照样返回 ``code=0``，所以只有真机能看见。
+    **一张塞满占位图的卡比原来的纯文本还糟**（V1.91 那条「写的人不会看到它」
+    的同一类坑：能发出去 ≠ 用户能看到）。
+
+    退成「分区」：没有折叠，但 8 个组名连成目录，要哪组直接滚过去。
+    客户端版本上来后可以换回折叠面板 —— 换之前必须再上一次真机看渲染，
+    别凭「官方文档说支持」就改（这次就是这么错的）。
+
+    ## 内容为什么用 ``plain_text`` 而不是 ``lark_md``
+
+    命令表里有 ``<id>``、``<角色>``、``--dry-run``、``a|b``。``lark_md``
+    会把 ``<id>`` 当 HTML 标签吞掉、把 ``_`` 当斜体 —— 命令**印错一个字
+    就等于教错一遍**。``plain_text`` 原样显示，这是这里唯一能接受的失真度。
+    """
+    from ..help_text import HELP_SECTIONS, HELP_TITLE
+
+    total = sum(len(sec.lines) for sec in HELP_SECTIONS)
+    elements: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "lark_md", "content":
+              f"{len(HELP_SECTIONS)} 组、共 {total} 行。"
+              f"往下滚看目录；末尾三个按钮是最常用的视图。"}},
+    ]
+    for i, sec in enumerate(HELP_SECTIONS):
+        if i:
+            elements.append({"tag": "hr"})
+        # 组名走 lark_md（要粗体），正文走 plain_text（要保真）——
+        # 两者分开是刻意的：粗体只有 lark_md 认，而 lark_md 会吃掉命令里的尖括号。
+        elements.append({"tag": "div", "text": {"tag": "lark_md",
+                        "content": f"**{sec.title}** · {len(sec.lines)} 行"}})
+        elements.append({"tag": "div", "text": {"tag": "plain_text",
+                        "content": "\n".join(sec.lines)}})
+    buttons = [
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": label},
+            "type": "default",
+            "value": {"action": VIEW_CHOICE_ACTION, "view": cmd, "chat": chat_id},
+        }
+        for label, cmd in HELP_QUICK_VIEWS
+    ]
+    elements.append({"tag": "action", "actions": buttons})
+    return {
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "template": "blue",
+            "title": {"tag": "plain_text", "content": _card_plain(HELP_TITLE)},
+        },
+        "elements": elements,
+    }
+
+
+def send_help_card(sender: Any, *, open_id: str, chat_id: str) -> str:
+    """发帮助卡，返回 message_id。实现与 :func:`send_view_choice_card` 同源。
+
+    ``sender`` 是**一个 :class:`FeishuSender` 实例**，不是模块（同一个坑，
+    见那份 docstring）。
+    """
+    if not open_id:
+        raise ValueError("发帮助卡必须给收件人标识")
+    id_type = sender._receive_id_type(open_id)
+    card = help_card(chat_id=chat_id)
+    raw = sender._transport(
+        f"{sender.config.base_url}/open-apis/im/v1/messages"
+        f"?receive_id_type={id_type}",
+        {
+            "receive_id": open_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False),
+        },
+        {"Authorization": f"Bearer {sender.token()}"},
+        sender.timeout,
+    )
+    body = _decode_twice(raw)
+    if body.get("code") != 0:
+        raise FeishuError(
+            f"发帮助卡失败：code={body.get('code')} msg={body.get('msg')}"
+            f"（收件人={open_id!r} 形态={id_type}）"
+        )
+    return str(((body.get("data") or {}).get("message_id")) or "")
+
+
 def view_choice_card(
     subject: str, choices: Sequence[str], *, chat_id: str
 ) -> dict[str, Any]:
@@ -1280,11 +1383,39 @@ def send_plan_confirm_card(
 #: 但用户还没点」这类失败模式。
 COMMAND_ACTION = "command"
 
+#: 动作卡三个按钮的**用户可见名字**（V1.214）。
+#:
+#: 为什么集中成一张表：同一个动作在三个地方出现 —— 飞书动作卡、Web 详情页
+#: ``js_detail.actionBar``、使用说明书。各写一份字面量必然漂移，而漂移的
+#: 表现不是报错，是「同一个动作，两处叫两个名字」，用户以为点了不同的东西。
+#: Web 那份是 JS 字符串、无法直接 import，故由测试逐字对账（见
+#: ``tests/test_card_button_command.py::TestButtonSaysWhatItDoes``）。
+#:
+#: 键是**动作**不是状态名：``inbox`` / ``blocked`` 是两个状态，而人看到的
+#: 该是"点了会发生什么"。
+TASK_ACTION_LABELS: dict[str, str] = {
+    "start": "开始做",
+    "done": "做完啦",
+    "pause": "等会再做",
+}
+
 
 def task_action_card(
-    title: str, task_id: str, *, chat_id: str, state: str = ""
+    title: str, task_id: str, *, chat_id: str, state: str = "",
+    prompt: str = "",
 ) -> dict[str, Any]:
-    """事务的三个状态迁移按钮：开始 / 做完 / 放一放。
+    """事务的三个状态迁移按钮：开始做 / 做完啦 / 等会再做。
+
+    第三枚为什么**不叫「放一放」**（V1.214）：``/pause`` 的实现是
+    ``set_state(INBOX)`` —— 退回待办队列，而不是"搁在那里不动"。而
+    「放一放」在本仓已有**另一个所指**：``/wait``（BLOCKED，要记下在等谁）
+    与 Web 详情页的 blocked 按钮，都叫这个名字。同一个词指两个状态，
+    人会以为点完它还停在原地，实际它已回队列 —— 那不是文案瑕疵，
+    是**同一个词两个事实**。
+
+    为什么是「等会再做」：Web 详情页与手册对同一个动作本来就写这四个字
+    （``js_detail.STATE_LABEL`` / ``使用说明书``）。两端做同一件事，说法
+    就不该有两种 —— 统一沿用它，不另造新词。
 
     **无状态**（同 :func:`menu_card` 的思路）：按钮 value 只带要执行的
     命令与那条事务的 id 前缀，不带任何业务内容。
@@ -1292,6 +1423,10 @@ def task_action_card(
     刻意**不**把 ``"开始做"`` 这种中文翻译放在这张卡里：命令名是
     ``/start``，中文只印在按钮**文案**上。载荷里放中文就得在 bridge
     侧再翻译回去，而那份翻译表与命令表一漂移就是「点了报错」。
+
+    ``prompt``（V1.209）：非空时在标题上方先出一行。用于**自然语言
+    识别**那条路径 —— 那时用户没说 id，卡得先回答「为什么突然冒出这张卡」
+    （「你说的是这条吗？」）。默认空串，既有调用一个字不变。
     """
     def _btn(label: str, cmd: str) -> dict[str, Any]:
         return {
@@ -1302,15 +1437,19 @@ def task_action_card(
                       "id": task_id, "chat": chat_id},
         }
 
-    elements: list[dict[str, Any]] = [
+    elements: list[dict[str, Any]] = []
+    if prompt:
+        elements.append({"tag": "div", "text": {"tag": "lark_md",
+                                                "content": prompt}})
+    elements.append(
         {"tag": "div", "text": {"tag": "lark_md",
                                 "content": f"**{title}**" + (
                                     f"（当前：{state}）" if state else "")}},
-    ]
+    )
     elements.append({"tag": "action", "actions": [
-        _btn("开始做", "/start"),
-        _btn("做完啦", "/done"),
-        _btn("放一放", "/pause"),
+        _btn(TASK_ACTION_LABELS["start"], "/start"),
+        _btn(TASK_ACTION_LABELS["done"], "/done"),
+        _btn(TASK_ACTION_LABELS["pause"], "/pause"),
     ]})
     return {
         "config": {"wide_screen_mode": True},
@@ -1330,12 +1469,14 @@ def send_task_action_card(
     task_id: str,
     chat_id: str,
     state: str = "",
+    prompt: str = "",
 ) -> str:
     """发事务动作卡，返回 message_id。发卡实现与 :func:`send_plan_confirm_card` 同一套。"""
     if not open_id:
         raise ValueError("发事务动作卡必须给收件人标识")
     id_type = sender._receive_id_type(open_id)
-    card = task_action_card(title, task_id, chat_id=chat_id, state=state)
+    card = task_action_card(title, task_id, chat_id=chat_id, state=state,
+                            prompt=prompt)
     raw = sender._transport(
         f"{sender.config.base_url}/open-apis/im/v1/messages"
         f"?receive_id_type={id_type}",

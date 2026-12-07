@@ -112,6 +112,11 @@ function chatProjRender() {
   const fromDir = el("button", "chat-proj-act", "📁 选择本地文件夹");
   fromDir.onclick = () => chatProjBrowse();
   acts.appendChild(fromDir);
+  // 改名 / 备注 / 移出（V1.185 从工作台档案搬来）：只对已选中的项目可用，
+  // 具体表单在 js_chat_project_edit（本文件已贴体积上限）。
+  const edit = el("button", "chat-proj-act", "改名 / 备注");
+  edit.onclick = () => chatProjEditOpen();
+  acts.appendChild(edit);
   p.appendChild(acts);
 
   const area = el("div", "chat-proj-area"); area.id = "chat-proj-area";

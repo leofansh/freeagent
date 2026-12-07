@@ -72,7 +72,14 @@ __all__ = [
 #: 36 → chat_sessions + workbench_turns.session_id（多会话，V1.176）。
 #:      一个会话 = 对话消息 + 该会话的委派轮次；切会话换引擎 session 真隔离。
 #:      新表走 _DOMAIN_STEPS（与 15 同款：一版两条语句）；加列走 _MIGRATIONS。
-SCHEMA_VERSION = 36
+#: 37 → learning_items（学习单元与到期抽测，P1 / V1.203）。
+#:      只 ADD TABLE：**不存评价结论**（表里只有「测过没有、结果是什么」），
+#:      `dispatch` 类没有 `evidence` 不许记 `pass`（服务层守，见 services/learning.py）。
+#: 38 → users + user_links（canonical principal，V1.217）。
+#:      两张表建在一版里（走 _DOMAIN_STEPS，与 15 / 19 / 36 同款）。
+#:      **只存归属，不存权限**：link 只是把「同一人的多张脸」合成一张，
+#:      权限仍由被调用方（OpenMOS）按 principal 判。见 docs/三层架构 §4。
+SCHEMA_VERSION = 38
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -696,6 +703,65 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         # 没关联会话，界面按「历史会话」处理，不把「没有」读成 0。
         "ALTER TABLE workbench_turns ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
     ),
+    (
+        "36 → 37：learning_items（学习单元与到期抽测，P1 / V1.203）",
+        #
+        # ## 为什么一句话说清这张表在管什么
+        #
+        # 一条学习单元 = 「一件事该被记住或该被撤掉」的一条目录项。表里只存
+        # **测过没有、结果是什么、下次什么时候再测**，不存「好不好」——
+        # 评价结论一旦落列，早晚会被填上模型自己的意见（§3 第 4 条纪律）。
+        #
+        # ## 为什么 `evidence` 是独立一列而不是塞进 `ref`
+        #
+        # `ref` 说「这条在管什么」（派活决策点 / 事实 key / 技能路径），
+        # `evidence` 说「判它的那条观察在哪」。两件事分开是因为**只有后者能回指**：
+        # `dispatch` 类的 `pass`/`fail` 必须能对回一次真实轮次
+        # （`workbench_turns:<id>` 或观察 JSON 路径），否则这条学习单元
+        # 就只是「模型说这条更好」。服务层守这条，表只提供列。
+        #
+        # ## 为什么不建索引
+        #
+        # P1 的规模是几十到几百行，`due` 全表扫一遍是微秒级。等真过千再加，
+        # 届时走 `_DOMAIN_STEPS`（一条 CREATE INDEX 是单语句，但「一步一版」
+        # 要求它单独占一版，不能塞进本版）。
+        #
+        # ## 时间列一律 ISO 文本
+        #
+        # 与全仓同口径（项目公约）。`due_at` NULL = 不参与抽测（independent 阶段）。
+        """
+        CREATE TABLE IF NOT EXISTS learning_items (
+            id            TEXT PRIMARY KEY NOT NULL,
+            kind          TEXT NOT NULL,            -- dispatch | fact（P1 只做两种）
+            ref           TEXT NOT NULL,            -- 指向：派活决策点 / 事实 key
+            evidence      TEXT,                     -- 可重放观察：轮次 id 或 JSON 路径
+            subject       TEXT NOT NULL,            -- 人读的一行：这条在管什么
+            stage         TEXT NOT NULL,            -- demo | scaffold | fading | independent
+            ease          REAL NOT NULL DEFAULT 2.5,
+            interval_days INTEGER NOT NULL DEFAULT 1,
+            due_at        TEXT,                     -- ISO；NULL = 不参与抽测
+            passes        INTEGER NOT NULL DEFAULT 0,
+            lapses        INTEGER NOT NULL DEFAULT 0,
+            mature        INTEGER NOT NULL DEFAULT 0,
+            last_result   TEXT NOT NULL DEFAULT '', -- pass | fail | unjudged | ''
+            last_seen_at  TEXT NOT NULL DEFAULT '',
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL
+        )
+        """,
+    ),
+    # 37 → 38：占位 —— v38 的真实步骤是**多语句**（users + user_links +
+    # 两个索引），走 _DOMAIN_STEPS keyed-38。
+    #
+    # 与 v19 的占位同一个道理（L296 那段注释）：_MIGRATIONS 一格只能塞一条
+    # 语句，而 _run_idempotent 的幂等兜底只认单条 ALTER。多语句塞进来会
+    # 破坏「一步一条」的不变量。这里只留一条**无副作用**的 SELECT 1 ——
+    # 空语句会让 conn.execute("") 报语法错。
+    (
+        "37 → 38：占位 —— v38 的真实步骤是多语句（users + user_links + 索引），"
+        "走 _DOMAIN_STEPS keyed-38。",
+        "SELECT 1",
+    ),
 )
 
 
@@ -1025,6 +1091,62 @@ _DOMAIN_STEPS: tuple[tuple[int, str], ...] = (
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
+        """,
+    ),
+    # 37 → 38：users + user_links（canonical principal，V1.217）。
+    #
+    # 走多语句通道的原因同 v19：两张表 + 两个索引塞不进一条语句。
+    #
+    # ## 为什么是两张表，而不是一张「alias 表 + 人」宽表
+    #
+    # 一个人有 N 个登录标识（飞书 open_id / OpenMOS user_id / 手机号），
+    # 而「哪个是主标识」只有一条。宽表要把 primary_alias 在每行重复一遍，
+    # 改主标识就成了 N 行 UPDATE —— 一个 write 撞上「同一事实两个写入口」。
+    # 拆开之后：users 一行一个人，user_links 一行一张脸。
+    #
+    # ## 为什么 primary_alias 不 FOREIGN KEY 到 user_links
+    #
+    # SQLite 的跨表约束要求被引用列有**唯一索引**，而 user_links 的主键是
+    # alias_id（本来就唯一），理论上能加；但那样「先建 user 再建 link」
+    # 就成了循环依赖 —— 要么延迟建约束（SQLite 不支持），要么先插一行
+    # 占位 alias（假的真源）。所以约束落在服务层：
+    # IdentityService.create_person 在一个事务里同时写两张表
+    # （见 services/identity.py 的 docstring）。
+    #
+    # ## 为什么不建 `deactivated_at`
+    #
+    # QM 那条「deactivation follows the person」是离职语义，本仓还没有
+    # 「人离职」这件事（个人版只有一个人）。等真有实体需要停用再 ADD COLUMN
+    # —— 现在加列，就得回答「停用之后历史 turn 归谁」，而那个答案还没有。
+    #
+    # ## 时间列一律 ISO 文本
+    #
+    # 与全仓同口径（项目公约）。
+    (
+        38,
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id             TEXT PRIMARY KEY NOT NULL,      -- UUID
+            display_name   TEXT NOT NULL DEFAULT '',
+            kind           TEXT NOT NULL DEFAULT 'person', -- person | system
+            primary_alias  TEXT NOT NULL,                  -- 主标识，解析的 canonical
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_primary_alias
+            ON users(primary_alias);
+
+        CREATE TABLE IF NOT EXISTS user_links (
+            alias_id   TEXT PRIMARY KEY NOT NULL,   -- feishu:ou_xxx / mos:1024 / phone:138xxx
+            user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind       TEXT NOT NULL,               -- feishu | mos | phone
+            evidence   TEXT NOT NULL,               -- 凭什么认定是同一个人（必填）
+            linked_by  TEXT NOT NULL DEFAULT '',    -- 谁链的（系统流程可空）
+            linked_at  TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_user_links_user ON user_links(user_id);
         """,
     ),
 )

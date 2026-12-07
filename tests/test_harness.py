@@ -203,9 +203,13 @@ class TestFrontEndWiring:
 
     def test_nav_entry_exists(self):
         from freeagent.web.js_nav import JS_NAV
+        from freeagent.web.js_nav_groups import JS_NAV_GROUPS
         from freeagent.web.markup import PAGE_MARKUP
 
-        assert 'data-view="harness"' in PAGE_MARKUP
+        # V1.193 起它不再是下拉里的平级入口，而是「它了解我」组页的第一段；
+        # 视图名与 load() 分支都还在（深链可用），只是入口改了层级。
+        assert '"harness"' in JS_NAV_GROUPS
+        assert 'data-view="know"' in PAGE_MARKUP
         assert '"harness"' in JS_NAV
 
     def test_boot_dispatches_it(self):

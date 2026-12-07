@@ -50,6 +50,7 @@ __all__ = [
     "ResetRefused",
     "ResetResult",
     "WIPE_ORDER",
+    "DAILY_TAG",
     "backup_database",
     "daily_backup",
     "db_path_of",
@@ -91,7 +92,11 @@ _BACKUP_TAG = "bak-factory"
 #: 出厂备份「清空前留退路」、日备份「日常兜底」，语义不同 ——
 #: 混用一个标签的话，「上次出厂备份是哪份」要靠猜，而那个时刻
 #: 正是用户最不该猜的时候。
-_DAILY_TAG = "bak-daily"
+#:
+#: V1.196 起**公开**（去掉前面的下划线）：Harness 的「电脑事实」要按同一个
+#: 标签从文件名数「备份连续几天」。抄一份字面量过去 = 第二个真源，
+#: 改一边不报错、只是静静地数不出来（12.1.1 的老账）。
+DAILY_TAG = "bak-daily"
 
 #: 日备份保留份数。7 份对单机个人库是「一周」的直觉刻度，磁盘占用
 #: 又买得起；更多份没换来更好的恢复能力，少了怕滚早了。
@@ -229,7 +234,7 @@ def daily_backup(db_path: Path, *, today: datetime.date | None = None) -> Path |
       但用户只需要「每天有一份」。判断目标日的文件名里有没有当天日期，
       有就跳过（连库连接都不开 —— 备不该占跑的位置）。
     * **独立标签** ``bak-daily`` —— 出厂备份与日备份语义不同，见
-      :data:`_DAILY_TAG`。
+      :data:`DAILY_TAG`。
     * **失败不阻断、不抛** —— :func:`backup_database` 失败时抛，是因为
       它守着「清空」这个没有退路的动作；日备份是兜底姿态，今天没备成
       明天还有机会，拦下用户正事是丢西瓜捡芝麻。
@@ -239,14 +244,14 @@ def daily_backup(db_path: Path, *, today: datetime.date | None = None) -> Path |
     """
     log = logging.getLogger(__name__)
     day = today or datetime.date.today()
-    prefix = f"{db_path.name}.{_DAILY_TAG}-{day.strftime('%Y%m%d')}"
+    prefix = f"{db_path.name}.{DAILY_TAG}-{day.strftime('%Y%m%d')}"
     if any(db_path.parent.glob(prefix + "*")):
         return None
     # ⚠️ 戳里的日期用**逻辑日**（注入的 today）而不是真实今天：无注入时
     # 两者一致；测试注入历史日期时，dest 的名字才不与同秒内的另一次
     # 调用撞车。时刻部分仍取真实时间 —— 叫什么时候备的 就是事实。
     stamp = day.strftime("%Y%m%d") + datetime.datetime.now().strftime("-%H%M%S")
-    dest = db_path.with_name(f"{db_path.name}.{_DAILY_TAG}-{stamp}")
+    dest = db_path.with_name(f"{db_path.name}.{DAILY_TAG}-{stamp}")
     try:
         src = sqlite3.connect(db_path)
         try:
@@ -271,7 +276,7 @@ def daily_backup(db_path: Path, *, today: datetime.date | None = None) -> Path |
         return None
     # 滚动删除：只留最近 _DAILY_KEEP 份，旧的清掉。按文件名里的
     # 时间戳排序 —— 文件名就是这个用途起的。
-    dailies = sorted(db_path.parent.glob(f"{db_path.name}.{_DAILY_TAG}-*"))
+    dailies = sorted(db_path.parent.glob(f"{db_path.name}.{DAILY_TAG}-*"))
     for stale in dailies[:-_DAILY_KEEP]:
         with contextlib.suppress(OSError):
             stale.unlink()
@@ -284,7 +289,7 @@ def last_daily_backup(db_path: Path) -> datetime.datetime | None:
     从**文件名**读时间戳而非查文件 mtime：mtime 会被复制/同步工具
         改写，文件名里的戳才是我们自己写的、唯一可靠的。
     """
-    dailies = sorted(db_path.parent.glob(f"{db_path.name}.{_DAILY_TAG}-*"))
+    dailies = sorted(db_path.parent.glob(f"{db_path.name}.{DAILY_TAG}-*"))
     if not dailies:
         return None
     raw = dailies[-1].name.rsplit("-", 2)[-2:]

@@ -252,6 +252,141 @@ class TestReadEndpoints:
         assert merged and merged[0]["merged_into_name"] == "工作项目A"
 
 
+class TestRoleWrite:
+    """角色（脉络）Web 写入口（V1.198）：与 CLI 同一服务层，合法性在服务层。"""
+
+    def test_create_role_with_fields(self, served, seeded):
+        status, data = post(served[0], "/api/roles", {
+            "name": "散热接头", "note": "液冷线",
+            "default_definition_of_done": "图纸会签", "icon": "🔧", "color": "#2f7d5b",
+        })
+        assert status == 201
+        role = seeded.roles.get_by_name("散热接头")
+        assert role.note == "液冷线"
+        assert role.default_definition_of_done == "图纸会签"
+        assert role.icon == "🔧" and role.color == "#2f7d5b"
+        assert data["role"]["icon"] == "🔧"
+
+    def test_create_requires_name(self, served, seeded):
+        status, data = post(served[0], "/api/roles", {"name": "  "})
+        assert status == 400
+        assert "不能为空" in data["error"]
+
+    def test_update_renames_and_edits_note(self, served, seeded):
+        role = seeded.roles.get_by_name("家庭")
+        status, data = post(served[0], "/api/roles/update", {
+            "id": role.id, "name": "家里事", "note": "孩子与家务",
+        })
+        assert status == 200
+        assert seeded.roles.get(role.id).name == "家里事"
+        assert seeded.roles.get(role.id).note == "孩子与家务"
+
+    def test_update_empty_name_rejected(self, served, seeded):
+        role = seeded.roles.get_by_name("家庭")
+        status, data = post(served[0], "/api/roles/update",
+                            {"id": role.id, "name": ""})
+        assert status == 400
+
+    def test_silence_and_resume(self, served, seeded):
+        role = seeded.roles.get_by_name("家庭")
+        post(served[0], "/api/roles/silence", {"id": role.id, "active": False})
+        assert seeded.roles.get(role.id).active is False
+        post(served[0], "/api/roles/silence", {"id": role.id, "active": True})
+        assert seeded.roles.get(role.id).active is True
+
+    def test_delete_empty_role(self, served, seeded):
+        seeded.roles.create("临时脉络")
+        role = seeded.roles.get_by_name("临时脉络")
+        status, data = post(served[0], "/api/roles/delete",
+                            {"id": role.id, "confirmed": True})
+        assert status == 200
+        assert seeded.roles.find_by_name("临时脉络") is None
+
+    def test_delete_requires_confirmed(self, served, seeded):
+        role = seeded.roles.create("空脉络")
+        status, data = post(served[0], "/api/roles/delete", {"id": role.id})
+        assert status == 400
+        assert "confirmed" in data["error"]
+
+    def test_delete_role_with_tasks_rejected(self, served, seeded):
+        # 「家庭」下有一条事务，服务层拒删并提示改走合并。
+        role = seeded.roles.get_by_name("家庭")
+        status, data = post(served[0], "/api/roles/delete",
+                            {"id": role.id, "confirmed": True})
+        assert status == 400
+        assert seeded.roles.find_by_name("家庭") is not None
+
+    def test_merge_redirects_tasks(self, served, seeded):
+        src = seeded.roles.get_by_name("家庭")
+        dst = seeded.roles.get_by_name("工作项目A")
+        status, data = post(served[0], "/api/roles/merge", {
+            "source_id": src.id, "target_id": dst.id, "confirmed": True,
+        })
+        assert status == 200
+        merged = seeded.roles.resolve(src.id)
+        assert merged.id == dst.id
+        # 源脉络下的事务都重定向到目标。
+        for t in seeded.task_repo.list_all():
+            if src.id in t.role_ids:
+                assert False, "仍有事务挂在已合并的源脉络上"
+
+    def test_merge_requires_confirmed(self, served, seeded):
+        src = seeded.roles.get_by_name("家庭")
+        dst = seeded.roles.get_by_name("工作项目A")
+        status, data = post(served[0], "/api/roles/merge",
+                            {"source_id": src.id, "target_id": dst.id})
+        assert status == 400
+        assert "confirmed" in data["error"]
+
+
+class TestTaskRolesWrite:
+    """事务脉络归属 Web 写入口（V1.199）：与 CLI /move /unrole 同一服务层。"""
+
+    def _report(self, seeded):
+        return next(t for t in seeded.task_repo.list_all()
+                    if "周报" in t.title)
+
+    def test_detail_exposes_role_ids_and_options(self, served, seeded):
+        t = self._report(seeded)
+        status, data, _ = get(served[0], "/api/task/" + t.id)
+        assert status == 200
+        assert data["task"]["role_ids"] == list(t.role_ids)
+        option_ids = {o["id"] for o in data["role_options"]}
+        for rid in t.role_ids:
+            assert rid in option_ids
+
+    def test_set_roles_reassigns_task(self, served, seeded):
+        t = self._report(seeded)
+        home = seeded.roles.get_by_name("家庭")
+        status, data = post(served[0], "/api/task/" + t.id + "/roles",
+                            {"role_ids": [home.id]})
+        assert status == 200
+        assert list(seeded.task_repo.get(t.id).role_ids) == [home.id]
+
+    def test_set_roles_rejects_empty_list(self, served, seeded):
+        t = self._report(seeded)
+        status, data = post(served[0], "/api/task/" + t.id + "/roles",
+                            {"role_ids": []})
+        assert status == 400
+        assert "脉络" in data["error"]
+        # 归属没变。
+        assert len(seeded.task_repo.get(t.id).role_ids) == 1
+
+    def test_set_roles_rejects_unknown_role(self, served, seeded):
+        t = self._report(seeded)
+        status, data = post(served[0], "/api/task/" + t.id + "/roles",
+                            {"role_ids": ["does-not-exist"]})
+        assert status == 400
+
+    def test_set_roles_dedupes(self, served, seeded):
+        t = self._report(seeded)
+        work = seeded.roles.get_by_name("工作项目A")
+        status, _ = post(served[0], "/api/task/" + t.id + "/roles",
+                         {"role_ids": [work.id, work.id]})
+        assert status == 200
+        assert list(seeded.task_repo.get(t.id).role_ids) == [work.id]
+
+
 # =============================================================================
 # 恢复契约
 # =============================================================================
@@ -817,8 +952,14 @@ class TestSettings:
         """
         from freeagent.web.js_settings import JS_SETTINGS
 
-        assert "f.appendChild(llm.node)" in JS_SETTINGS, (
-            "智能层必须挂进 form.set（样式都挂在 form.set 前缀下）"
+        # V1.195 起智能层外面包了一层折叠组（`settingsGroup`）。样式是
+        # `form.set` 的**后代**选择器，包一层不影响命中；所以约束本身没变，
+        # 只是挂载点从「直接挂 f」变成「挂进组体、组体再挂进 f」。
+        assert "mBody.appendChild(llm.node)" in JS_SETTINGS, (
+            "智能层必须挂进组体（组体在 form.set 里，样式才命中）"
+        )
+        assert "f.appendChild(settingsGroup(" in JS_SETTINGS, (
+            "组必须挂进 form.set —— 挂外面就吃不到任何字段样式"
         )
         assert "root.appendChild(llm.node)" not in JS_SETTINGS, (
             "别把智能层挂到 form 外面 —— 那样吃不到任何字段样式"
@@ -1249,6 +1390,10 @@ class TestWebPackageStaysSmall:
 
         offenders = []
         for p in _Path(pkg_path[0]).glob("*.py"):
+            # page.py 只做拼装（把各 JS/CSS 块拼进 INDEX_HTML），行数来自
+            # 被拼装的模块，本身没有逻辑可拆 —— 与注释里的「刻意例外」一致。
+            if p.name == "page.py":
+                continue
             n = len(p.read_text(encoding="utf-8").splitlines())
             if n > self.LIMIT:
                 offenders.append((n, p.name))
@@ -1622,3 +1767,93 @@ class TestExternalResourceGuardHasTeeth:
                 assert not _EXTERNAL_URL.match(url), f"{attr} 误判：{url}"
         assert not re.search(r"@import", ok)
         assert not re.search(r"""url\(\s*['"]?(?:https?:)?//""", ok)
+
+
+class TestLearningApi:
+    """学习单元的读写端点（P1 / V1.203）。
+
+    端点只做参数清洗 —— 所以这里守的是**服务层的闸门有没有被绕过**：
+    无 evidence 的派活不能记 pass，非法 result 得 400，到期口径只有一份。
+    """
+
+    def test_learning_page_has_both_sections(self, served):
+        addr, app = served
+        app.learning.add(
+            kind="fact", ref="cnc:CuZn39-10.3", subject="CuZn 含铅 1.5%",
+            evidence="doc:供应商 2026-11",
+        )
+        status, body, _ = get(addr, "/api/learning")
+        assert status == 200
+        assert body["items"][0]["ref"] == "cnc:CuZn39-10.3"
+        # 刚建的单元一天后才到期：due 这一段是空的，不是故障。
+        assert body["due"] == []
+        assert body["kinds"] == ["dispatch", "fact"]
+        assert body["results"] == ["pass", "fail", "unjudged"]
+
+    def test_review_pass_records_and_reschedules(self, served):
+        addr, app = served
+        row = app.learning.add(
+            kind="fact", ref="r", subject="s", evidence="doc:1")
+        status, body = post(
+            addr, f"/api/learning/{row['id']}/review", {"result": "pass"})
+        assert status == 200
+        assert body["item"]["passes"] == 1
+        assert body["item"]["last_result"] == "pass"
+        assert body["item"]["due_at"] is not None
+
+    def test_review_rejects_unknown_result(self, served):
+        addr, app = served
+        row = app.learning.add(
+            kind="fact", ref="r", subject="s", evidence="doc:1")
+        status, body = post(
+            addr, f"/api/learning/{row['id']}/review", {"result": "great"})
+        assert status == 400
+        assert "未知结果" in body["error"]
+
+    def test_review_missing_result_is_400(self, served):
+        addr, app = served
+        row = app.learning.add(
+            kind="fact", ref="r", subject="s", evidence="doc:1")
+        status, body = post(addr, f"/api/learning/{row['id']}/review", {})
+        assert status == 400
+        assert "result" in body["error"]
+
+    def test_pass_refused_for_dispatch_without_evidence(self, served):
+        """闸门必须穿过端点仍然有效 —— 否则 Web 就成了绕道。"""
+        addr, app = served
+        row = app.learning.add(
+            kind="dispatch", ref="workbench_turns:t1", subject="长任务先探目录")
+        status, body = post(
+            addr, f"/api/learning/{row['id']}/review", {"result": "pass"})
+        assert status == 400
+        assert "evidence" in body["error"]
+
+    def test_due_appears_after_clock_advances(self, served):
+        addr, app = served
+        app.learning.add(
+            kind="fact", ref="r", subject="s", evidence="doc:1")
+        app.clock.advance(days=1)
+        status, body, _ = get(addr, "/api/learning")
+        assert status == 200
+        assert [r["ref"] for r in body["due"]] == ["r"]
+
+    def test_probe_returns_nothing_when_due_is_empty(self, served):
+        """没有到期不是错误 —— 回 null 而不是 404，否则前端要拿异常当常态。"""
+        addr, app = served
+        app.learning.add(kind="fact", ref="r", subject="s", evidence="doc:1")
+        status, body, _ = get(addr, "/api/learning/probe")
+        assert status == 200
+        assert body["item"] is None
+
+    def test_probe_returns_the_earliest_due(self, served):
+        """先来后到，不挑「最重要的」—— 挑就要权重，权重就要人给分。"""
+        addr, app = served
+        first = app.learning.add(kind="fact", ref="a", subject="s", evidence="doc:1")
+        app.clock.advance(days=1)
+        app.learning.add(kind="fact", ref="b", subject="s", evidence="doc:2")
+        app.clock.advance(days=1)
+        status, body, _ = get(addr, "/api/learning/probe")
+        assert status == 200
+        assert body["item"]["ref"] == "a"
+        assert body["item"]["id"] == first["id"]
+

@@ -34,6 +34,11 @@ async function chatSessionsBoot() {
   if (!ss || !ss.available) return;
   const rows = ss.sessions || [];
 
+  // V1.187：会话还没名字时，用第一句人话命名（豆包 / WorkBuddy 的默认行为 ——
+  // 左栏两行都写「未命名」，人根本分不出哪条是哪件事）。只补「空 / 新会话 /
+  // 未命名」，**人改过名的绝不覆盖**；写入仍只走 session_rename 一个口子。
+  await chatAutoTitle(rows);
+
   let old = null;
   try {
     const raw = localStorage.getItem(CHAT_KEY);
@@ -65,7 +70,7 @@ async function chatSessionsPaint() {
   catch (e) { box.appendChild(el("div", "hint", "工作区读不到：" + e.message)); return; }
   const list = (data.projects || []).slice(0, 20);
   if (!list.length) {
-    box.appendChild(el("div", "hint", "还没有项目档案，去工作台新建一个。"));
+    box.appendChild(el("div", "hint", "还没有项目档案 —— 点输入栏的项目按钮选一个本地文件夹就能建档。"));
     return;
   }
 
@@ -84,20 +89,30 @@ async function chatSessionsPaint() {
 
   const wrap = el("div", "chat-rail-list");
   for (const p of list) {
-    const head = el("button", "chat-rail-item is-project", p.name || p.path || "未命名");
-    head.title = p.path || "";
-    head.onclick = async () => {
+    // 项目是分组头（豆包工作左栏两级：项目加粗一行，其下缩进排会话）。
+    // 项目行不再套会话行的卡片底，避免两级视觉同级、层级糊掉。
+    const group = el("div", "chat-rail-group");
+    // 项目档案的目录字段叫 ``directory``（``/api/agent/projects`` 的输出见
+    // ``_project_out``），不是 ``path``。写成 ``p.path`` 时值是 undefined →
+    // 下面的目录参数变成空串 → 后端 ``agent_sessions`` 见到空目录会回退成
+    // prefs 的目录（那是"当前项目"），于是**每个项目组都显示同一批会话**，
+    // 两个项目看起来都有一条一样的会话与一样的旧委派读数（真机 13:38 的
+    // 现场）。这不是"会话串了目录"，是左栏压根没按组目录去问。
+    const headBtn = el("button", "chat-rail-item is-project", p.name || p.directory || "未命名");
+    headBtn.title = p.directory || "";
+    headBtn.onclick = async () => {
       try {
         await post("/api/agent/project_select", { id: p.id });
-        toast("已切到「" + (p.name || p.path) + "」");
+        toast("已切到「" + (p.name || p.directory) + "」");
         chatSidePaint();
       } catch (e) { toast("切换失败：" + e.message); }
     };
-    wrap.appendChild(head);
+    group.appendChild(headBtn);
+    wrap.appendChild(group);
 
     let sd;
     try {
-      sd = await api("/api/agent/sessions?directory=" + encodeURIComponent(p.path || ""));
+      sd = await api("/api/agent/sessions?directory=" + encodeURIComponent(p.directory || ""));
     } catch (e) { sd = { available: false, reason: e.message, sessions: [] }; }
     if (!sd.available) {
       wrap.appendChild(el("div", "hint", sd.reason ? ("会话读不到：" + sd.reason) : "会话读不到"));
@@ -105,24 +120,32 @@ async function chatSessionsPaint() {
     }
     const items = sd.sessions || [];
     if (!items.length) {
-      wrap.appendChild(el("div", "hint", "这个项目还没有会话"));
+      // 旧轮次还没归进会话（派活自动建会话之前落下的）：别让它连同
+      // 「活干了、界面却说没有」一起消失（V1.182）。
+      if (!chatRailLoose(sd, p, wrap)) {
+        wrap.appendChild(el("div", "hint", "这个项目还没有会话"));
+      }
       continue;
     }
     for (const s of items) {
       const current = s.id === chatSessionId;
       const row = el("div", "chat-rail-item is-session");
-      row.style.paddingLeft = "14px";
-      row.style.borderLeft = current ? "3px solid var(--accent, #2f6f4f)" : "3px solid transparent";
+      row.classList.toggle("is-current", current);
       row.title = s.title || "";
+
+      const main = el("div", "chat-rail-sess-main");
       const label = el("span", "chat-rail-sess-title");
-      label.textContent = (current ? "● " : "  ") + (s.title || "未命名");
-      row.appendChild(label);
+      label.textContent = s.title || "未命名";
       const date = el("span", "chat-rail-sess-date");
       date.textContent = s.updated_at ? when(s.updated_at) : "";
-      row.appendChild(date);
-      row.onclick = () => chatSessionSwitch(s.id);
+      main.appendChild(label); main.appendChild(date);
+      row.appendChild(main);
 
+      // 操作收进行尾一小块：平时隐去（同消息级按钮 hover 才露），
+      // 不再把「改 / 删」两个裸按钮常驻在会话行上。
+      const acts = el("div", "chat-rail-sess-acts");
       const ren = el("button", "chat-rail-sess-act", "改");
+      ren.title = "重命名会话";
       ren.onclick = async (ev) => {
         ev.stopPropagation();
         const title = window.prompt("会话名称", s.title || "");
@@ -132,9 +155,8 @@ async function chatSessionsPaint() {
           chatSessionsPaint();
         } catch (e) { toast("改名失败：" + e.message); }
       };
-      row.appendChild(ren);
-
       const del = el("button", "chat-rail-sess-act", "删");
+      del.title = "删除会话";
       del.onclick = async (ev) => {
         ev.stopPropagation();
         if (!window.confirm("删除会话「" + (s.title || "") + "」？历史对话仍按会话保留，不会一起删。")) return;
@@ -144,11 +166,42 @@ async function chatSessionsPaint() {
           chatSessionsPaint();
         } catch (e) { toast("删除失败：" + e.message); }
       };
-      row.appendChild(del);
+      acts.appendChild(ren); acts.appendChild(del);
+      row.appendChild(acts);
+
+      row.onclick = () => chatSessionSwitch(s.id);
       wrap.appendChild(row);
     }
+    chatRailLoose(sd, p, wrap);
   }
   box.appendChild(wrap);
+}
+
+// 目录上「没归进会话的旧委派」合成一条只读条目（V1.182）。
+// 不造假会话 id、不补写库 —— 那些轮次与任何会话都没有对应关系。
+// V1.185 删掉工作台之后，这条**不再把人指去一个不存在的页面**：它只是
+// 一句如实读数（点一下把项目切过去，方便从输入栏接着派活），不承诺能回看。
+// 读不到时后端给 readable=false，这里就什么都不摆（不拿 0 冒充「没有」）。
+function chatRailLoose(sd, p, wrap) {
+  const loose = sd && sd.loose;
+  if (!loose || !loose.readable || !loose.count) return false;
+  const row = el("div", "chat-rail-item is-session is-loose");
+  row.title = "这些轮次没有会话归属（旧版派活留下的），点一下把项目切过来";
+  const main = el("div", "chat-rail-sess-main");
+  const label = el("span", "chat-rail-sess-title");
+  label.textContent = "没归进会话的旧委派（" + loose.count + " 轮）";
+  const date = el("span", "chat-rail-sess-date");
+  date.textContent = loose.last ? when(loose.last) : "";
+  main.appendChild(label); main.appendChild(date);
+  row.appendChild(main);
+  row.onclick = async () => {
+    try {
+      await post("/api/agent/project_select", { id: p.id });
+      toast("已切到该工作目录；这 " + loose.count + " 轮没有会话归属，接不回来");
+    } catch (e) { toast("切换失败：" + e.message); }
+  };
+  wrap.appendChild(row);
+  return true;
 }
 
 // 切会话：换前端 key + 清内存消息 + 停右栏轮询 + 走 load("chat") 整页重绘。
@@ -167,4 +220,7 @@ async function chatSessionSwitch(sid) {
   }
   load("chat");
 }
+
+// 会话自动命名在 js_chat_title.py（V1.187）：本文件已贴 250 行上限，
+// 而起名字与画左栏 / 切会话不是一件事。
 """

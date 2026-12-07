@@ -1,4 +1,4 @@
-﻿"""应用组装：把仓储、时钟、LLM、服务一次性接起来。
+"""应用组装：把仓储、时钟、LLM、服务一次性接起来。
 
 CLI 与测试都从这里取依赖，保证两边行为一致。
 """
@@ -19,7 +19,9 @@ from .services.care import CareService
 from .services.chat import ChatService
 from .services.clock import Clock, SystemClock
 from .services.decision import DecisionService
+from .services.principal import PrincipalService
 from .services.knowledge import KnowledgeService
+from .services.learning import LearningService
 from .services.memory import MemoryService
 from .services.nudge import NudgeService
 from .services.llm import LLMProvider, build_provider
@@ -43,6 +45,7 @@ from .storage.repos import (
     ContactRepo,
     DailyDigestRepo,
     DecisionLogRepo,
+    LearningItemRepo,
     LeaseRepo,
     PromiseRepo,
     RecordRepo,
@@ -144,6 +147,12 @@ class App:
     #: 对话会话（V1.176 / 多会话）：一个会话 = 对话消息 + 该会话的委派轮次。
     #: 声明成 ``Any`` 同上：端点负责类型，装配只保证建一次。
     chat_session_repo: Any = None
+    #: 学习单元与到期抽测（P1 / V1.203 / schema v37）。**写入口只有
+    #: ``services.learning.LearningService`` 一处**；端点只做参数清洗。
+    learning: Any = None
+    #: 身份表（V1.217 / schema v38）：一个人有几张脸，只有这一处答案。
+    #: 写入口只有 ``services.principal.PrincipalService`` 一处；端点只做参数清洗。
+    principal: Any = None
 
     @property
     def llm_name(self) -> str:
@@ -314,6 +323,12 @@ def build_app(
     turn_repo = WorkbenchTurnRepo(conn)
     project_repo = WorkbenchProjectRepo(conn)
     chat_session_repo = ChatSessionRepo(conn)
+    #: 学习单元（P1 / V1.203）。装配只保证建一次、共用同一个 clock ——
+    #: 到期判断用真时间，测试用 FrozenClock 注入（同其余服务）。
+    learning_service = LearningService(LearningItemRepo(conn), the_clock)
+    #: 身份表（V1.217）。**先于一切**：以后委派、可见范围、审计都以它为准，
+    #: 所以装配里它排在最前，且与其余服务共用同一个 clock（同其余服务）。
+    principal_service = PrincipalService(conn, the_clock)
 
     role_service = RoleService(conn, role_repo, task_repo, record_repo, the_clock)
     # has_pending 只给一个「有没有未决待批项」的答案：待批行的过滤口径
@@ -451,6 +466,8 @@ def build_app(
         turn_repo=turn_repo,
         project_repo=project_repo,
         chat_session_repo=chat_session_repo,
+        learning=learning_service,
+        principal=principal_service,
         energy_windows=energy_windows,
         quiet_hours=quiet_hours,
         config=the_config,

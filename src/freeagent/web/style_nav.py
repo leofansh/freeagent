@@ -23,8 +23,37 @@ STYLE_NAV_CSS = r"""  /* hidden 属性复位：作者样式的 display（inline-
     box-shadow: 0 8px 24px rgba(20, 24, 30, .14);
   }
   .menu-pop button { text-align: left; width: 100%; }
-  /* 分段标题：只做视线分组，不是可点视图；字号与字色压到比按钮弱一级。 */
-  .menu-group { margin: 6px 4px 2px; color: var(--ink-3); font-size: 12px; }
+  /* 菜单项不要药丸（V1.193）：一栏 12 个描边胶囊叠起来就是一堵墙 ——
+     每个都在喊「我是个按钮」，反而谁都不突出。改成无框文字行，
+     选中 / 悬停才给底色；条目少了（6 项）之后，行距本身就够分得清。 */
+  .menu-pop button {
+    border-color: transparent; background: transparent;
+    border-radius: 8px; padding: 7px 10px;
+  }
+  .menu-pop button:hover, .menu-pop button[aria-selected="true"] {
+    background: var(--card-2); color: var(--ink); border-color: transparent;
+  }
+  /* 六个字一行就够，160px 会把「飞书通道」和角标挤在一起。 */
+  .menu-pop { min-width: 200px; }
+
+  /* 组页的分段条（V1.193）：一条细字横行，不是第二排导航。
+     它挂在 #root 之外（段函数会清空 #root），所以样式独立于 .wrap 的宽度。 */
+  #groupbar {
+    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    margin: 0 0 12px;
+  }
+  #groupbar .grp-title { color: var(--ink-3); font-size: 12px; margin-right: 6px; }
+  .grp-tab {
+    font: inherit; font-size: 13px; cursor: pointer; transition: .12s;
+    border: 0; background: transparent; color: var(--ink-2);
+    padding: 5px 10px; border-radius: 999px;
+  }
+  .grp-tab:hover { background: var(--card-2); color: var(--ink); }
+  .grp-tab[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  /* 分段标题：只做视线分组，不是可点视图；字号与字色压到比按钮弱一级。
+     上间距 10px 是量出来的：4px 时「运行」紧贴「等着的」下沿，三组读成
+     一条九行长清单 —— 去掉描边之后，组与组之间只剩这点留白可分。 */
+  .menu-group { margin: 10px 4px 2px; color: var(--ink-3); font-size: 12px; }
   .menu-group:first-child { margin-top: 2px; }
   /* 次级按钮（刷新 / 搜索）：实线细边 + 常规字色，不跟主按钮同级抢视线。
      统一成 .btn.ghost 而不是只认 nav button —— 聊天栏里的搜索与导航条上的

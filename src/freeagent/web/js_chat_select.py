@@ -3,7 +3,7 @@
 ## 为什么拆出来
 
 js_chat.py 已逼近 250 行守卫（用户工作区版本已超），而这是独立功能域：
-选择态、删除语义、工具条。与 :mod:`js_oc_cards` 同一拆法。
+选择态、删除语义、工具条。
 
 ## 删除语义（与飞书对齐）
 
@@ -123,7 +123,9 @@ function chatPickDelete(fromIndex) {
   chatPicked.clear();
   chatPickRebuildRefs();
   chatSave(history_);
-  load("chat");
+  // 返回这个 Promise 让「编辑那条消息」能 await 到新输入框建好再回填；
+  // 其余调用点忽略返回值，行为不变（V1.177）。
+  return load("chat");
 }
 
 function chatPickDeleteToHere() {

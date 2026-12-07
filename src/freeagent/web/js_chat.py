@@ -116,16 +116,14 @@ function renderChatShell(menu) {
         break;
       }
     }
-  } else {
-    history_.forEach((m) => {
-      if (m.who === "chips") addChips(m.text, false);
-      else addMsg(m.who, m.text, m.cls, m.items, false, m.meta);
-    });
   }
-  // 空对话：摆居中欢迎区（renderChatWelcome 在 js_onboard；声明提升）。
-  if (!history_.length) {
-    log.classList.add("is-empty"); if (menu) renderChatWelcome(menu);
-  }
+  // V1.187：恢复出来的历史也要画（原来只在 else 里渲染 → 首次进入读到 localStorage 却空白）。
+  history_.forEach((m) => {
+    if (m.who === "chips") addChips(m.text, false);
+    else addMsg(m.who, m.text, m.cls, m.items, false, m.meta);
+  });
+  // 空对话：摆居中欢迎区，或在 /api/chat 回来之前先摆一行占位（V1.192）。
+  if (!history_.length) renderChatEmpty(log, menu);
 
   const bar = buildBar();
   wrap.appendChild(bar);
@@ -149,8 +147,8 @@ function buildBar() {
   ta.rows = 1;
   ta.placeholder = "问我「今天该做什么」，或直接说一件事记下来（回车发送）";
   bar.appendChild(ta);
-  // 箭头在 + 同一行右端（回车仍是主路径，箭头照顾触屏）。
-  const send = el("button", "btn primary send-arrow", "↑");
+  // 箭头在 + 同一行右端（回车仍是主路径，箭头照顾触屏）；V1.187 改描边、实心留给「派活」。
+  const send = el("button", "btn send-arrow", "↑");
   send.id = "chatsend"; send.title = "发送（回车）";
   send.onclick = () => sendChat();
   tools.appendChild(send); bar.appendChild(tools);
@@ -246,5 +244,7 @@ async function loadChat() {
   } catch (e) { /* 状态读不到不挡住对话 */ }
   loadVisionBar();
   chatPickPaint();  // 多选删除模式挂复选框；非选择模式时 no-op
+  // 抽认卡（M1-b / V1.205）：进对话页出一张到期的；只挂这里，不挂 sendChat —— 每轮都弹会唠叨。
+  if (typeof chatProbe === "function") chatProbe();
 }
 """

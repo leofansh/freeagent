@@ -19,12 +19,14 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from freeagent.app import build_app
 from freeagent.feishu import bridge as B
+from freeagent.feishu import sender
 from freeagent.feishu.config import ENV_ALLOWED, ENV_APP_ID, ENV_APP_SECRET, load_config
 from freeagent.feishu.events import IncomingMessage
 from freeagent.services.channel import ChannelService
@@ -153,7 +155,7 @@ class TestSynthesizedCommand:
 class TestNarrowAllowlist:
     @pytest.mark.parametrize("cmd", sorted(B._CARD_COMMAND_ALLOWLIST))
     def test_the_three_allowed_commands_are_in_the_list(self, cmd):
-        """文档承诺的是「开始 / 做完 / 放一放」这三个，别偷偷多一个。"""
+        """文档承诺的是「开始做 / 做完啦 / 等会再做」这三个，别偷偷多一个。"""
         assert cmd in B._CARD_COMMAND_ALLOWLIST
 
     @pytest.mark.parametrize(
@@ -190,6 +192,106 @@ class TestNarrowAllowlist:
         _app, _channel, _sender, task = wired
         resp = _click("/started", task.id)
         assert resp.get("toast", {}).get("type") == "error"
+
+
+# --------------------------------------------------------------------------- #
+# 按钮文字必须说出它真正做的事（V1.214）
+# --------------------------------------------------------------------------- #
+
+class TestButtonSaysWhatItDoes:
+    """「放一放」曾被同时安在两个状态上 —— 一个词两个事实。
+
+    ``/pause`` 的实现是 ``set_state(INBOX)``（回待办队列，以后再做），而
+    「放一放」在本仓另有所指：``/wait`` 与 Web 详情页的 blocked 按钮
+    （记下在等谁）。同一个词指向两种迁移，人点完会以为它还停在原地，
+    实际已经回了队列 —— **错在按钮说了假话**（L5：文案不是契约，
+    但它会被当成契约去理解）。
+
+    钉三条：① 这枚按钮的说法与 Web 详情页逐字相同；② 不得再叫「放一放」；
+    ③ 「放一放」仍只属于 blocked 那个状态 —— 不是把它删掉了事。
+    """
+
+    @staticmethod
+    def _labels() -> dict[str, str]:
+        card = sender.task_action_card("一条事务", "x" * 32, chat_id=CHAT)
+        labels: dict[str, str] = {}
+        for element in card["elements"]:
+            for action in element.get("actions", []):
+                labels[action["value"]["cmd"]] = action["text"]["content"]
+        return labels
+
+    def test_pause_button_uses_the_same_words_as_web(self):
+        """同一动作两端两个说法，就是同一次点击被理解成两件事。"""
+        from freeagent.web import js_detail as J
+
+        src = Path(J.__file__).read_text(encoding="utf-8")
+        label = sender.TASK_ACTION_LABELS["pause"]
+        assert label == "等会再做"
+        assert self._labels()["/pause"] == label
+        assert f'inbox: "{label}"' in src, (
+            f"飞书动作卡叫「{label}」，Web 详情页对同一个动作得叫同一句话"
+        )
+
+    def test_pause_button_is_not_called_fang_yi_fang(self):
+        assert self._labels()["/pause"] != "放一放", (
+            "「放一放」在本仓指 /wait（BLOCKED，要记下在等谁）；"
+            "而 /pause 是把事务退回待办队列，不是同一件事"
+        )
+
+    def test_fang_yi_fang_still_belongs_to_blocked(self):
+        """改名不是把一个词删掉 —— 它必须仍在 blocked 上，且仍要问在等谁。"""
+        from freeagent.web import js_detail as J
+
+        src = Path(J.__file__).read_text(encoding="utf-8")
+        assert 'blocked: "放一放"' in src
+        assert "askWaiting" in src, "BLOCKED 不问「在等谁」就是黑洞状态"
+
+
+# --------------------------------------------------------------------------- #
+# 一次点击要在日志里留下痕迹（V1.213）
+# --------------------------------------------------------------------------- #
+
+class TestClickLeavesATrace:
+    """**没有日志的点击等于没发生过。**
+
+    真机实证（2026-12-06）：卡上点一下，库时间戳与收到的帧差 9 毫秒，
+    而日志里一行业务记录都没有 —— 只有 websocket 的二进制帧。于是
+    「点了没反应」分不出是「事件没到」还是「到了没执行」，而这两件事
+    的排查方向完全相反。所以「收到」与「执行完」必须各有一行。
+    """
+
+    def test_a_click_says_both_that_it_arrived_and_what_it_did(self, wired,
+                                                               caplog):
+        import logging
+
+        app, _channel, _sender, task = wired
+        payload = {
+            "header": {"event_id": "ev-1"},
+            "event": {
+                "operator": {"open_id": WHO},
+                "action": {"value": {"action": "command", "cmd": "/done",
+                                     "id": task.id, "chat": CHAT}},
+            },
+        }
+        with caplog.at_level(logging.INFO, logger="freeagent.feishu"):
+            B._card_action(payload)
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("【卡片点击】收到" in m for m in msgs), "事件到了却没记下来"
+        assert any("【动作卡】已执行" in m and task.id in m for m in msgs), (
+            "执行了却没记下来 —— 只剩库能说明发生了什么"
+        )
+        assert app.tasks.get(task.id).state.value == "done"
+
+    def test_an_empty_payload_does_not_pretend_a_click_arrived(self, wired,
+                                                               caplog):
+        """判断「有没有收到」这件事本身不许含糊：空载荷不算收到。"""
+        import logging
+
+        with caplog.at_level(logging.INFO, logger="freeagent.feishu"):
+            B._card_action({"event": {"action": {}}})
+        assert not any("【卡片点击】收到" in r.getMessage()
+                       for r in caplog.records)
+
 
 
 # --------------------------------------------------------------------------- #
@@ -554,5 +656,72 @@ class TestTaskCard:
                 who=WHO,
             )
             assert app.tasks.get(tid).state.value == "active"
+        finally:
+            app.close()
+
+
+class TestSingleTaskCommandsCarryCard:
+    """只讲**一条**事务的命令，都顺手带上动作卡（V1.208）。
+
+    为什么要有这一组：动作卡原来只在 ``/today`` 与 ``/task`` 后面出现，
+    可「只讲这一条」的命令远不止这两条 —— 看完 ``/brief`` 想开工、记完
+    ``/note`` 想收尾，都还得出入手打 ``/start <id>``。凡这一轮只讲这一条，
+    就把那三个按钮挂上。
+
+    **边界与 today / task 一致**：普通问答照旧纯文本（滥发等于没有），
+    已结束的事务不挂卡（三个按钮全都没有意义）。
+
+    ``/draft`` ``/steps`` ``/plan`` 要走模型，这里不覆盖 —— 它们挂卡那一行
+    与 ``/note`` 是同一个 ``_card_task`` 调用，覆盖入口即可。
+    """
+
+    def _app(self, tmp_path, *, state="open"):
+        app = build_app(tmp_path / "a.db")
+        role = app.roles.create("工作")
+        task = app.tasks.create("修 bug", [role.id])
+        if state == "done":
+            app.tasks.complete(task.id)
+        channel = ChannelService(app, allowed_senders=frozenset({WHO}))
+        return app, channel, task
+
+    def test_note_carries_card(self, tmp_path):
+        app, channel, task = self._app(tmp_path)
+        try:
+            reply = channel.handle(
+                CHAT, WHO, f"/note {task.id[:8]} 已经复现了", event_id="ev-1",
+            )
+            assert reply.task_action is not None, "记完一笔该带动作卡"
+            assert reply.task_action[0] == task.id, "卡带错了一条事务"
+        finally:
+            app.close()
+
+    def test_artifact_carries_card(self, tmp_path):
+        """没有草稿的那条分支也要带卡 —— 挂卡在「查有没有草稿」之前就定了。"""
+        app, channel, task = self._app(tmp_path)
+        try:
+            reply = channel.handle(
+                CHAT, WHO, f"/artifact {task.id[:8]}", event_id="ev-1",
+            )
+            assert "草稿" in reply.text, "先确认走到的是「还没有草稿」那条分支"
+            assert reply.task_action is not None, "看完草稿列表该带动作卡"
+        finally:
+            app.close()
+
+    def test_done_task_note_has_no_card(self, tmp_path):
+        """反向钉子：已结束的事务不许长按钮 —— 点了也没有意义。"""
+        app, channel, task = self._app(tmp_path, state="done")
+        try:
+            reply = channel.handle(
+                CHAT, WHO, f"/note {task.id[:8]} 收个尾", event_id="ev-1",
+            )
+            assert reply.task_action is None
+        finally:
+            app.close()
+
+    def test_ordinary_reply_still_plain(self, tmp_path):
+        app, channel, task = self._app(tmp_path)
+        try:
+            reply = channel.handle(CHAT, WHO, "今天天气不错", event_id="ev-1")
+            assert reply.task_action is None, "普通问答不该长按钮"
         finally:
             app.close()

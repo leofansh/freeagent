@@ -1,37 +1,10 @@
-"""角色视图与事务详情页。"""
+"""事务详情页。角色脉络管理页已拆到 js_roles.py（V1.198）。"""
 
 from __future__ import annotations
 
 __all__ = ["JS_DETAIL"]
 
-JS_DETAIL = r"""function renderRoles(data) {
-  const root = $("#root");
-  root.innerHTML = "";
-  if (!data.count) {
-    root.appendChild(el("div", "empty", "还没有角色。直接说一句话就会自动建一个。"));
-  }
-  const block = (title, list) => {
-    if (!list.length) return;
-    root.appendChild(el("div", "section-label", title));
-    list.forEach((r) => {
-      const c = el("div", "card");
-      c.innerHTML =
-        '<div class="row1"><span class="title">' + esc(r.name) + "</span>" +
-        (r.active ? "" : '<span class="tag">静置</span>') +
-        (r.merged_into_name ? '<span class="tag">已并入 ' + esc(r.merged_into_name) + "</span>" : "") +
-        "</div>" +
-        (r.note ? '<div class="meta" style="margin-top:4px">' + esc(r.note) + "</div>" : "") +
-        (r.default_definition_of_done
-          ? '<div class="meta" style="margin-top:4px">默认完成标准：' + esc(r.default_definition_of_done) + "</div>"
-          : "");
-      root.appendChild(c);
-    });
-  };
-  block("活跃", data.active);
-  block("静置（数据保留，不出现在默认列表）", data.silenced);
-  $("#foot").textContent = "角色可在终端用 /role-rename /role-silence /merge 管理。";
-}
-
+JS_DETAIL = r"""
 async function post(path, body) {
   return api(path, {
     method: "POST",
@@ -128,6 +101,7 @@ function renderTask(data) {
       (t.reminder_time ? '<span class="meta">提醒 ' + when(t.reminder_time) + "</span>" : "") +
     "</div>";
   head.appendChild(actionBar(data));
+  mountTaskRoles(data, head);  // 脉络归属切换见 js_task_roles.js
   head.appendChild(mountDelete(t));  // 不可恢复：两道确认在按钮里（js_core）
   root.appendChild(head);
 

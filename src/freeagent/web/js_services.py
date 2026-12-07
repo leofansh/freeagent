@@ -12,6 +12,10 @@ __all__ = ["JS_SERVICES"]
 
 JS_SERVICES = r"""
 // 当前视图是不是本页 —— 动作后只刷本页，不牵连别的。
+//
+// V1.186：委派总览页整页删除，那块「已派出的活」实时面板跟着执行器搬到
+// 这里 —— 执行器就是下面这几张卡里的进程，进度 / 授权卡 / 提问挨着它的
+// 启停按钮，因果最近。审批语义一字未动（仍是同一份 pending_approvals）。
 async function loadServices() {
   const root = $("#root");
   root.innerHTML = '<div class="empty">载入中…</div>';
@@ -27,6 +31,9 @@ async function loadServices() {
     "这里管两个后台进程的启停与重启。配置不在这里：飞书凭据与白名单在" +
     "「飞书通道」页，委派白名单在终端的 config.json。"));
   data.items.forEach((s) => root.appendChild(serviceCard(s)));
+  // 实时面板放在服务卡之后：它只在「执行器接的委派」进行中才说话，
+  // 常态是一句空话；但它一有授权卡就必须看得见，所以不做折叠、不塞进弹层。
+  mountLivePanel(root);
   $("#foot").textContent = "状态按进程命令行探测；启动的进程脱离本页面运行。";
 }
 

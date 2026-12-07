@@ -94,6 +94,14 @@ class RoleService:
             self._clock.now(),
         )
 
+    def set_appearance(self, role_id: str, icon: str | None, color: str | None) -> Role:
+        """卡片视觉锚点（图标 / 颜色）。两个字段一起改：仓储 update 是整行写回，
+        拆成两次会在中间把另一个冲成 None。"""
+        return self._roles.update(
+            _replace(self._roles.get(role_id), icon=icon, color=color),
+            self._clock.now(),
+        )
+
     def set_active(self, role_id: str, active: bool) -> Role:
         return self._roles.update(
             _replace(self._roles.get(role_id), active=active), self._clock.now()

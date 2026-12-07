@@ -1,4 +1,4 @@
-"""工作台的「工作目录」与一次开一轮（设计文档 21.4 / V1.114）。
+"""派活端点：工作目录与「一次开一轮」（设计文档 21.4 / V1.114）。
 
 目录列举与开一轮归这里；状态 / 答卡 / 停止在 ``endpoints_agent``；项目档案归
 ``endpoints_agent_projects``，这里只复用其仓储与偏好助手，不重复建档逻辑。
@@ -14,7 +14,8 @@ from typing import Any
 
 from ..app import App
 from ..domain import FreeAgentError
-from ..services import agent_router, agent_turn, engine_host, workbench_context
+from ..services import agent_router, agent_turn, engine_host, oc_selection, workbench_context
+from .endpoints_feishu import state_home_for
 from .endpoints_agent_projects import (
     _leaf_name,
     _project_repo,
@@ -37,7 +38,6 @@ __all__ = ["agent_dirs", "agent_start", "load_prefs", "save_prefs",
 _MAX_DIRS = 300
 #: Windows 文件属性：重解析点（junction / 符号链接 / 挂载点）。
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-
 
 def _is_reparse(path: pathlib.Path) -> bool:
     # junction/符号链接不列：家目录遗留壳目录指向别处或空壳，还会把授权边界
@@ -112,9 +112,8 @@ def agent_dirs(app: App, q: dict[str, list[str]]) -> dict[str, Any]:
 def _selected_project_note(app: App, resolved: str) -> str:
     """选中项目的备注（只读）。
 
-    备注是附加偏好，读不到不该让一轮发不出去：仓储缺席 / 档案已删就返回
-    空串。优先按偏好里的 ``project_id`` 取；缺选中关系时按目录兜底找一行
-    —— 老偏好或手动填目录的状态也能带上既有备注。返回值已压成单行。
+    备注是附加偏好，读不到不该让一轮发不出去：仓储缺席 / 档案已删就返回空串。
+    优先按 ``project_id`` 取；缺选中关系时按目录兜底 —— 老偏好或手填目录也能带上。
     """
     repo = getattr(app, "project_repo", None)
     if repo is None:
@@ -157,11 +156,13 @@ def agent_start(app: App, body: dict[str, Any], turns: Any) -> dict[str, Any]:
     directory = str(body.get("directory") or "").strip()
     mode = str(body.get("mode") or engine_host.ENGINE_ASK).strip()
     force = bool(body.get("force"))
-    # 会话归属（V1.176）：前端派活时带当前会话 id；没带就沿用工偏好里选中的
-    # 那个（兼容老调用方）。空串是合法值 —— 老轮次没有会话，不替人猜一个。
-    session_id = str(
-        body.get("session_id") or load_prefs(app).get("session_id") or ""
-    ).strip()
+    # 会话归属（V1.176/V1.182）：前端带了就照用，否则沿用工偏好里选中的那个。
+    session_id = str(body.get("session_id") or load_prefs(app).get("session_id") or "").strip()
+    # 模型 / 工作模式 / 推理档：前端没带就回退**选择文件**（V1.184）——
+    # 那是飞书、执行器、对话页输入栏共用的同一份；workbench.json 从来不是它的真源。
+    sel = oc_selection.load_selection(state_home_for(app))
+    model, agent, variant = (str(body.get(k) or getattr(sel, k, "") or "").strip()
+                             for k in ("model", "agent", "variant"))
     if not text:
         raise FreeAgentError("一句话都没说")
     if not directory:
@@ -175,9 +176,8 @@ def agent_start(app: App, body: dict[str, Any], turns: Any) -> dict[str, Any]:
     except ValueError as exc:
         raise FreeAgentError(str(exc)) from exc
 
-    # 可用性在这里**不判**：路由只回答「要不要」。引擎真起不来时会在
-    # 那一轮里留下原因 —— 在这里预判一次等于把同一件事说两遍，且会说错
-    # （装了但没登录、装了但起不来，路由无从知道）。
+    # 可用性在这里**不判**：路由只回答「要不要」；引擎起不来会在那一轮留下原因，
+    # 预判一次等于同一件事说两遍、还会说错（装没装、登没登录）。
     decision = agent_router.decide(text, directory=resolved, engine_available=True)
     if not decision.needs_engine and not force:
         return {
@@ -197,12 +197,14 @@ def agent_start(app: App, body: dict[str, Any], turns: Any) -> dict[str, Any]:
         app, decision.brief, inject=body.get("inject", True) is not False,
         project_note=project_note,
     )
+    # 会话归属（V1.182）：真派活时当前目录还没会话就先开一条，已有则复用。
+    from .endpoints_agent_session_keep import dispatch_session
+    session_id = dispatch_session(app, directory=resolved, given=session_id, mode=mode,
+        model=model, agent=agent, variant=variant, title=decision.brief[:20])
     try:
         view = turns.start(
             text=decision.brief, directory=resolved, mode=mode,
-            model=str(body.get("model") or "").strip(),
-            agent=str(body.get("agent") or "").strip(),
-            variant=str(body.get("variant") or "").strip(),
+            model=model, agent=agent, variant=variant,
             context=context, context_note=context_note,
             session_id=session_id,
         )
@@ -219,11 +221,10 @@ def agent_start(app: App, body: dict[str, Any], turns: Any) -> dict[str, Any]:
             now=app.clock.now(),
         )
         project_id = str(row["id"])
+    # 只写目录 / 授权档 / 会话：模型三项归选择文件（V1.184）—— 以前这里按 body
+    # 写回 workbench.json，等于每次派活都把界面上选的模型抹成空。
     save_prefs(app, {
-        "directory": resolved, "project_id": project_id,
-        "model": str(body.get("model") or ""),
-        "agent": str(body.get("agent") or ""),
-        "variant": str(body.get("variant") or ""), "mode": mode,
+        "directory": resolved, "project_id": project_id, "mode": mode,
         "session_id": session_id,
     })
     # 延迟 import：``endpoints_agent`` 在模块级 import 本模块（派发表要用
@@ -241,5 +242,9 @@ def agent_start(app: App, body: dict[str, Any], turns: Any) -> dict[str, Any]:
             "hits": list(decision.hits),
             "brief": decision.brief,
         },
+        # 这一轮归属的会话（V1.182）：前端要当场换 key 把这段对话搬过去，
+        # 否则消息落在「没有会话」的基座 key 上，刷新后 boot 见到库里有
+        # 会话就不再迁移 —— 那段话等于丢了。
+        "session_id": session_id,
         "turn": turn_dict(view),
     }

@@ -149,48 +149,34 @@ class TestListing:
 
 
 class TestFrontEndWiring:
-    def test_page_mounts_both_right_column_blocks(self):
+    """工作区文件清单的界面接线（V1.185 从工作台右栏搬进对话页）。
+
+    端点 ``/api/agent/files`` 与服务层一字未动，只是画它的地方变成了
+    ``js_chat_files``。这里钉住三件事：它进了拼装、右栏真的 await 它、
+    两种「不是空」的状态仍分得开（no_dir / gone）。
+    """
+
+    def test_page_mounts_the_files_block_in_chat_side(self):
         from freeagent.web.page import INDEX_HTML
 
-        assert '#wb-side-turn' in INDEX_HTML or 'wb-side-turn' in INDEX_HTML
-        assert 'wbSideMount(side)' in INDEX_HTML, "装配里没挂，右栏就只有产物"
-        assert '/api/agent/files' in INDEX_HTML
-        assert 'wbZenBoot()' in INDEX_HTML
-        assert 'wbRunNote()' in INDEX_HTML
+        assert "function chatSideFilesPaint" in INDEX_HTML, "装配里没挂，右栏就少一块"
+        assert "await chatSideFilesPaint(box)" in INDEX_HTML, "右栏必须真的调它"
+        assert "/api/agent/files" in INDEX_HTML
+        # 工作台已整页删除（V1.185）：它的右栏装配不许回来。
+        assert "wbSideMount(side)" not in INDEX_HTML
+        assert "wbZenBoot()" not in INDEX_HTML
 
-    def test_side_paint_clears_the_upper_block_only(self):
-        from freeagent.web.js_workbench_side import JS_WORKBENCH_SIDE
+    def test_no_dir_and_gone_are_states_not_empty_lists(self):
+        from freeagent.web.js_chat_files import JS_CHAT_FILES
 
-        assert '$("#wb-side-turn")' in JS_WORKBENCH_SIDE, (
-            "清空目标若是 #wb-side，每轮都会把「这个工作区有什么」一起抹掉"
-        )
+        assert 'data.state === "no_dir"' in JS_CHAT_FILES
+        assert 'data.state === "gone"' in JS_CHAT_FILES
+        assert "esc(data.reason" in JS_CHAT_FILES, "读不到要把原因说出来"
 
-    def test_zen_mode_has_a_visible_way_out(self):
-        from freeagent.web.js_workbench_shell import JS_WORKBENCH_SHELL
+    def test_only_one_level_and_truncation_is_reported(self):
+        from freeagent.web.js_chat_files import JS_CHAT_FILES
 
-        assert '"Escape"' in JS_WORKBENCH_SHELL, "Esc 是最快的出口"
-        assert "退出（Esc）" in JS_WORKBENCH_SHELL, "窄条上还要有一枚看得见的按钮"
-        assert "wbZenOn = false" in JS_WORKBENCH_SHELL, (
-            "localStorage 存不下时必须按「没开」，不能抛在那条 catch 里"
-        )
-
-    def test_files_paint_takes_the_level_from_the_caller(self):
-        from freeagent.web.js_workbench_files import JS_WORKBENCH_FILES
-
-        assert "async function wbFilesPaint(at)" in JS_WORKBENCH_FILES
-        assert "wbFilesPaint(rel)" in JS_WORKBENCH_FILES, "「进去」必须把目标层传下去"
-        # 走查第一遍的坑：重置曾写在 paint 开头，wbFilesOpen 刚设好的路径当场被
-        # 抹掉，点目录永远原地不动。回根是**调用点**的事（切 / 建 / 删工作区传空），
-        # 不是每次重画都回根。
-        body = JS_WORKBENCH_FILES.split("async function wbFilesPaint(at)", 1)[1]
-        assert 'wbFilesPath = at || "";' in body, "画的层必须来自调用点"
-        assert 'wbFilesPath = "";' not in body, (
-            "paint 里不许重置路径 —— 那会把「进去」设的层抹掉"
-        )
-
-    def test_css_hides_the_shell_under_is_zen(self):
-        from freeagent.web.style_workbench import STYLE_WORKBENCH_CSS
-
-        assert ".wb-view.is-zen #wb-bar" in STYLE_WORKBENCH_CSS
-        assert ".wb-view.is-zen .wb-col-rail" in STYLE_WORKBENCH_CSS
-        assert ".wb-view.is-zen .wb-col-side" in STYLE_WORKBENCH_CSS
+        # 只列一层、不读内容（端点契约），前端也不自己拼下钻路径。
+        assert '"/api/agent/files?path="' in JS_CHAT_FILES
+        assert "data.truncated" in JS_CHAT_FILES
+        assert "data.total" in JS_CHAT_FILES, "被截断时至少要说这一层有多少"

@@ -56,6 +56,8 @@ def role_payload(role: Role, names: dict[str, str]) -> dict:
         "note": role.note,
         "active": role.active,
         "default_definition_of_done": role.default_definition_of_done,
+        "icon": role.icon,
+        "color": role.color,
         "merged_into_name": names.get(role.merged_into) if role.merged_into else None,
     }
     return payload

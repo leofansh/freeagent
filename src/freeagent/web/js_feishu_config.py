@@ -158,4 +158,51 @@ function feishuRestartBanner(cfg) {
     "⚠ <b>配置改了，但桥接还在用启动时那份。</b>" +
     "桥接是独立进程，要重启它才生效 —— 现在保存的值只对下次启动起作用。" +
     "起桥接用 tools\\run_feishu.bat。");
+}
+
+// 设置页「通道」组（V1.195）：**凭据只有这一个写入口**。
+//
+// 为什么把它从「飞书通道」页搬过来：用户要求「所有设置放在一起」。搬的时候
+// 必须同时把原页那更需要改的表单删掉 —— 否则同一份凭据在两个页面都能改，
+// 就是两个写入口（V1.183 才刚因为「一个状态两处写」把工作台那排控件收掉）。
+// 通道页保留它擅长的：状态、最近找过它的人、日志、排查顺序。
+//
+// 现值要等 /api/feishu/config 回来才知道，所以摘要先写「正在读取…」，
+// 回来后改 summary 上的 .setg-v —— 只改那一处，不重画整组，
+// 免得把用户已经打开的输入框（可能正在粘 Secret）冲掉。
+function feishuChannelSummary(cfg) {
+  if (!cfg) return "读不到";
+  const n = String(cfg.values && cfg.values.FEISHU_ALLOWED_USERS || "")
+    .split(",").map((s) => s.trim()).filter(Boolean).length;
+  const head = cfg.missing && cfg.missing.length
+    ? "还差 " + cfg.missing.length + " 项"
+    : "已配全";
+  return head + (n ? " · 白名单 " + n + " 人" : "");
+}
+
+function settingsChannelGroup() {
+  const body = el("div");
+  const g = settingsGroup("通道", "正在读取…", body);
+  body.appendChild(el("div", "hint", "正在读取通道配置…"));
+  api("/api/feishu/config").then((cfg) => {
+    body.replaceChildren();
+    const banner = feishuRestartBanner(cfg);
+    if (banner) body.appendChild(banner);
+    body.appendChild(feishuConfigForm(cfg, (next) => {
+      settingsSetValue(g, feishuChannelSummary(next));
+      const stale = feishuRestartBanner(next);
+      if (stale) body.insertBefore(stale, body.firstChild);
+    }));
+    settingsSetValue(g, feishuChannelSummary(cfg));
+    body.appendChild(el("div", "hint",
+      "运行状态、最近找过它的人和桥接日志在「飞书通道」页；" +
+      "桥接的启停在「后台服务」页。本组只管凭据 —— 改完记得重启桥接才生效。"));
+  }, (e) => {
+    // fail-closed：读不到就说原因和下一步，不留一张空表单让人以为「没有配置」。
+    body.replaceChildren(el("div", "note",
+      "读不到通道配置：" + esc(e.message) +
+      " —— 状态与日志仍可在「飞书通道」页查看，配置修好之前这里改不了。"));
+    settingsSetValue(g, "读不到");
+  });
+  return g;
 }"""

@@ -29,6 +29,7 @@ from ..domain import (
     WaitingKind,
     WaitingOn,
 )
+from ..help_text import render_help
 from ..services.chat import ChatReplyKind
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
@@ -75,7 +76,9 @@ _USAGE: dict[str, str] = {
     "           /weigh <序号> 记下这一板（当时那板会被冻结，7 天后与现在并排对质）",
     "/week": "/week      本周回顾：完成了什么、卡在哪、下周承诺了什么",
     "/decisions": "/decisions  决策日志：拍过哪些板，以及今天到期的那些（当时那板 vs 现在，只摆事实）",
-    "/feedback": "/feedback   留痕：审批分账、委派履历、改版差异、以及没派出去的卡在哪",
+    "/feedback": "/feedback   留痕：审批分账、委派履历、改版差异、以及没派出去的卡在哪\n"
+    "           /feedback obs [路径]  把每轮派活的观察导成 JSON（只记录不打分，默认落状态目录）\n"
+    "           /feedback eval [路径] [--all]  轮次导成 pytest 模块（默认只失败轮次，加 --all 连成功轮，人审后挪进 tests/）",
     "/model": "/model      连续性个人模型：从你的记录现推的画像（节奏/关系账/承诺与目标），只读聚合，只摆事实不评价",
     "/pending": "/pending [N [标题]|drop N]   待处理收集器：收下的图片/文件；N 澄清成事务，drop N 明确忽略",
     "/capture": "/capture   批量倾倒：粘贴一大坨文本，空行结束；每行切成一条进待处理队列",
@@ -213,111 +216,7 @@ def _readable_span(seconds: int) -> str:
     return f"{seconds / 86400:.1f} 天"
 
 
-_HELP = """\
-值守 · 命令
-  ── 视图 ──
-  /today              今天视图（含顺延标记与每条信号的理由）
-  /weigh              代价对照：两件以上的事争同一天时，把各自的代价（带出处）摆出来供你拍板
-                      （只摆事实不替你决定，不排序；没有真取舍时如实说没有）
-  /weigh <序号>       记下这一板：冻结「当时那板」，7 天后拿出来跟现在并排对质
-  /decisions          决策日志：拍过哪些板，以及今天到期的那些（当时那板 vs 现在，只摆事实）
-  /week               本周回顾（完成了什么 / 卡在哪 / 下周承诺了什么，只摆事实）
-  /feedback           留痕：审批分账（把「没人看」从「拒绝」里拆开）、委派履历、
-                      改版差异、以及没派出去的各自卡在哪一步
-  /model              连续性个人模型：从记录现推的规律（完成时段 / 常顺延 / 卡住的等候 / 角色活跃度，只摆事实）
-  /pending [N|drop N]  待处理收集器：飞书收下的图片/文件，列出来、一键澄清成事务
-  /capture            批量倾倒：粘贴一大坨文本，空行结束，每行进待处理队列
-  /mail               邮件入口：粘贴邮件正文，空行结束，整段一条进待处理队列（首行当标题）
-  /promise [记|keep|break|withdraw|postpone]  对外承诺：我答应别人的（只显式记录，不自动推断）
-  /contact [名字 [备注]]  关系对象：事务背后的人（与角色脉络是两个维度）
-  /nudge [序号]       该催的事务；给序号出草稿（只铺事实、正文留白，绝不代发）
-  /care [<角色> <关注面> [每周X|每月X号]|done <序号>]  人生角色关注面：该周期性关心的东西，到点进每日总览
-  /all [open|closed|all]  全部事务（默认只列未结束）
-  /roles [all]        角色脉络（默认只列活跃；all 含静置）
-  /role <名字|id>      某个角色下的事务
-  /task <id>          打开事务，返回恢复契约
-
-  ── 建事务 ──
-  /new <角色> | <描述> 显式创建（跳过角色推断）
-  /draft <id> [要求]   让助手起一个结构化草稿骨架
-  /revise <id> <内容>  局部重做（产生新版本，旧版保留）
-  /artifact <id> [版本] 查看草稿版本
-  /accept <id> [版本]  采纳某一版
-  /steps <id>          拆成几步（只拆，不排序）
-  /plan <id>           按命中信号给排期参考
-
-  ── 交互模式（设计文档 12.7.2）──
-  /mode-plan           进入规划：只沟通、不落库、可多轮
-  /mode-build          退出规划并出确认卡（还不执行）：
-                       ok 确认建事务｜cancel 先留着｜discard 计划丢掉、回正常模式
-
-  ── 状态与调度 ──
-  /start <id>         开始做
-  /pause <id>         等会再做
-  /done <id>          做完啦
-  /drop <id>          算了
-  /kind <id> <形状> [等谁]  改形状：action / wait / reminder
-  /wait <id> <等谁>   放一放（记下在等什么）
-  /followup <id> <日期>  设跟进时间（驱动「该催了」提示）
-  /today-pin <id> [日期|off]  排进今天 / 指定日期 / 移出排期
-  /note <id> <内容>   记一笔进度
-  /dod <id> <标准|off> 改这条事务的完成标准
-
-  ── 委派（交给 opencode 改代码）──
-  /delegate <项目绝对路径> | <角色> | <需求>
-        建一条委派事务。必须 /start 之后执行器才会动它；
-        项目路径要在 config.json 的 delegate.projects 白名单里。
-        另开终端跑：python -m freeagent.delegate --dry-run
-  /redispatch <id> [原因]
-        让这条委派可以「重新派发」。「派发前就被拒」（白名单不符 / 没闸门）
-        不会自动重试 —— 改配置前重试多少次都是同一个结果。
-        改好配置后跑这条，执行器下次扫到就会再派一次。
-  /brief <id>
-        看这条委派**实发的那份简报**（逐字，含协作象限）：
-        象限告诉你「还说少了什么」，正文告诉你「它已经知道什么」。
-
-  ── 记忆（设计文档 3.7）──
-  /remember <内容>          记一条全局偏好（= /memory add 偏好 <内容>）
-  /memory list [global|角色] 列出记过什么（全貌）
-  /memory add <类别> <内容>  记一条：类别是 偏好 / 约定 / 修正 / 目标
-  /memory add-role <角色> <类别> <内容>   记到某个角色名下
-  /memory search <关键词>    检索记忆（返回「怎么找到的」，可反驳）
-  /memory stats [天数]       哪些记忆好久没用了（默认近 90 天，只摆事实不建议删）
-  /memory review [天数]       哪些记忆好久没确认了（默认近 90 天；列候选，不自动删）
-  /memory review confirm <id>...  确认这条还留着（可一次多条；删仍用 /memory del）
-  /memory edit <id> <新内容> 改内容（类别与范围不可改）
-  /memory del <id>          删掉这条
-
-  ── 角色归属 ──
-  /move <id> <角色>   只挂到这个角色  /unrole <id> <角色> 摘掉这个角色标签
-  /role-add <名字> [备注]              新建/更新角色（备注用于角色推断）
-  /role-rename <名字> <新名字>
-  /role-silence <名字> [on|off]        折叠/静置（数据保留）；on 恢复
-  /role-dod <名字> <完成标准|off>      设该脉络默认完成标准
-  /role-del <名字>                     删除（要求该角色下无事务）
-  /task-del <id> confirm               删除事务（不可恢复；先输一次只看后果）
-  /merge <源> <目标>    合并角色（原子重定向，不丢历史）
-
-  ── 其它 ──
-  /tick               手动检查提醒
-  /llm                当前智能层与配置（不显示 Key）
-  /agents             执行器探针：装了没、什么版本、能不能派（只看不派）
-  /ask <问题>         问执行器一句就回来（只读：不改文件、不建事务、不问审批；会带上你记下的记忆）
-  /pair <配对码>      把飞书某个人加进白名单（码来自 bot 私聊发的那张卡）
-  /reset-data <确认口令>
-                      「恢复出厂」：清空全部事务数据（角色脉络/配置/Key 保留），
-                      执行前强制自动备份。口令不带时只打印说明、不执行。
-                      执行器或桥接在跑时会拒绝。慎用。
-  /help               这份帮助
-  /quit               退出
-
-直接说一句话即可新建事务，例如：
-  下周二要交的销售周报初稿，先理一版
-  别忘了提醒我下午三点修窗户螺丝
-  等对方回复合同条款
-
-`<id>` 都可以只输前几位。角色推断靠角色名 + 备注里的词。
-"""
+_HELP = render_help()
 
 
 def parse_delegate_args(args: list[str]) -> tuple[str, str, str]:
@@ -1449,7 +1348,7 @@ class Repl:
                 view, self._names(), pending_count=self.app.pending.count()
             )
         )
-        # 飞书侧：今天**最高优先那条**附一张动作卡（开始 / 做完 / 放一放）。
+        # 飞书侧：今天**最高优先那条**附一张动作卡（开始做 / 做完啦 / 等会再做）。
         # 终端不读 ``_last_task_action``，设了无副作用；飞书 bridge 读到就发卡。
         # 刻意**只对第一条**（全局排序最高优先）发：卡片是「省一次交互」用的，
         # 每条都发会把飞书变成每句话一张卡（V1.61 起，查询命令可带操作卡；
@@ -1949,13 +1848,85 @@ class Repl:
         三段分开算，任何一段没数据就跳过那一段，而不是整条命令早退：
         「一次都没派过」不该让「我批了 12 次、其中 9 次没看见」也看不见 ——
         恰恰是后者才说明问题出在**打扰方式**上，而不是派发质量上。
+
+        ``obs`` 子参（P0.5）走另一条路：把每轮派活摊平成一份 JSON 落盘。
+        它**不是第四段**——那四段是给人读的话，这份是给下一刀（``learning_items``）
+        读的燃料，所以刻意不进默认输出，也不改默认行为。
         """
+        if args and args[0].strip().lower() == "obs":
+            self._export_observations(args[1:])
+            return
+        if args and args[0].strip().lower() == "eval":
+            self._export_eval_module(args[1:])
+            return
         self._say_audit_section()
         self._say_delegation_section()
         self._say_dispatch_gap_section()
         self._say_revision_section()
         self._say(
             "\n这些是事实，不是建议 —— 要不要重派、怎么改，由你决定。"
+        )
+
+    def _export_observations(self, rest: list[str]) -> None:
+        """``/feedback obs [路径]`` —— 把派活观察写成一份 JSON（P0.5）。
+
+        为什么不独立成 ``/observations``：命令表每多一条，说明书与 §12.4 的
+        计数都要漂一次（12.1.1 那条纪律，V1.88 刚付过代价）。而它读的东西
+        正是 ``/feedback`` 第二段「执行层履历」的原始数据 —— 挂在同一处才对。
+
+        路径用 ``" ".join``：Windows 路径带空格（``D:/项目/我的 目录``），
+        只取 ``rest[0]`` 会把后半截悄悄丢掉，导到别处还不报错。
+        """
+        from ..services import dispatch_observation
+
+        where = " ".join(rest).strip()
+        receipt = dispatch_observation.export(
+            self.app, where or None
+        )
+        if not receipt.get("ok"):
+            self._say(
+                f"没能导出派活观察：{receipt.get('reason') or '原因不明'}"
+            )
+            return
+        self._say(
+            f"派活观察已写到 {receipt['path']}（{receipt['count']} 条）\n"
+            "  只记录事实：跑了几次命令、动过几个文件、撞没撞上限。\n"
+            "  命令退出码不在轮次表里，所以那份 JSON 里 bash_failed 是 null，"
+            "别把它当成「全部成功」。"
+        )
+
+    def _export_eval_module(self, rest: list[str]) -> None:
+        """``/feedback eval [路径] [--all]`` —— 轮次导成可跑的 pytest 模块（V1.210 / V1.211）。
+
+        与 ``obs`` 是同一份燃料的两种读法：``obs`` 交给人看，``eval`` 交给
+        ``pytest`` 判。默认**只收失败轮次**：成功的轮次没有可钉的形状缺口。
+
+        ``--all`` 换个问题：默认那份答「出过的事还会不会再出」，它答「这次
+        改完，**所有**轮次的读法都没变」—— 条数翻几倍、绝大多数是绿的。
+
+        为什么不做成「重跑一遍派活」：重跑花钱、且不可复现，断言只能写松，
+        写松就等于绿得没有意义。这里钉的是「同一份 steps 的读法没漂」。
+        """
+        from ..services import dispatch_observation
+
+        include_ok = any(part.strip() == "--all" for part in rest)
+        where = " ".join(part for part in rest
+                         if part.strip() != "--all").strip()
+        receipt = dispatch_observation.export_eval(
+            self.app, where or None, include_ok=include_ok
+        )
+        if not receipt.get("ok"):
+            self._say(
+                f"没能生成回归模块：{receipt.get('reason') or '原因不明'}"
+            )
+            return
+        self._say(
+            f"回归模块已写到 {receipt['path']}\n"
+            f"  看了 {receipt['count']} 轮，留下 {receipt['kept']} 条"
+            f"（其中失败 {receipt['failed']} 条）。\n"
+            "  它钉的是「同一份步骤清单的读法没漂」，不是「这类活派得更好了」"
+            "—— 后者要真跑一遍，属于 M3 边界任务集。\n"
+            "  要让它进 CI，把文件挪到 tests/ 下（生成器本身不进测试目录）。"
         )
 
     def _say_audit_section(self) -> None:
@@ -2739,6 +2710,26 @@ class Repl:
         # 「当前状态」文案，today 卡传事务实际状态，委派卡传这句。
         self._last_task_action = (task.id, task.title, "待办（执行器不会碰它）")
 
+    def _card_task(self, task) -> None:
+        """把这**一条**事务记成本轮「动作卡」的挂载点（飞书 bridge 读，终端不读）。
+
+        为什么要有它（V1.208）：动作卡原来只在 ``/today`` 与 ``/task`` 后面出现，
+        可「只讲一条事务」的命令远不止这两条 —— 看完 ``/brief`` 想开工、
+        记完 ``/note`` 想收尾，都还得出入手打 ``/start <id>``。**凡是这一轮
+        只讲这一条的命令，都该顺手把三个按钮挂上。**
+
+        只挂**未结束**的事务：DONE / DROPPED 上「开始做 / 做完啦 / 等会再做」
+        三个按钮全都没有意义，发了就是噪音（与 ``/task`` 的口径一致）。
+
+        读不出来 / 已结束就**静默不设**：这是省一次交互的附加物，缺了它命令
+        本身照样成立，不该反过来把命令带崩。
+        """
+        if task is None or not getattr(task, "is_open", False):
+            return
+        self._last_task_action = (
+            task.id, task.title, STATE_LABELS[task.state],
+        )
+
     def _cmd_task(self, args: list[str]) -> None:
         if not args:
             self._usage("/task")
@@ -2749,10 +2740,7 @@ class Repl:
         # 只对**未结束**的事务发：DONE / DROPPED 的按钮（start/done/pause）没有
         # 意义，发了就是噪音。open_task 可能 mark_resumed（改了状态），
         # 所以用返回的 view.task（最新那条）。
-        if view.task.is_open:
-            self._last_task_action = (
-                view.task.id, view.task.title, STATE_LABELS[view.task.state],
-            )
+        self._card_task(view.task)
 
     # ---- 状态与调度 ---- #
     def _cmd_start(self, args: list[str]) -> None:
@@ -2855,10 +2843,12 @@ class Repl:
         if raw == "off":
             task = self.app.tasks.set_followup(task_id, None)
             self._say(f"{task.title}：已取消跟进时间")
+            self._card_task(task)
             return
         moment = self._parse_moment(raw)
         task = self.app.tasks.set_followup(task_id, moment)
         self._say(f"{task.title}：{moment:%Y-%m-%d %H:%M} 该跟进")
+        self._card_task(task)
 
     def _parse_moment(self, raw: str) -> datetime:
         """把「明天下午三点」「3天后」这类文本解析成时刻。"""
@@ -2936,6 +2926,7 @@ class Repl:
             return
         task = self.app.tasks.note(self._resolve_id(args[0]), " ".join(args[1:]))
         self._say(f"已记：{task.title}")
+        self._card_task(task)
 
     # ---- 记忆（设计文档 3.7）---- #
     def _cmd_remember(self, args: list[str]) -> None:
@@ -3329,6 +3320,7 @@ class Repl:
         task = self.app.tasks.get(task_id)
         assembled = assemble_brief(self.app, task)
         self._say(render.render_brief(assembled.text, assembled.quadrant, task.id))
+        self._card_task(task)
 
     def _cmd_pair(self, args: list[str]) -> None:
         """``/pair <配对码>`` —— 核销码，把对方写进飞书白名单。
@@ -3376,12 +3368,14 @@ class Repl:
             self._say(f"  {line}")
         self._say("")
         self._say(f"  圈改后 /revise {task_id[:8]} <新内容>，满意就 /accept {task_id[:8]}")
+        self._card_task(task)
 
     def _cmd_revise(self, args: list[str]) -> None:
         if len(args) < 2:
             self._usage("/revise")
             return
         task_id = self._resolve_id(args[0])
+        self._card_task(self.app.tasks.get(task_id))
         content = " ".join(args[1:])
         if self.app.artifacts.current(task_id) is None:
             raise FreeAgentError(
@@ -3397,6 +3391,7 @@ class Repl:
             self._usage("/artifact")
             return
         task_id = self._resolve_id(args[0])
+        self._card_task(self.app.tasks.get(task_id))
         versions = self.app.artifacts.list_for_task(task_id)
         if not versions:
             self._say("这条事务还没有草稿。/draft 起一个骨架。")
@@ -3420,6 +3415,7 @@ class Repl:
             self._usage("/accept")
             return
         task_id = self._resolve_id(args[0])
+        self._card_task(self.app.tasks.get(task_id))
         if len(args) > 1:
             try:
                 wanted = int(args[1])
@@ -3452,12 +3448,14 @@ class Repl:
         self._say(f"{task.title} 拆成 {len(steps)} 步（只拆，不排序）：")
         for index, step in enumerate(steps, start=1):
             self._say(f"  {index}. {step}")
+        self._card_task(task)
 
     def _cmd_plan(self, args: list[str]) -> None:
         if not args:
             self._usage("/plan")
             return
         task = self.app.tasks.get(self._resolve_id(args[0]))
+        self._card_task(task)
         now, today = self.app.clock.now(), self.app.clock.today()
         from freeagent.services.sorting import score_task
 

@@ -31,7 +31,6 @@ __all__ = [
     "resolve_task",
     "role_names",
     "settings",
-    "save_settings",
     "chat_menu",
     "chat",
     "vision_status",
@@ -103,7 +102,12 @@ def resolve_task(app: App, partial: str) -> str:
 
 def task(app: App, task_id: str) -> dict:
     view = app.restore.open_task(resolve_task(app, task_id))
-    return with_actions(serialize_api.task_payload(view, role_names(app)))
+    payload = with_actions(serialize_api.task_payload(view, role_names(app)))
+    # 归属控件要全量可选脉络（含当前已挂的）；已合并 / 停用的不给 ——
+    # 往那种角色挂事务是错的，与建事务表单的 options 同口径。
+    listed = app.roles.list_roles(include_merged=True)
+    payload["role_options"] = serialize.roles_options(listed)
+    return payload
 
 
 def task_state(app: App, target) -> dict:
@@ -140,43 +144,20 @@ def settings(app: App) -> dict:
     return payload
 
 
-def save_settings(app: App, body: dict) -> dict:
-    """改配置：先校验、再落盘、最后热替换，**不用重启**。
-
-    顺序是有意的：校验不过就不该写文件；写完才替换，
-    避免「内存里生效了但磁盘没存」的半吊子状态。
-
-    Key 走**同一条**纪律：先摘出来但**不写**，等非秘密配置校验通过了
-    才落 ``llm.env``。反过来的话，配置没过而 Key 已改，就正好造出上面
-    那个要避免的半吊子状态 —— 而且 Key 那一半用户根本看不到。
-    """
-    from ..config import config_from_settings, save_config
-    from .llm_settings import split_key_fields
-
-    base = _config(app)
-    settings_body, pending_key = split_key_fields(body, base)
-    new_config = config_from_settings(settings_body, base=base)   # 先校验
-    if pending_key is not None:
-        pending_key.commit()                                    # 过了才写
-    save_config(new_config)
-    app.apply_config(new_config)
-    return settings(app)
-
-
 # -- 对话端点 ---------------------------------------------------------------
 
 
 def chat_menu(app: App) -> dict:
-    """开场白 —— 告诉用户能问什么。
-
-    猜谜语式的助手没人会用第二次，所以**开口就给例子**，
-    界面上直接渲染成可点的按钮。
-    """
-    from ..services.chat import CAN_DO
+    """开场白 —— 开口就给例子。两组：``can_do`` 问句（规则层答）、``drafts``
+    灵感卡（交引擎干，稿与那句依据都在 ``services/chat.py``，前端不另抄）——
+    差别是「发出去谁干活」：混一组，人会拿派活稿当问题发。"""
+    from ..services.chat import CAN_DO, TASK_DRAFTS, TASK_DRAFTS_NOTE
 
     return {
         "kind": "menu",
         "can_do": list(CAN_DO),
+        "drafts": [dict(d) for d in TASK_DRAFTS],
+        "draft_note": TASK_DRAFTS_NOTE,
         "notice": "我能读你已记的事，也能记新的；不改已有事务。",
     }
 

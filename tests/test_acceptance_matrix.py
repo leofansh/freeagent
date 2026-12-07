@@ -34,7 +34,7 @@ DOC = pathlib.Path(__file__).resolve().parent.parent / "docs" / "真机验收矩
 KNOWN_IDS = frozenset(
     [f"A{i}" for i in range(1, 15)]      # 表 1：动作 × 通道；A13/A14 本会话内允许此类（V1.138）
     + [f"B{i}" for i in range(1, 6)]     # 表 2：闸门自身行为
-    + [f"W{i}" for i in range(1, 6)]     # 表 3：工作台（V1.114）的卡与停止；W5 兜底捞卡（V1.128）
+    + [f"W{i}" for i in range(1, 6)]     # 表 3：常驻引擎的卡与停止（V1.114 在工作台；V1.185 起入口在对话页等待条）；W5 兜底捞卡（V1.128）
     + [f"D{i}" for i in range(1, 5)]     # 附录：已不在链路上的项目级闸门
 )
 

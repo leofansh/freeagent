@@ -16,42 +16,23 @@ __all__ = ["JS_CHAT_SEARCH"]
 
 JS_CHAT_SEARCH = r"""// 对话内搜索（V1.132）：在 #chatlog 前插一条搜索框，逐条高亮命中。
 // 对话工具（V1.149）也挂在这里：搜索 / 清空 / 多选删除同属「对这段对话做事」，
-// 一起收进右上角"…"，不再各占一颗输入栏按钮（豆包同款位置）。
+// 一起收进"…"。V1.178 起这颗「···」挂在页头槽位 #chat-tools-slot，不再悬浮
+// 压住 .chat 右上角 —— 多选工具条一到顶部就会把它挤到边缘。
 let faSearchHits = [];
 let chatToolsBound = false;
 
-async function chatDelegate() {
-  const ta = $("#chatinput");
-  const text = (ta ? ta.value : "").trim();
-  if (!text) { toast("先写一句要做什么"); return; }
-  let st;
-  try { st = await api("/api/agent/state"); }
-  catch (e) { toast("读不到工作台设置：" + e.message); return; }
-  const p = st.prefs || {};
-  const dir = p.directory || "";
-  if (!dir) { toast("还没选工作目录 —— 先去工作台选一个"); return; }
-  const modeText = p.mode === "auto_dir" ? "本目录内自动" : "逐次授权";
-  // 显式确认：派发出去会花钱、可能改文件，目录与档位必须让人看一眼。
-  if (!window.confirm("把这句话交给引擎执行？\n\n目录：" + dir +
-      "\n档位：" + modeText + "\n\n" + text)) return;
-  try {
-    const r = await post("/api/agent/start", {
-      text: text, directory: dir, mode: p.mode || "ask", force: true,
-    });
-    addMsg("bot", "已交给引擎：" + (r.reason || "正在后台跑"), "kind-answer", null, false);
-    ta.value = ""; ta.style.height = "auto";
-    // 不跳工作台（V1.175）：进度 / 答复 / 改动就在对话页右栏看，人才不离开这一轮。
-    // 宽屏直接开右栏；逐次授权要弹卡时右栏会给「去工作台决定」入口（授权闸门没动）。
-    if (typeof chatPanelToggle === "function") chatPanelToggle("side", true);
-    if (typeof chatSidePaint === "function") chatSidePaint();
-  } catch (e) { toast("派发失败：" + e.message); }
-}
+// chatDelegate() 已搬到 ``js_chat_delegate.py``（V1.183）：确认卡要做成能放
+// 勾选框的自建弹窗，本文件已经贴着 250 行上限，再长就装不下了。
+
 
 function chatToolsMount() {
-  const chat = document.querySelector(".chat");
-  if (!chat || $("#chat-tools")) return;
+  // 挂在页头槽位（V1.178）：槽位在静态 nav 里，不随 #root 重绘；
+  // 位置稳定，多选工具条 / 顶部横幅都不会再和「···」抢同一块地。
+  const slot = $("#chat-tools-slot");
+  if (!slot || $("#chat-tools")) return;
   const box = el("div", "chat-tools");
   box.id = "chat-tools";
+  box.hidden = typeof view !== "undefined" && view !== "chat";
   const btn = el("button", "btn ghost", "···");
   btn.id = "chat-more-btn";
   btn.title = "对话工具：搜索 / 清空 / 多选";
@@ -68,8 +49,8 @@ function chatToolsMount() {
     menu.appendChild(b);
     return b;
   };
-  // 对话是唯一入口：一句话在这里说完，"交给它"也在这里（V1.152）。
-  add("交给它执行", chatDelegate);
+  // 派活只有输入栏那一枚「派活」按钮（V1.180）：它先认项目 / 填目录，再把确认与
+  // 派发交给同一份实现；这里不再摆一个更弱的旧入口，同一个动作不设两个门。
   // 工作区 / 产物默认收起（V1.159）：开合统一走 chatPanelToggle，
   // 菜单文案每次打开都按当前状态刷新，免得写着"打开"点了却关掉。
   const railItem = add("打开工作区", () => chatPanelToggle("rail"));
@@ -88,13 +69,13 @@ function chatToolsMount() {
     btn.setAttribute("aria-expanded", String(!menu.hidden));
   };
   box.appendChild(btn); box.appendChild(menu);
-  chat.appendChild(box);
+  slot.appendChild(box);
   if (!chatToolsBound) {
     chatToolsBound = true;
-    // 监听只绑一次，但不能捕获当次的 menu/btn —— renderChatShell 每次
-    // root.innerHTML="" 重建 .chat，被捕获的节点重绘后就不在文档里了，
-    // Esc / 点外关闭会永久失效（同 V1.142 文件清单"状态绑旧节点"的教训）。
-    // 现查现用，监听活的 DOM。
+    // 监听只绑一次，回调现查当前节点而不捕获挂载那次的 menu/btn ——
+    // 挂点曾随 .chat 一起被 root.innerHTML="" 重建过（V1.160 的教训），
+    // 捕获旧节点会让 Esc / 点外关闭永久失效。现在槽位在 nav 里不随重绘，
+    // 但保留现查：挂点再变时监听不必跟着改。
     document.addEventListener("click", (e) => {
       const b = $("#chat-tools");
       if (b && !b.contains(e.target)) {

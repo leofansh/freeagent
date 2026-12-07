@@ -76,6 +76,19 @@ class TestSessionsModule:
         assert "clearInterval(chatSideTimer)" in js
         assert 'load("chat")' in js
 
+    def test_session_row_actions_are_hidden_until_hover(self):
+        """V1.181：改 / 删收进行尾小块，平时隐去；项目是分组头、会话缩进。"""
+        js = js_chat_sessions.JS_CHAT_SESSIONS
+        # 会话行拆成主体（标题 + 日期）与操作块；不再用内联 borderLeft 写选中态。
+        assert "chat-rail-sess-main" in js
+        assert "chat-rail-sess-acts" in js
+        assert "chat-rail-group" in js
+        assert 'row.style.paddingLeft' not in js
+        assert 'row.style.borderLeft' not in js
+        # 端点与确认语义未动。
+        assert 'post("/api/agent/session_rename"' in js
+        assert 'post("/api/agent/session_delete"' in js
+
 
 class TestWiring:
     def test_page_assembles_sessions_module(self):
@@ -83,6 +96,13 @@ class TestWiring:
         html = page.INDEX_HTML
         assert "async function chatSessionsBoot()" in html
         assert "async function chatSessionsPaint()" in html
+
+    def test_rail_style_module_is_assembled(self):
+        # 两级会话栏样式拆到独立模块（style_chat.py 撞 250 行上限），须拼进页面。
+        assert "from .style_chat_rail import STYLE_CHAT_RAIL_CSS" in _read("page.py")
+        html = page.INDEX_HTML
+        assert ".chat-rail-sess-acts" in html
+        assert ".chat-rail-item.is-session:hover" in html
 
     def test_chat_rail_delegates_with_fallback(self):
         js = js_chat_shell.JS_CHAT_SHELL
@@ -98,3 +118,41 @@ class TestWiring:
         assert boot in js
         # boot 必须在 renderChatShell 之前，否则 chatLoad 读基座 key 读成空。
         assert js.index(boot) < js.index("renderChatShell(null);", js.index(boot))
+
+
+class TestDispatchStartsASession:
+    """V1.182：派活没会话就建一条，左栏才看得见今天这次活。
+
+    守两件事：
+    1. 派活前由后端保证有会话（没给 session_id 也不许空着落库）；
+    2. 前端拿到新会话 id 要换 key、把刚才的问话搬进去、重画左栏 ——
+       否则派活之后中间这段对话会因为换了 key 而「看起来没了」。
+    """
+
+    def test_start_resolves_session_before_creating_a_turn(self):
+        src = _read("endpoints_agent_workspace.py")
+        assert "dispatch_session(" in src
+        assert src.index("dispatch_session(") < src.index("turns.start(")
+        assert "given=session_id" in src
+        # 新建的那个 id 要回给前端，前端才知道该切到哪条会话。
+        assert '"session_id": session_id' in src
+
+    def test_loose_rows_are_painted_with_their_own_label(self):
+        js = js_chat_sessions.JS_CHAT_SESSIONS
+        assert "function chatRailLoose(" in js
+        assert "没归进会话的旧委派" in js
+        # 空会话表不许只写「还没有会话」—— 有旧轮次就得说出来。
+        assert "if (!chatRailLoose(sd, p, wrap))" in js
+        # 读数不可靠时不许当 0 用：先看 readable，false 直接不画（不是画 0）。
+        assert "!loose || !loose.readable || !loose.count" in js
+
+    def test_delegate_moves_history_into_the_new_session_key(self):
+        js = _read("js_chat_delegate.py")
+        assert "if (r && r.session_id && r.session_id !== chatSessionId)" in js
+        # 换 key 之前先把旧消息取出来，换完再写回去（否则刚发的问话丢了）。
+        move = js[js.index("r.session_id !== chatSessionId"):]
+        move = move[: move.index("}")]
+        assert move.index("chatLoad()") < move.index("chatUseSession(")
+        assert move.index("chatUseSession(") < move.index("chatSave(")
+        # 左栏要重画，否则新会话要等下一次 load 才出现。
+        assert 'if (typeof chatSessionsPaint === "function") chatSessionsPaint();' in js

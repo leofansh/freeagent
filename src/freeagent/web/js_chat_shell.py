@@ -2,6 +2,8 @@
 
 OpenCode 与 WorkBuddy 都是这个形态：中间永远是一条对话，工作痕迹在右栏。
 本模块只负责把现有数据端点摆成两侧面板，不改任何写入口 / 授权 / 端点。
+右栏的渲染（V1.179 起含引擎 / 定位 / 变更账）已拆到 js_chat_side.py：
+本文件贴着 250 行上限，再塞三块就撞线；调用点 chatSidePaint() 由运行时拼接的同名函数提供。
 """
 from __future__ import annotations
 
@@ -52,81 +54,14 @@ function chatShellMount() {
   left.appendChild(railBody); right.appendChild(sideBody);
   shell.appendChild(left); shell.appendChild(center); shell.appendChild(right);
   root.appendChild(shell);
-  chatRailPaint(); chatSidePaint(); chatBarControls();
+  // 等待条（V1.184）：授权 / 提问 / 停止摆进对话页，人不必为点一下离开这一轮。
+  if (typeof chatAskMount === "function") chatAskMount(center);
+  chatRailPaint(); chatSidePaint(); chatBarControls(); chatAskPaint();
 }
 
-async function chatBarControls() {
-  const tools = document.querySelector(".chatbar-tools");
-  const arrow = tools && tools.querySelector("#chatsend");
-  if (!tools || !arrow || $("#chat-ctrl-project")) return;
-  const mk = (id, title) => {
-    const s = el("select", "chat-ctrl"); s.id = id; s.title = title;
-    tools.insertBefore(s, arrow); return s;
-  };
-  // 顺序 = 插入顺序（都插在箭头前）：项目 / 模型 / 推理档 / 授权档 / 派活。
-  // 推理档紧跟模型（档位依附于模型，选完模型顺手选强度），授权档收尾（V1.164）。
-  // 项目是按钮不是原生 select：豆包式面板要塞「新建 / 选目录」操作项，原生下拉放不下（V1.165）。
-  // V1.172 人性布局：四个下拉都是「出发前配置」，派活和 ↑ 都是「把这句话发出去」的动作，
-  // 故派活放最后、紧挨箭头前——先配好、最后决定怎么发；配置区不被动作按钮打断。
-  const proj = el("button", "chat-ctrl chat-proj-btn");
-  proj.id = "chat-ctrl-project"; proj.title = "项目";
-  tools.insertBefore(proj, arrow);
-  const model = mk("chat-ctrl-model", "模型");
-  const variant = mk("chat-ctrl-variant", "推理档");
-  const mode = mk("chat-ctrl-mode", "授权档");
-  // 派活按钮（V1.171；V1.172 挪到最右）：一句话起手的显式入口。不在每句话自动识别
-  // （白花模型 + 答非所问误判回潮），要点才识别——自动认项目/填目录，确认闸门仍由
-  // chatDelegate 弹，误点也只是弹确认框、取消即可。
-  const dispatch = el("button", "chat-ctrl chat-dispatch-btn", "派活");
-  dispatch.id = "chat-ctrl-dispatch"; dispatch.title = "认出项目和要做的事，确认后交给引擎";
-  tools.insertBefore(dispatch, arrow);
-  const fill = (sel, items, current) => {
-    // 重填前先清空：换模型后推理档要按新模型重列，不请空会越堆越多（V1.163）。
-    sel.textContent = "";
-    items.forEach(([v, label]) => {
-      const o = el("option"); o.value = v; o.textContent = label;
-      if (v === current) o.selected = true;
-      sel.appendChild(o);
-    });
-  };
-  const save = async (body) => {
-    try { await post("/api/agent/prefs_save", body); }
-    catch (e) { toast("保存失败：" + e.message); }
-  };
-  const [ps, st, oc] = await Promise.all([
-    api("/api/agent/projects").catch(() => ({ projects: [] })),
-    api("/api/agent/state").catch(() => ({ prefs: {}, modes: [] })),
-    api("/api/oc/options").catch(() => ({ model: { options: [] } })),
-  ]);
-  const prefs = st.prefs || {};
-  // 项目选择器交给豆包式面板模块挂载（保留 #chat-ctrl-project 这个 id 供守卫识别）。
-  chatProjMount(proj, ps.projects || [], prefs.project_id || "");
-  chatIntakeMount(dispatch);  // 派活按钮绑 onclick（V1.171）
-  fill(model, (oc.model && oc.model.options || []).map(
-    (o) => [o.value, o.label]), prefs.model || "");
-  fill(mode, (st.modes || []).map((m) => [m.key, m.label]), prefs.mode || "ask");
-  // 推理档选项依附模型：首项恒是空值「不指定」。模型没有可用档位时只剩这一项，
-  // 此时置灰禁用——常驻可见但不造假选择（V1.163，对齐豆包 / OpenCode 的形态）。
-  const variantOpts = (oc.variant && oc.variant.options) || [];
-  const usableVariants = variantOpts.filter((o) => o.value);
-  fill(variant, variantOpts.map((o) => [o.value, o.label]), prefs.variant || "");
-  variant.disabled = usableVariants.length === 0;
-  variant.title = usableVariants.length === 0 ? "当前模型没有可选推理档" : "推理档";
-  model.onchange = async () => {
-    // 换模型清档（同委派总览页 V1.163）：旧档位可能对新车模型无效，
-    // 前端立即回到「不指定」并重新拉该模型的档位列表，避免选了 high 却静默失效。
-    await save({ model: model.value, variant: "" });
-    try {
-      const fresh = await api("/api/oc/options");
-      const opts = (fresh.variant && fresh.variant.options) || [];
-      fill(variant, opts.map((o) => [o.value, o.label]), "");
-      variant.disabled = opts.filter((o) => o.value).length === 0;
-      variant.title = variant.disabled ? "当前模型没有可选推理档" : "推理档";
-    } catch (e) { /* 拉不到就保留空项并禁用，不猜档位 */ variant.disabled = true; }
-  };
-  variant.onchange = () => save({ variant: variant.value });
-  mode.onchange = () => save({ mode: mode.value });
-}
+// 输入栏那排选择器已拆到 js_chat_controls.py（V1.184）：控件改一行就动派活参数，
+// 与外壳（三栏 / 开合 / 轮询）本就该分开读。这里不留同名空壳 —— 两个同名
+// function 声明后一个会静默覆盖前一个，那种「拼错顺序」比缺失更难查。
 
 async function chatRailPaint() {
   // 两级会话栏（V1.176）：项目 → 该项目下的会话，整块交给 chat_sessions 模块。
@@ -140,15 +75,17 @@ async function chatRailPaint() {
   try { data = await api("/api/agent/projects"); }
   catch (e) { box.appendChild(el("div", "hint", "工作区读不到：" + e.message)); return; }
   const list = (data.projects || []).slice(0, 20);
-  if (!list.length) { box.appendChild(el("div", "hint", "还没有项目档案，去工作台新建一个。")); return; }
+  if (!list.length) { box.appendChild(el("div", "hint", "还没有项目档案 —— 点输入栏的项目按钮选一个本地文件夹就能建档。")); return; }
   const wrap = el("div", "chat-rail-list");
   list.forEach((p) => {
-    const b = el("button", "chat-rail-item", p.name || p.path || "未命名");
-    b.title = p.path || "";
+    // 字段是 ``directory`` 不是 ``path``（同 js_chat_sessions 的注释；
+    // 这段是模块没拼进来时的兜底，也按同一个字段名写，别让两处说两种话）。
+    const b = el("button", "chat-rail-item", p.name || p.directory || "未命名");
+    b.title = p.directory || "";
     b.onclick = async () => {
       try {
         await post("/api/agent/project_select", { id: p.id });
-        toast("已切到「" + (p.name || p.path) + "」");
+        toast("已切到「" + (p.name || p.directory) + "」");
         chatSidePaint();
       } catch (e) { toast("切换失败：" + e.message); }
     };
@@ -168,57 +105,11 @@ function chatSideArm() {
       clearInterval(chatSideTimer); chatSideTimer = null;
     }
     chatSidePaint();
+    // 等待条跟着同一份 state 刷（V1.184）：再拉一次只会让两处看到的进度差半拍。
+    if (st && typeof chatAskPaint === "function") chatAskPaint(st);
   }, 1500);
 }
 
-async function chatSidePaint() {
-  const box = $("#chat-side-body");
-  if (!box) return;
-  // 同 chatRailPaint：多次调用（切视图 / 刷新 / 项目切换）会重复堆产物，先清空（V1.169）。
-  box.textContent = "";
-  let st;
-  try { st = await api("/api/agent/state"); }
-  catch (e) { box.appendChild(el("div", "hint", "产物读不到：" + e.message)); return; }
-  const turn = st.turn;
-  const head = el("div", "row1", "产物"); box.appendChild(head);
-  if (!turn) {
-    box.appendChild(el("div", "hint", "还没有委派产物。在对话里写一句，点「派活」或直接回车。"));
-    return;
-  }
-  box.appendChild(el("div", "hint", "最近一轮：" + (turn.status || "未知") +
-    (turn.brief ? " · " + turn.brief : "")));
-  // 逐次授权卡：真正的允许 / 拒绝仍在工作台（闸门没搬），这里只给一条路标。
-  // 不摆按钮——摆了却没接线，等于骗人点（fail-closed 要说清去哪决定）。
-  if (turn.ask) {
-    box.appendChild(el("div", "chat-side-ask", "这一轮等你决定：" + (turn.ask.label || "") +
-      " —— 去「更多 → 委派总览」点允许 / 拒绝"));
-  }
-  const files = turn.touched_files || [];
-  if (files.length) {
-    box.appendChild(el("div", "chat-side-lbl", "改动文件"));
-    const ul = el("div", "chat-side-files");
-    files.forEach((f) => ul.appendChild(el("div", "chat-side-file", typeof f === "string" ? f : (f.path || ""))));
-    box.appendChild(ul);
-  }
-  // 跑过的命令（V1.116 的安全项）：自动档下不弹卡，这里不说就只有引擎自己知道。
-  const cmds = turn.commands || [];
-  if (cmds.length) {
-    box.appendChild(el("div", "chat-side-lbl", "跑过的命令"));
-    const cu = el("div", "chat-side-files");
-    cmds.forEach((c) => cu.appendChild(el("div", "chat-side-file", typeof c === "string" ? c : (c.text || ""))));
-    box.appendChild(cu);
-  }
-  // 答复正文：模型输出不是 HTML，一律 textContent（同工作台）。
-  if (turn.text) {
-    const pre = el("pre", "chat-side-answer");
-    pre.style.whiteSpace = "pre-wrap";
-    pre.textContent = turn.text;
-    box.appendChild(pre);
-  }
-  if (!files.length && !cmds.length && !turn.text) {
-    box.appendChild(el("div", "hint", "这一轮没有可列出的改动 / 命令 / 答复。"));
-  }
-  // running / waiting 时装轮询，进终态由 chatSideArm 自己清。
-  if (turn.status === "running" || turn.status === "waiting") chatSideArm();
-}
+// 右栏渲染函数已拆到 js_chat_side.py（V1.179）：这里三处调用（挂面板 / 切项目 /
+// 轮询）不变，运行时由拼接的同名函数接住；删掉本地那份免得两个真源说两种话。
 """

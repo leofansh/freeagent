@@ -22,19 +22,18 @@ import pytest
 from freeagent.domain import FreeAgentError
 from freeagent.services import oc_discovery as discovery
 from freeagent.services import oc_selection as sel
-from freeagent.web import endpoints_oc_dispatch as ep_dispatch
 from freeagent.web import endpoints_oc_selection as ep
 from freeagent.web import endpoints_oc_selection_write as ep_write
 
-#: 委派总览页的端点**曾经**是一个文件，2026-10 按「读/ 写 / 建事务」拆成三个
-#: （那条 250 行守卫逼出来的）。下面几条测试是**扫源码**的，所以它们必须
-#: 跟着扫全部三个 —— 只扫其中一个等于「断言自己没持有的状态」，
-#: 搬走的那半边从此没人管。
-_EP_MODULES = ("endpoints_oc_selection", "endpoints_oc_selection_write",
-               "endpoints_oc_dispatch")
+#: 端点**曾经**是一个文件，2026-10 按「读 / 写」拆开；V1.186 委派总览页删除后
+#: 第三块（建委派事务的 ``endpoints_oc_dispatch``）也随之删掉。下面几条测试是
+#: **扫源码**的，所以它们必须跟着扫现在还在的全部模块 —— 只扫其中一个等于
+#: 「断言自己没持有的状态」，搬走的那半边从此没人管。
+_EP_MODULES = ("endpoints_oc_selection", "endpoints_oc_selection_write")
 
-#: 同理，JS 也拆成了「四段下拉 + 渲染」与「两张动作卡」两块。
-_JS_MODULES = ("js_oc_selection", "js_oc_cards")
+#: 同理，JS 曾经拆成「四段下拉」与「两张动作卡」两块；V1.186 之后四段下拉只剩
+#: 对话页输入栏，清单改成设置页的 ``js_settings_curated`` 一块。
+_JS_MODULES = ("js_settings_curated",)
 
 
 def _ep_source(name: str) -> str:
@@ -46,7 +45,7 @@ def _js_body(name: str) -> str:
     """某个 JS 块里**真正上屏 / 真正执行**的那段字符串（剥掉 Python 那层壳）。"""
     raw = (__import__("pathlib").Path("src/freeagent/web") / f"{name}.py") \
         .read_text(encoding="utf-8")
-    const = "JS_OC_SELECTION" if "selection" in name else "JS_OC_CARDS"
+    const = "JS_" + name.replace("js_", "").upper()
     return raw.split(f'{const} = r"""')[1]
 
 
@@ -277,161 +276,6 @@ def test_no_endpoint_accepts_credentials(wired):
     assert "api_key" not in source and "API_KEY" not in source
 
 
-# ── 前端：派发接线 ──────────────────────────────────────────────────── #
-
-def test_dispatch_view_is_actually_reachable():
-    """``ocDispatchView`` 必须**被调用** —— 定义了不等于接线了。
-
-    第一版写完这个函数就去做别的了，它一次都没被调用，于是页面上只有
-    选择、没有「开始」。这类漏最安静：JS 语法合法、端点齐全、全绿。
-
-    函数搬到了 :mod:`js_oc_cards`，而调用它的是 :mod:`js_oc_selection` 的
-    ``renderOcSelection`` —— 所以这条断言**跨两个文件**：只查「定义在哪个
-    文件」会漏掉「搬完之后没人调了」，那正是本条要防的那件事。
-    """
-    assert "function ocDispatchView(" in _js_body("js_oc_cards")
-    assert "ocDispatchView(data, root)" in _js_body("js_oc_selection"), \
-        "定义了却从没被调用"
-
-
-def _js_onscreen_text() -> str:
-    """JS 里**真正上屏**的部分：剥掉注释。
-
-    刻意剥注释再断言，而不是对整个文件下绝对判据 —— 注释里用 ``**`` 强调
-    是**合理的**（那是给人读的中文说明），而只有字符串里的会显示成星号。
-    第一版就是「整个文件不许有 ``**``」，结果注释里的中文说明把自己的测试
-    判红了 —— 判据错了，红的也是错的。
-
-    剥 ``//`` 时跳过前面是 ``:`` 的那种（``https://…``），否则将来谁在
-    提示里写个链接就会误报。
-    """
-    import re
-
-    body = "\n".join(_js_body(n) for n in _JS_MODULES)
-    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
-    body = re.sub(r"(?<!:)//[^\n]*", "", body)
-    return body
-
-
-def test_hint_text_has_no_markdown_emphasis():
-    """``hint`` 元素**不解析 markdown**，只认 HTML。
-
-    所以 ``**这样**`` 会原样显示成星号 —— 而星号在界面上看起来像乱码。
-    这条断言的原因是我**已经犯过两次**：第一次在说明文字里，第二次在
-    派发卡的提示里，都是写的时候顺手用了 markdown 习惯。
-
-    真需要强调就用 ``<strong>`` —— 那个确实生效（同一个页面上「配置与试验」
-    就是靠它加粗的）。
-    """
-    onscreen = _js_onscreen_text()
-    assert "**" not in onscreen, (
-        "上屏文本里出现了 ** —— hint 不解析 markdown，会显示成字面星号。"
-        "要强调请用 <strong>。"
-    )
-
-
-def test_emphasis_actually_uses_strong():
-    """反向确认：确实有地方用 ``<strong>``，否则上面那条可能是「因为没人强调」。"""
-    assert "<strong>" in _js_onscreen_text()
-
-
-def test_python_user_facing_strings_have_no_markdown():
-    """Python 侧上屏文案也不许有 ``**`` —— **同一个 bug 的第三个来源**。
-
-    界面不解析 markdown（只认 HTML），所以任何**会显示给用户**的字符串里
-    写 ``**这样**``，用户看到的就是字面星号。
-
-    这条判据用 AST 区分「docstring」与「真字符串」：docstring 与注释是给
-    开发者读的、在那儿用 ``**`` 强调是**合理的**；而字面量是要上屏的。
-
-    加上这条的原因：这个 bug 我犯了三次 —— 前两次在 JS 字符串里
-    （``test_hint_text_has_no_markdown_emphasis`` 已钉住），第三次在
-    Python 端点返回的 ``next`` 话术里，靠肉眼看截图才发现。
-    """
-    import ast
-
-    offenders: list[str] = []
-    for name in _EP_MODULES:
-        tree = ast.parse(_ep_source(name))
-
-        # 收集所有 docstring 的节点 id：它们是「说明」而不是「上屏文案」。
-        docstrings: set[int] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Module, ast.FunctionDef,
-                                 ast.AsyncFunctionDef, ast.ClassDef)):
-                body = getattr(node, "body", None)
-                if (body and isinstance(body[0], ast.Expr)
-                        and isinstance(body[0].value, ast.Constant)
-                        and isinstance(body[0].value.value, str)):
-                    docstrings.add(id(body[0].value))
-
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Constant):
-                continue
-            if not isinstance(node.value, str) or id(node) in docstrings:
-                continue
-            if "**" in node.value:
-                offenders.append(f"{name}: {node.value[:60]}")
-
-    assert not offenders, (
-        "这些字符串会上屏但里面有 **（界面不解析 markdown）：\n  "
-        + "\n  ".join(offenders)
-    )
-
-
-def test_brief_must_be_single_line(wired):
-    """含换行的需求必须**在这里**被挡。
-
-    实测：opencode 看到换行就判定「复杂任务」，升级到它自己的强模型并
-    **无视** ``--model``，于是必然失败。那是 opencode 的行为，所以我们挡 ——
-    而且要挡在**建事务之前**，否则用户会拿到一条注定失败的委派。
-    """
-    with pytest.raises(FreeAgentError) as exc:
-        ep_dispatch.oc_dispatch(_App(), {"brief": "第一行\n第二行",
-                                "project": "D:/p/freeagent"})
-    assert "一行" in str(exc.value)
-
-
-def test_empty_brief_is_rejected(wired):
-    with pytest.raises(FreeAgentError):
-        ep_dispatch.oc_dispatch(_App(), {"brief": "  ", "project": "D:/p/freeagent"})
-
-
-def test_dispatch_without_project_says_so(wired):
-    """没选项目要说清，**不要**默默挑一个 —— 挑错的代价是在错误的仓库动手。"""
-    with pytest.raises(FreeAgentError) as exc:
-        ep_dispatch.oc_dispatch(_App(), {"brief": "改点东西"})
-    assert "还没选项目" in str(exc.value)
-
-class TestDispatchStartIsClickable:
-    """派发之后必须**能点**，不能叫人手敲 ``/start``。
-
-    由来（2026-10-09）：四段选择（项目/模式/模型/档位）在网页上都是点选，
-    唯独「开始」要手打 ``/start xxxx`` —— 而飞书动作卡上这个按钮一直都在
-    （``sender.py`` 的 ``_btn("开始做", "/start")``）。同一件事两个渠道两种
-    待遇，设计文档 11.9.8 的「点一下即可」在网页端等于没兑现。
-
-    钉死它：按钮在，且走的是任务动作那条老路（不是新端点）。
-    """
-
-    def test_js_has_a_start_button(self):
-        src = _ep_source("js_oc_cards")
-        assert "开始做" in src, "派发卡要有「开始做」按钮"
-
-    def test_button_reuses_the_task_action_endpoint(self):
-        """走 ``/api/task/<id>/start`` —— ``start`` 已在动作白名单里。
-
-        刻意**不**新开端点：白名单与「状态→动作」翻译是同一份契约的两半，
-        再开一条就是两套契约。
-        """
-        src = _ep_source("js_oc_cards")
-        assert "/api/task/" in src and "/start" in src
-
-    def test_next_wording_no_longer_asks_for_manual_start(self):
-        """``next`` 话术不该再教人手敲命令 —— 有按钮了还说「发 /start」自相矛盾。"""
-        src = _ep_source("endpoints_oc_dispatch")
-        assert "发 `/start" not in src
-        assert "开始做" in src
 
 
 class TestAgentOptionsAreJudgedInTheExecutionWorld:

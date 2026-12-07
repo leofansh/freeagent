@@ -1,4 +1,4 @@
-"""工作台「在系统文件管理器中定位」端点（V1.135，借鉴 WorkBuddy）。
+"""「在系统文件管理器中定位」端点（V1.135，借鉴 WorkBuddy）：对话右栏的「定位」按钮用它。
 
 ## 为什么单独一个模块
 
@@ -47,7 +47,7 @@ def _root(app: App) -> str:
     if not directory:
         directory = workspace.load_prefs(app).get("directory", "")
     if not directory:
-        raise FreeAgentError("还没选目录，没法定 —— 请在工作台先选一个工作目录")
+        raise FreeAgentError("还没选目录，没法定 —— 请先在对话页输入栏的项目按钮选一个工作目录")
     try:
         return os.path.realpath(directory)
     except OSError as exc:

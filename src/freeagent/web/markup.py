@@ -29,24 +29,18 @@ PAGE_MARKUP = r"""<!DOCTYPE html>
     <div class="menu" id="more-menu">
       <button id="more-btn" aria-haspopup="true" aria-expanded="false">更多<span class="badge" id="b-more" hidden></span></button>
       <div class="menu-pop" id="more-pop" hidden>
-        <!-- 三层分组（V1.121）：我的事 = 个人事务脉络；执行与通道 = 委派/后台/飞书；系统 = 设置。
-             分组只是入口排布，视图与 data-view 接线一个不删。 -->
-        <div class="menu-group">我的事</div>
-        <!-- Harness（V1.143）：把「它为你累积了什么」（项目规矩 / 记忆 /
-             事务与承诺 / 能力与设置）收在一处。放组首是因为它是这组的总览入口，
-             而不是又一件具体的事。 -->
-        <button data-view="harness">它记住了什么</button>
-        <button data-view="closed">已结束</button>
-        <button data-view="roles">角色</button>
-        <button data-view="week">周回顾</button>
-        <button data-view="model">画像</button>
-        <button data-view="contacts">关系</button>
-        <button data-view="promises">承诺<span class="badge" id="b-promises" hidden></span></button>
-        <button data-view="pending">待处理<span class="badge" id="b-pending" hidden></span></button>
-        <button data-view="nudge">催办<span class="badge" id="b-nudge" hidden></span></button>
-        <div class="menu-group">执行与通道</div>
-        <button data-view="workbench">工作台（进度与授权）</button>
-        <button data-view="oc">委派总览</button>
+        <!-- V1.193：从 12 项收到 6 项。
+             原来「我的事」一栏 9 个入口，把记忆的四个侧面（记住什么 / 画像 /
+             角色 / 关系）、事务的三个状态（承诺 / 待处理 / 催办）、回顾两件
+             （周回顾 / 已结束）摊成一张清单 —— 那不是「找一件事」，是「逛所有
+             页」。按「一件事一个入口」合成三个组页（进去页内分段，见
+             js_nav_groups.py），下拉只留真正各自独立的页。视图名一个不删：
+             旧的 data-view 仍能直接 load，深链与脚本不受影响。 -->
+        <div class="menu-group">我的</div>
+        <button data-view="know">它了解我</button>
+        <button data-view="review">回顾</button>
+        <button data-view="owing">等着的<span class="badge" id="b-owing" hidden></span></button>
+        <div class="menu-group">运行</div>
         <button data-view="services">后台服务</button>
         <button data-view="feishu">飞书通道</button>
         <div class="menu-group">系统</div>
@@ -54,9 +48,18 @@ PAGE_MARKUP = r"""<!DOCTYPE html>
       </div>
     </div>
     <span class="spacer"></span>
+    <!-- 对话工具「···」的槽位（V1.178）：页头是稳定的工具位 —— 原先它绝对
+        定位在 .chat 右上角，多选工具条一到顶部就把它挤到边缘，看着像工具条
+        的最后一个按钮。放这里它只占页头一格，不跟正文任何区块争位置；
+        槽位本身不含内容，由 chatToolsMount 挂入，非对话视图由 load() 隐藏。 -->
+    <span id="chat-tools-slot"></span>
     <!-- 刷新是动作按钮，不是视图：不挂 data-view，样式弱化（.btn.ghost）。 -->
     <button id="refresh" title="重新读取" class="btn ghost">刷新</button>
   </nav>
+  <!-- 组页的分段条（V1.193）：只在组页（它了解我 / 回顾 / 等着的）显示。
+     放在 #root 之外是必须的 —— 组内每一段仍由原来的 render 函数写 #root
+     （它们进场就先清空容器），条子若在 root 里会被第一段冲掉。 -->
+  <div id="groupbar" hidden></div>
   <div id="root"></div>
   <p class="disclaimer" id="foot">启发式提示，不是评分 —— 助手不替你决定先做哪个。</p>
 </div>

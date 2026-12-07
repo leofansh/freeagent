@@ -136,7 +136,10 @@ class TestMigration:
         # 目录唯一。
         # v36（chat_sessions + workbench_turns.session_id，V1.176）：多会话，
         # 建表走 _DOMAIN_STEPS、加列走 _MIGRATIONS。
-        assert SCHEMA_VERSION == 36
+        # v37（learning_items，V1.203）：学习单元与到期抽测，单语句 CREATE TABLE。
+        # v38（users + user_links，V1.217）：canonical principal，一版两张表
+        # （走 _DOMAIN_STEPS，同 v19 / v36 的占位理由）。
+        assert SCHEMA_VERSION == 38
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}

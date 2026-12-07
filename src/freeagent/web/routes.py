@@ -27,6 +27,7 @@ from . import (
     endpoints_feishu,
     endpoints_feishu_config,
     endpoints_harness,
+    endpoints_learning,
     endpoints_oc_selection,
     endpoints_nudge,
     endpoints_pending,
@@ -156,5 +157,14 @@ READ_ROUTES: dict[str, Callable[..., Any]] = {
     # Harness 一页（V1.143 / 21.7）：项目规矩 / 记忆 / 事务与承诺 / 能力与设置，
     # **只读聚合**。计数走现成只读接口（不调 today.view —— 那个会顺延并留记录）。
     "/api/harness": endpoints_harness.harness_page,
+    # 学习单元（P1 / V1.203）：最近学过什么 + 现在该测什么。**只读**；
+    # 记结果在 POST ``/api/learning/<id>/review``。两段分开回是有意的：
+    # 到期口径只在服务层算一次（见 endpoints_learning 的模块说明）。
+    "/api/learning": endpoints_learning.learning_page,
+    # 抽认卡（M1-b / V1.205）：只回一条该测的，对话页进门就问一次。
+    # 独立成路由而不是 learning_page 带参数：前者「我要看账」，后者
+    # 「现在该测哪一条」，两个问题、两种调用时机，混成一条会让账页每次
+    # 打开都被抽测口径改形状。
+    "/api/learning/probe": endpoints_learning.learning_probe,
     **feishu_routes(),
 }

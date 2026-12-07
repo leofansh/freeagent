@@ -18,6 +18,8 @@ import pytest
 from freeagent import config as cfg
 from freeagent.cli.app import _USAGE
 from freeagent.services.llm.providers import all_key_env_vars
+from freeagent.services.openmos import BASE_URL_ENV, TOKEN_ENV
+from freeagent.services.openmos_mcp import PRINCIPAL_ENV
 from freeagent.services.reminders import MISSED_AFTER
 from freeagent.paths import LEGACY_HOME_ENV
 from freeagent.storage.db import DEFAULT_HOME_ENV
@@ -142,6 +144,13 @@ EXPECTED_ENV_VARS = {
     # 用户照着设了却毫无效果。推导的来源和 llm.env 白名单是同一个函数，
     # 所以「代码里有」和「手册写了」在结构上就不会分叉。
     *all_key_env_vars(),
+    # OpenMOS 边界（V1.219 / V1.220）：三个名字**从服务层常量取**，不抄字面量。
+    # 其中 `OPENMOS_BASE_URL` 会被 `test_manual_has_no_invented_env_var` 扫到
+    # （它以 `_URL` 结尾），另外两个不会 —— 但三个都必须登记，因为
+    # `test_manual_documents_every_env_var` 要求白名单里的每个都写进手册。
+    BASE_URL_ENV,
+    TOKEN_ENV,
+    PRINCIPAL_ENV,
 }
 
 

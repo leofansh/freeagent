@@ -515,6 +515,9 @@ def _ledger_dict(ledger: EngineLedger) -> dict[str, Any]:
         "state": ledger.state,
         "files": [{"path": p, "count": n} for p, n in ledger.files],
         "bash_failed": ledger.bash_failed,
+        # 总条数与失败数并列下发：只有失败数时前端写不出「一条命令都没跑」，
+        # 只能沉默 —— 而「没验证过」正是验收时要看见的一格（V1.200）。
+        "bash_total": ledger.bash_total,
         "truncated": ledger.truncated,
         "reason": ledger.reason,
     }

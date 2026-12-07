@@ -343,3 +343,379 @@ def _chat_body(fn_name: str) -> str:
                 return _CHAT_SRC[start:i + 1]
         i += 1
     raise AssertionError(f"{fn_name} 的大括号没配平")
+
+
+# =============================================================================
+# 消息级操作：复制 / 编辑 / 删除（js_chat_msg_actions.py，V1.177）
+# =============================================================================
+from freeagent.web.js_chat_msg_actions import JS_CHAT_MSG_ACTIONS as _MSG_ACTIONS
+
+_MSG_SRC = _MSG_ACTIONS
+
+
+def _actions_body(fn_name: str) -> str:
+    start = _MSG_SRC.index(f"function {fn_name}(")
+    depth, i = 0, start
+    while i < len(_MSG_SRC):
+        if _MSG_SRC[i] == "{":
+            depth += 1
+        elif _MSG_SRC[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return _MSG_SRC[start:i + 1]
+        i += 1
+    raise AssertionError(f"{fn_name} 的大括号没配平")
+
+
+class TestChatMsgActionsWiring:
+    """模块进页面 + 事件委托 + 三个按钮接线。"""
+
+    def test_module_registered_in_page(self):
+        from freeagent.web.page import INDEX_HTML
+        assert "chatMsgAttach" in INDEX_HTML, (
+            "js_chat_msg_actions 没进页面 —— 消息级操作整块都不会出现"
+        )
+
+    def test_hover_delegation_on_chatlog(self):
+        assert 'document.addEventListener("mouseover"' in _MSG_SRC, (
+            "靠顶层 mouseover 事件委托覆盖所有渲染时机，不改满 250 行的 js_chat.py"
+        )
+        assert 'closest("#chatlog > .msg")' in _MSG_SRC, (
+            "只在消息行上挂操作条，不碰工具条 / 欢迎区"
+        )
+
+    def test_three_buttons_present(self):
+        body = _actions_body("chatMsgAttach")
+        # 静态符号走 el() 第三参 innerHTML 合规；三个操作各有中文 title。
+        assert "⧉" in body and "复制这条消息" in body, "复制按钮"
+        assert "✎" in body and "编辑这条消息" in body, "编辑按钮"
+        assert "✕" in body and "删除这条消息" in body, "删除按钮"
+
+    def test_edit_only_for_own_messages(self):
+        body = _actions_body("chatMsgAttach")
+        assert 'history_[idx].who === "me"' in body, (
+            "编辑只对『我说的』有意义 —— bot 答复改了也不会重问"
+        )
+
+    def test_buttons_stop_propagation(self):
+        # 三个 onclick 都必须拦冒泡（事务卡片 onclick / 点外面关闭监听）。
+        assert _MSG_SRC.count("e.stopPropagation()") >= 3, (
+            "复制 / 编辑 / 删除三个按钮都要 stopPropagation"
+        )
+
+    def test_pick_mode_disables_actions(self):
+        body = _actions_body("chatMsgAttach")
+        assert "typeof chatPickMode !== \"undefined\" && chatPickMode" in body, (
+            "多选模式下勾选是唯一交互，这组按钮会让锚点变乱"
+        )
+
+
+class TestChatMsgActionsSemantics:
+    """下标映射 / 复制降级 / 删除复用单真源 / 编辑回填。"""
+
+    def test_index_filters_non_history_children(self):
+        body = _actions_body("chatMsgRowIndex")
+        assert 'c.classList.contains("msg")' in body
+        assert 'c.classList.contains("chips")' in body
+        assert "rows.indexOf(row)" in body, (
+            "先滤掉 .chat-status 等非 history 子节点，再取下标"
+        )
+
+    def test_copy_has_fallback_and_fails_closed(self):
+        body = _actions_body("chatMsgAttach")
+        assert "navigator.clipboard.writeText" in body, "优先用现代剪贴板 API"
+        assert 'document.execCommand("copy")' in body, "权限不给时降级老接口"
+        assert "复制没成功" in body, "两条路都不通要如实说，不装成功（fail-closed）"
+
+    def test_delete_reuses_single_source_of_truth(self):
+        body = _actions_body("chatMsgAttach")
+        assert "chatPicked.clear()" in body and "chatPicked.add(idx)" in body
+        assert "chatPickDelete(null)" in body, (
+            "删除必须复用 chatPickDelete 的 filter 路径 —— history_ 截断只此一份"
+        )
+
+    def test_edit_reuses_truncate_and_refills_input(self):
+        body = _actions_body("chatMsgAttach")
+        assert "await chatPickDelete(idx)" in body, (
+            "编辑 = 删这条及之后（slice 路径）+ 回填，不另写截断逻辑"
+        )
+        assert '$("#chatinput")' in body and "ta.value = text" in body, (
+            "await 后直接回填到新输入框（return load 保证建好）"
+        )
+        assert 'ta.dispatchEvent(new Event("input"))' in body, (
+            "触发 input 让联动逻辑刷新"
+        )
+
+    def test_chatPickDelete_returns_promise_for_await(self):
+        body = _select_body("chatPickDelete")
+        assert 'return load("chat");' in body, (
+            "chatPickDelete 必须返回 load 的 Promise，编辑才能 await 到新输入框"
+        )
+
+    def test_regenerate_only_on_the_last_bot_message(self):
+        body = _actions_body("chatMsgAttach")
+        assert 'history_.forEach((m, i) => { if (m.who === "bot") lastBot = i; });' in body, (
+            "「最后一条答复」按 bot 下标算 —— 答复后面常跟一行 chips，用长度判就永远不出现"
+        )
+        assert 'history_[idx].who === "bot" && idx === lastBot' in body
+        assert "history_.length - 1" not in body, (
+            "别再退回「DOM 最后一行」的判法：chips 才是 history_ 的最后一项"
+        )
+        assert '"↻"' in body
+
+    def test_regenerate_truncates_at_the_previous_me_message(self):
+        body = _actions_body("chatMsgAttach")
+        assert "let u = lastBot - 1;" in body, (
+            "起点取 history_ 的 bot 下标，不取 DOM 行下标 —— 两者不一致过一次，截到了上上句"
+        )
+        assert 'while (u >= 0 && history_[u].who !== "me") u--;' in body, (
+            "继续往上跳过 chips 等非人话项"
+        )
+        assert "await chatPickDelete(u)" in body, (
+            "截断仍走唯一写入口；顺序必须是先截断再回填重发"
+        )
+        assert "sendChat()" in body, "回填后重发，不替人另写一遍发送逻辑"
+
+    def test_dynamic_text_never_enters_innerHTML(self):
+        # 这段 JS 里所有动态内容走 .value / textContent / confirm / toast；
+        # el() 第三参只用静态符号。出现 innerHTML 就是给 XSS 开了口子。
+        assert "innerHTML" not in _MSG_SRC, (
+            "消息级操作不该出现 innerHTML —— 动态文本一律 value/textContent"
+        )
+
+
+# =============================================================================
+# 滚动跟随与「回到最新」浮标（js_chat_scroll.py，V1.189）
+# =============================================================================
+from freeagent.web.js_chat_scroll import JS_CHAT_SCROLL as _SCROLL
+
+_SCROLL_SRC = _SCROLL
+_PAGE_SRC = (Path(__file__).resolve().parent.parent / "src" / "freeagent"
+             / "web" / "page.py").read_text(encoding="utf-8")
+
+
+def _scroll_body(fn_name: str) -> str:
+    start = _SCROLL_SRC.index(f"function {fn_name}(")
+    depth, i = 0, start
+    while i < len(_SCROLL_SRC):
+        if _SCROLL_SRC[i] == "{":
+            depth += 1
+        elif _SCROLL_SRC[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return _SCROLL_SRC[start:i + 1]
+        i += 1
+    raise AssertionError(f"{fn_name} 的大括号没配平")
+
+
+class TestChatScrollSticksToBottom:
+    """往上翻时不许把人拽回底部；跟随只发生在「黏在底部」时。"""
+
+    def test_module_overrides_after_chat(self):
+        assert _PAGE_SRC.index("JS_CHAT,") < _PAGE_SRC.index("JS_CHAT_SCROLL,"), (
+            "同名 chatScroll 靠「后声明者胜」覆盖，拼装顺序反了就等于没接管"
+        )
+
+    def test_scroll_follows_only_when_sticky(self):
+        body = _scroll_body("chatScroll")
+        assert "if (chatStick) {" in body, "只有黏在底部才跟随"
+        assert "log.scrollTop = log.scrollHeight;" in body
+        # 修前是「无条件滚到底」—— 那一行之所以害人，是因为它在 if 外面。
+        assert body.index("if (chatStick) {") < body.index("log.scrollTop = log.scrollHeight;"), (
+            "滚到底必须在 chatStick 分支里"
+        )
+
+    def test_new_content_counted_when_not_sticky(self):
+        body = _scroll_body("chatScroll")
+        assert "else if (grew) {" in body and "chatPending += 1;" in body, (
+            "没跟随时才记「还有几条没看见」"
+        )
+
+    def test_log_rebuild_resets_stickiness(self):
+        body = _scroll_body("chatScroll")
+        assert "if (log !== chatLogRef)" in body, (
+            "#chatlog 每次 renderChatShell 都重建，换容器要复位黏性，否则新会话开头不滚到底"
+        )
+
+    def test_scroll_listener_is_capture_on_document(self):
+        assert 'document.addEventListener("scroll"' in _SCROLL_SRC, (
+            "scroll 不冒泡，只能捕获阶段听"
+        )
+        assert "}, true);" in _SCROLL_SRC, "必须是捕获阶段"
+        assert 'document.getElementById("chatlog")' in _SCROLL_SRC, (
+            "#chatlog 会重建，监听绑在 document 上才对，不许绑到具体容器"
+        )
+
+    def test_bell_returns_to_bottom_and_has_hidden_rule(self):
+        body = _scroll_body("chatBellMount")
+        assert "chatStick = true; chatPending = 0; chatScroll();" in body, (
+            "点浮标 = 恢复跟随 + 清零 + 滚到底，走同一个 chatScroll"
+        )
+        css = (Path(__file__).resolve().parent.parent / "src" / "freeagent"
+               / "web" / "style_chat.py").read_text(encoding="utf-8")
+        assert ".chat-bell[hidden] { display: none; }" in css, (
+            "本组样式自带 display，会压过 hidden 属性（V1.119 同一坑）"
+        )
+
+
+# =============================================================================
+# 消息时间戳（js_chat_ts.py，V1.190）
+# =============================================================================
+from freeagent.web.js_chat_ts import JS_CHAT_TS as _TS
+
+_TS_SRC = _TS
+
+_TS_WRITE = _TS_SRC[_TS_SRC.index("var addMsgTsBase"):_TS_SRC.index("function chatTsLabel")]
+
+
+class TestChatTimestamps:
+    """ts 只由「新消息写入」那一刻记；回放与旧数据不编时间。"""
+
+    def test_ts_written_when_a_new_message_is_pushed(self):
+        assert "var addMsgTsBase = addMsg;" in _TS_SRC and "addMsg = function" in _TS_SRC, (
+            "覆盖 addMsg —— history_ 的 push 只在这一处发生，时间只能在那一刻打"
+        )
+        assert "if (store !== false) {" in _TS_WRITE, "回放（store=false）不补时间"
+        assert 'last.who === "me" || last.who === "bot"' in _TS_WRITE, (
+            "chips 是建议行、不是谁说的话，不该有时间"
+        )
+        assert "last.ts = new Date().toISOString();" in _TS_WRITE
+        assert "chatSave(history_);" in _TS_WRITE, (
+            "addMsg 里刚存过一次（那次还带 ts），补完要再存一次"
+        )
+
+    def test_does_not_wrap_chatSave(self):
+        # 切会话 / 迁移也调 chatSave，那里末项是旧消息 —— 在那里补 ts 等于编时间。
+        assert "chatSave = function" not in _TS_SRC, (
+            "必须包 addMsg；包 chatSave 会给旧消息补上「刚刚」的假时间"
+        )
+
+    def test_paint_reuses_the_single_index_mapping(self):
+        body = _TS_SRC[_TS_SRC.index("function chatTsPaint"):]
+        assert "chatMsgRowIndex(row)" in body, (
+            "下标走消息级操作那一份（V1.188 踩过：两份 DOM 下标会错位）")
+        assert "history_[idx]" in body
+
+    def test_missing_ts_renders_nothing(self):
+        body = _TS_SRC[_TS_SRC.index("function chatTsPaint"):]
+        assert "if (!ts) return;" in body, (
+            "老历史没有 ts 就不显示，不拿相邻条目凑"
+        )
+        assert 'row.querySelector(".msg-ts")' in body, "已画过的行不重复追加"
+
+    def test_same_day_hides_the_date(self):
+        body = _TS_SRC[_TS_SRC.index("function chatTsLabel"):_TS_SRC.index("function chatTsPaint")]
+        assert "toDateString() ===" in body, (
+            "当天只写时分；跨天才补「月-日」，否则昨天与今天分不开"
+        )
+
+    def test_no_innerHTML_and_no_html_injection(self):
+        assert "innerHTML" not in _TS_SRC
+
+    def test_paint_is_triggered_by_the_render_hook(self):
+        assert "chatTsPaint();" in _SCROLL_SRC, (
+            "addMsg / addChips / 回放都会走到 chatScroll，时间在那儿统一刷"
+        )
+
+
+# =============================================================================
+# 输入框草稿（js_chat_draft.py，V1.191）
+# =============================================================================
+from freeagent.web.js_chat_draft import JS_CHAT_DRAFT as _DRAFT
+
+_DRAFT_SRC = _DRAFT
+
+
+class TestChatDraft:
+    """没发出去的话不许丢；发出去之后不许残留成「幽灵草稿」。"""
+
+    def test_uses_event_delegation_not_function_wrapping(self):
+        # 走查实测：buildBar 不是每次重画都再跑一遍，包它等于什么都没挂上
+        # （输入框 oninput 仍是 null、localStorage 一条草稿都没有）。
+        assert "buildBar = function" not in _DRAFT_SRC, (
+            "不许再包 buildBar —— 它不是每次重画都跑，包了等于没挂"
+        )
+        assert 'document.addEventListener("input"' in _DRAFT_SRC
+        assert 'e.target.id === "chatinput"' in _DRAFT_SRC
+
+    def test_draft_is_scoped_to_the_session(self):
+        assert "function chatDraftKey() { return chatKey() + \".draft\"; }" in _DRAFT_SRC, (
+            "草稿跟着会话走（chatKey 是会话 key 的唯一拼法）；否则切会话就把话带错了"
+        )
+
+    def test_empty_value_removes_the_key(self):
+        assert 'if (!ta.value) localStorage.removeItem(chatDraftKey());' in _DRAFT_SRC, (
+            "清空输入框要真删 key，否则下次进来又冒出一条旧草稿"
+        )
+
+    def test_clear_only_when_there_is_text(self):
+        assert "function chatDraftHasText()" in _DRAFT_SRC
+        assert "&& chatDraftHasText()) chatDraftClear();" in _DRAFT_SRC, (
+            "空回车啥也没发，不该顺手抹掉草稿"
+        )
+        assert 'e.key === "Enter" && !e.shiftKey' in _DRAFT_SRC, "Shift+回车是换行，不清"
+
+    def test_restore_does_not_overwrite_typed_text(self):
+        body = _DRAFT_SRC[_DRAFT_SRC.index("function chatDraftRestore"):_DRAFT_SRC.index("function chatDraftHasText")]
+        assert "if (!ta || ta.value) return;" in body, (
+            "输入框里已经有人打了字就不能覆盖"
+        )
+        assert 'new Event("input", {bubbles: true})' in body, "填回后要触发一次 input 让行高跟上"
+
+    def test_restore_is_triggered_by_the_render_hook(self):
+        assert "chatDraftRestore();" in _SCROLL_SRC, (
+            "切视图回来 / 切会话会整块重画，重画之后补一次"
+        )
+
+
+# =============================================================================
+# 长答复折叠（js_chat_fold.py，V1.191）
+# =============================================================================
+from freeagent.web.js_chat_fold import JS_CHAT_FOLD as _FOLD
+
+_FOLD_SRC = _FOLD
+
+
+class TestChatFold:
+    """按像素高度折（不按字数），只折答复，展开是常显按钮。"""
+
+    def test_threshold_is_pixels_not_characters(self):
+        assert "var CHAT_FOLD_MAX = 260;" in _FOLD_SRC
+        assert "b.scrollHeight <= CHAT_FOLD_MAX" in _FOLD_SRC, (
+            "同一字数在 691 窄栏是 12 行、宽屏 6 行；按字数折会在宽屏上白折"
+        )
+
+    def test_only_bot_bubbles_fold(self):
+        assert 'querySelectorAll(".msg.bot .bubble")' in _FOLD_SRC, (
+            "自己说的话再长也是自己打的，不替他省屏幕"
+        )
+
+    def test_measures_once_per_row_and_is_idempotent(self):
+        assert "if (b.dataset.fold) return;" in _FOLD_SRC, (
+            "量过就不再量 —— 每次 chatScroll 都跑到这里"
+        )
+        assert 'b.classList.add("is-folded")' in _FOLD_SRC
+
+    def test_toggle_button_is_separate_from_hover_actions(self):
+        assert 'el("button", "chat-fold", "展开全文")' in _FOLD_SRC, (
+            "展开常显，不藏进 hover 的 .msg-acts 里"
+        )
+        assert "e.stopPropagation()" in _FOLD_SRC
+        assert "chatFoldToggle(b, more)" in _FOLD_SRC
+
+    def test_css_fold_rule_exists_with_soft_edge(self):
+        from freeagent.web.style_chat_fold import STYLE_CHAT_FOLD_CSS
+        assert ".msg.bot .bubble.is-folded {" in STYLE_CHAT_FOLD_CSS
+        assert "mask-image: linear-gradient" in STYLE_CHAT_FOLD_CSS, (
+            "底部要渐隐，否则看着像文字被硬切断，人会以为丢内容"
+        )
+        assert "STYLE_CHAT_FOLD_CSS" in (Path(__file__).resolve().parent.parent
+                                         / "src" / "freeagent" / "web" / "page.py").read_text(encoding="utf-8")
+
+    def test_paint_is_triggered_by_the_render_hook(self):
+        assert "chatFoldPaint();" in _SCROLL_SRC, (
+            "排版后立刻量高度：放进 chatScroll 才拿得到真实 scrollHeight"
+        )
+
+
+

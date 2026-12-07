@@ -155,11 +155,14 @@ class TestCounts:
         server = FakeServer(page(msgs))
         ledger = read_session_ledger("ses_x", server=server)
         assert ledger.bash_failed == 2
+        # ``None``（还在跑 / 没记退出码）算**跑过**，不算失败。
+        assert ledger.bash_total == 4
 
     def test_bash_name_from_v1_is_accepted(self):
         server = FakeServer(page([tool("bash", metadata={"exit": 3})]))
         ledger = read_session_ledger("ses_x", server=server)
         assert ledger.bash_failed == 1
+        assert ledger.bash_total == 1
 
     def test_malformed_message_does_not_void_the_ledger(self):
         server = FakeServer(
@@ -230,8 +233,25 @@ class TestRender:
         assert len({changed, none, unreadable}) == 3
 
     def test_zero_change_with_failures_mentions_them(self):
+        text = render_ledger(EngineLedger(NO_CHANGE, bash_failed=4, bash_total=9))
+        assert "跑了 9 条命令" in text
+        assert "4 条非 0 退出" in text
+
+    def test_zero_commands_is_not_the_same_as_all_passing(self):
+        """命令那一格的三句话：这几条用例挡的是「把两件事写成一句」。"""
+        ran_ok = render_ledger(EngineLedger(CHANGED, files=(("a/b.py", 1),), bash_total=3))
+        ran_bad = render_ledger(EngineLedger(CHANGED, files=(("a/b.py", 1),), bash_total=3, bash_failed=1))
+        no_cmd = render_ledger(EngineLedger(CHANGED, files=(("a/b.py", 1),)))
+        assert "全部 0 退出" in ran_ok
+        assert "1 条非 0 退出" in ran_bad
+        assert "没跑命令" in no_cmd
+        assert len({ran_ok, ran_bad, no_cmd}) == 3
+
+    def test_failed_count_alone_never_contradicts_itself(self):
+        """旧构造只填 ``bash_failed``：不许输出「没跑命令；N 条非 0 退出」。"""
         text = render_ledger(EngineLedger(NO_CHANGE, bash_failed=4))
-        assert "4 条命令非 0 退出" in text
+        assert "没跑命令" not in text
+        assert "跑了 4 条命令" in text
 
     def test_paths_are_shortened(self):
         text = render_ledger(
@@ -243,7 +263,9 @@ class TestRender:
     def test_long_list_is_capped(self):
         files = tuple((f"D:/f{i}.py", 1) for i in range(6))
         text = render_ledger(EngineLedger(CHANGED, files=files), limit=2)
-        assert "等 6 个文件" in text
+        # 总数只报一次：原来「动了 6 个文件（… 等 6 个文件）」把同一件事说了两遍。
+        assert text.count("6 个文件") == 1
+        assert "另 4 个" in text
 
 
 class TestDesignGuard:

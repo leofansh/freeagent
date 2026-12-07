@@ -35,6 +35,7 @@ def base_task(task: Task, names: dict[str, str]) -> dict:
         "short_id": task.id[:8],
         "title": task.title,
         "roles": [names.get(r, r) for r in task.role_ids],
+        "role_ids": list(task.role_ids),
         "kind": task.kind.value,
         "kind_label": task.kind.label,
         "state": task.state.value,

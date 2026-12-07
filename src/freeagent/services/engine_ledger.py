@@ -46,7 +46,7 @@
 
 ## 只报观察，不报结论
 
-账里只有「哪个文件被写/编辑过几次」「几条命令非 0 退出」。
+账里只有「哪个文件被写/编辑过几次」「跑了几条命令、几条非 0 退出」。
 **「改了 160 个文件」不等于「改对了」** —— 实测一个 session 改 160 个
 文件、同时 96 条命令非 0 退出。批不批、改得对不对，是人的事（11.9.12）：
 标注说的是证据，不是判断的正确性。
@@ -120,6 +120,11 @@ class EngineLedger:
     files: tuple[tuple[str, int], ...] = ()
     #: 非 0 退出的命令条数。三种状态下都可能是 0 —— 别把它当判据。
     bash_failed: int = 0
+    #: 跑过的命令**总条数**。与 ``bash_failed`` 并列、**不能由它推出**：
+    #: 只有失败数时，「0 条非 0 退出」分不清「都成功了」与「一条都没跑」，
+    #: 而验收时这两件事的下一步完全不同（前者可以看结果，后者该问它为什么
+    #: 一个字没验证过）。这就是本模块的三值原则落在命令那一格上的形状。
+    bash_total: int = 0
     #: ``truncated`` 时上面两个数是**下界**（只翻了前 ``_MAX_PAGES`` 页）。
     truncated: bool = False
     #: ``unreadable`` 时：为什么读不到。另外两种状态为空串。
@@ -191,6 +196,7 @@ def read_session_ledger(
         return EngineLedger(UNREADABLE, reason="没有可用的执行器服务，读不到工具账")
 
     counts: dict[str, int] = {}
+    bash_total = 0
     bash_failed = 0
     truncated = False
     cursor: str | None = None
@@ -217,7 +223,9 @@ def read_session_ledger(
             break
         for message in rows:
             _tally(message, counts)
-            bash_failed += _shell_failures(message)
+            total, failed = _shell_counts(message)
+            bash_total += total
+            bash_failed += failed
         cursor = (body.get("cursor") or {}).get("next")
         if not cursor:
             break
@@ -226,11 +234,13 @@ def read_session_ledger(
 
     if not counts:
         return EngineLedger(
-            NO_CHANGE, bash_failed=bash_failed, truncated=truncated
+            NO_CHANGE, bash_failed=bash_failed, bash_total=bash_total,
+            truncated=truncated
         )
     ordered = tuple(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
     return EngineLedger(
-        CHANGED, files=ordered, bash_failed=bash_failed, truncated=truncated
+        CHANGED, files=ordered, bash_failed=bash_failed, bash_total=bash_total,
+        truncated=truncated
     )
 
 
@@ -262,12 +272,19 @@ def _tally(message: Any, counts: dict[str, int]) -> None:
             counts[target] = counts.get(target, 0) + 1
 
 
-def _shell_failures(message: Any) -> int:
-    """一条消息里非 0 退出的命令条数。"""
+def _shell_counts(message: Any) -> tuple[int, int]:
+    """一条消息里跑了**几条**命令、其中**几条**非 0 退出。
+
+    两个数一起返回而不是只返回失败数：只报失败数时，「0 条」既可能是
+    「都成功了」也可能是「一条没跑」，而这两种情况下一步完全不同
+    （前者去看结果，后者得问它为什么没验证过）。见 ``bash_total`` 的说明。
+    """
+    total = 0
     bad = 0
     for part in _tool_parts(message):
         if part.get("name") not in _SHELL_TOOLS:
             continue
+        total += 1
         state = part.get("state")
         if not isinstance(state, dict):
             continue
@@ -279,7 +296,19 @@ def _shell_failures(message: Any) -> int:
         # 把它算成失败等于编一条不存在的错误。
         if isinstance(code, int) and code != 0:
             bad += 1
-    return bad
+    return total, bad
+
+
+def _commands_note(ledger: EngineLedger) -> str:
+    """命令那一格。**三句话**：没跑 / 都成功 / 有几条非 0。"""
+    # 老构造只填了 ``bash_failed`` 时，总条数至少等于失败数 —— 否则会写出
+    # 「没跑命令；1 条非 0 退出」这种自相矛盾的一句。
+    total = max(ledger.bash_total, ledger.bash_failed)
+    if total == 0:
+        return "没跑命令"
+    if ledger.bash_failed:
+        return f"跑了 {total} 条命令，{ledger.bash_failed} 条非 0 退出"
+    return f"跑了 {total} 条命令，全部 0 退出"
 
 
 def render_ledger(ledger: EngineLedger, *, limit: int = 3) -> str:
@@ -292,15 +321,17 @@ def render_ledger(ledger: EngineLedger, *, limit: int = 3) -> str:
             f"读不到这次的工具账（{ledger.reason}）"
             "—— 别把「没记录」当成「没改」"
         )
-    tail = f"；{ledger.bash_failed} 条命令非 0 退出" if ledger.bash_failed else ""
     cut = "（只翻了前几页）" if ledger.truncated else ""
+    commands = _commands_note(ledger)
     if ledger.state == NO_CHANGE:
-        return f"这次没有改动任何文件{tail}{cut} —— 这不等于做完"
+        return f"这次没有改动任何文件；{commands}{cut} —— 这不等于做完"
     shown = "、".join(f"{_short(p)} {n} 次" for p, n in ledger.files[:limit])
+    # 已报过总数，剩下的只补条数 —— 原来写成「等 N 个文件」，整句就成了
+    # 「动了 6 个文件（a、b 等 6 个文件）」，同一件事说两遍。
     rest = (
-        f" 等 {ledger.file_count} 个文件"
+        f"，另 {ledger.file_count - limit} 个"
         if ledger.file_count > limit else ""
     )
     # 翻满了就是下界：写「至少」而不是把半本账当整本报出去。
     at_least = "至少" if ledger.truncated else ""
-    return f"{at_least}动了 {ledger.file_count} 个文件（{shown}{rest}）{tail}{cut}"
+    return f"{at_least}动了 {ledger.file_count} 个文件（{shown}{rest}）；{commands}{cut}"

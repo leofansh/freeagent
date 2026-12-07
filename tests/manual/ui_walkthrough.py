@@ -1,5 +1,11 @@
 """FreeAgent Web 界面逐页人工模拟走查（不依赖真机引擎）。
 
+V1.185 / V1.186 已把「工作台」与「委派总览」两页整页删除，能力都进了对话页
+（授权 / 提问 / 停止在输入框上方的等待条，产物 / 变更 / 命令 / 文件清单在右栏，
+日常可选模型清单在设置页）。留档不删，但这个脚本里点 ``data-view="workbench"`` /
+``data-view="oc"`` 的步骤已经没有对象，跑起来会在那一步停下；要看现役界面
+请照 ui_walkthrough 的姿势手动走一遍。
+
 跑法（浏览器 venv，不跑 pytest）：
 
     .venv_browser\\Scripts\\python.exe tests\\manual\\ui_walkthrough.py

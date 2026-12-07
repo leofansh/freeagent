@@ -38,6 +38,7 @@ from typing import Any
 
 from ..app import App
 from ..paths import state_dir
+from . import machine
 
 __all__ = [
     "HarnessView", "ProjectFact", "RuleFact", "MemoryItem", "view",
@@ -94,6 +95,9 @@ class HarnessView:
     #: 能力面（Skills）。本仓没有用户级能力库，这里如实说，不假装有。
     skills: dict[str, Any] = field(default_factory=dict)
     settings: dict[str, Any] = field(default_factory=dict)
+    #: 电脑事实（V1.196）：它读了哪些目录 + 四条可核的磁盘事实。
+    #: 空字典 = 这一块整个没读出来（老服务端也没有这个键）。
+    machine: dict[str, Any] = field(default_factory=dict)
     #: 读不出来的那些事，逐条说清。
     notes: list[str] = field(default_factory=list)
 
@@ -244,6 +248,13 @@ def view(app: App, *, mode: str = "") -> HarnessView:
 
 def _build(app: App, mode: str, notes: list[str]) -> HarnessView:
     items, total = _memory(app, notes)
+    # 电脑事实（V1.196）：notes 共用同一份 —— 一页只有一张「读的时候有几处不顺」。
+    # 整块失败（模块 import 或聚合抛）就直接留空字典，界面上写「读不到」。
+    try:
+        machine_block = machine.as_dict(machine.collect(app, notes))
+    except Exception as exc:  # noqa: BLE001 - 一块失败不该拖垮整页
+        notes.append(f"电脑事实读不出来：{exc}")
+        machine_block = {}
     return HarnessView(
         projects=_projects(app, notes),
         memory=items,
@@ -251,6 +262,7 @@ def _build(app: App, mode: str, notes: list[str]) -> HarnessView:
         workload=_workload(app, notes),
         skills=_skills(),
         settings=_settings(app, mode),
+        machine=machine_block,
         notes=notes,
     )
 

@@ -140,23 +140,28 @@ function renderFeishu(s, log, cfg) {
       s.pid == null ? "" : "想确认它还活着可以查这个号。");
   root.appendChild(g);
 
-  // --- 配置：先说「改了没生效」，再给表单 ---
-  // 顺序有意放在状态之后：先知道「能不能用」，再有「改哪儿」。
-  // --- 白名单：先给「实际见到的 id」，再给表单 ---
-  // 顺序有意：人看到自己真实的 id 之后再去填表单，而不是对着空框猜。
+  // --- 最近找过它的人：填白名单时要照着填的 id ---
+  // 顺序有意：先看到自己真实的 id，再去「设置 → 通道」那组填，
+  // 而不是对着空框猜。表单搬走了，这张「证据卡」留在本页 —— 它读的是状态，不是配置。
   const seenCard = feishuSeenSenders(s);
   if (seenCard) root.appendChild(seenCard);
 
+  // --- 配置：V1.195 起凭据表单搬去「设置 → 通道」---
+  // 为什么搬走：用户要求「所有设置放在一起」，而同一份凭据在两地都能改就是
+  // 两个写入口。这里只留**改过还没生效**那句提醒 + 一句指路 —— 本页的活是
+  // 「它现在能不能用、为什么不能」，不是「去哪改」的第二个副本。
   if (cfg) {
     const banner = feishuRestartBanner(cfg);
     if (banner) root.appendChild(banner);
-    // 用闭包把 s / log 绑上：保存回调只回传新配置，直接传 renderFeishu
-    // 会让它把配置当成「状态」传进第一个参数，重绘出一团乱码。
-    root.appendChild(feishuConfigForm(
-      cfg, (next) => renderFeishu(s, log, next)));
+    // 指路用灰字（hint）不用警示底（note）：这不是异常，是「家在别处」。
+    // V1.126 的规矩 —— 米黄只留真警示。
+    root.appendChild(el("div", "hint",
+      "凭据（App ID / Secret / 白名单 / 域名）在<b>「设置」页的「通道」组</b>改 —— " +
+      "那里是唯一的写入口。本页只读状态与日志。" +
+      "上面的「最近找过它的人」就是填白名单时该填什么，照着抄过去即可。"));
   } else {
     root.appendChild(el("div", "note",
-      "配置读不出来，所以改不了。下面是状态和日志。"));
+      "配置读不出来（所以「设置」页那边也改不了）。下面是状态和日志。"));
   }
 
   // --- 委派白名单：项目清单 + 授权（设计文档 12.7.1）---
@@ -175,7 +180,7 @@ function renderFeishu(s, log, cfg) {
   // --- 启停 ---
   root.appendChild(el("div", "note",
     "桥接的启动 / 停止 / 重启已移到「后台服务」页签 —— 那里统一管" +
-    "飞书桥接与委派执行器两个进程。本页只留配置与日志。"));
+    "飞书桥接与委派执行器两个进程。本页只读状态与日志（凭据在「设置 → 通道」）。"));
 
   // --- 排查路径：出问题先看哪儿 ---
   root.appendChild(el("div", "hint",

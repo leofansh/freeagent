@@ -14,11 +14,11 @@ from freeagent.web import routes, serialize_week
 from freeagent.web.js_artifact import JS_ARTIFACT
 from freeagent.web.js_boot import JS_BOOT
 from freeagent.web.js_chat import JS_CHAT
+from freeagent.web.js_chat_empty import JS_CHAT_EMPTY
 from freeagent.web.js_nav import JS_NAV
+from freeagent.web.js_nav_groups import JS_NAV_GROUPS
 from freeagent.web.js_onboard import JS_ONBOARD
 from freeagent.web.js_week import JS_WEEK
-from freeagent.web.js_workbench import JS_WORKBENCH
-from freeagent.web.js_workbench_side import JS_WORKBENCH_SIDE
 from freeagent.web.markup import PAGE_MARKUP
 from freeagent.web.page import INDEX_HTML
 
@@ -68,7 +68,9 @@ class TestWeekWeb:
         assert payload["turn_count"] == 3
 
     def test_nav_entry_and_module_in_page(self):
-        assert 'data-view="week"' in PAGE_MARKUP
+        # V1.193 起入口是「回顾」组页的第一段（视图名与 load 分支不变）。
+        assert '"week"' in JS_NAV_GROUPS
+        assert 'data-view="review"' in PAGE_MARKUP
         assert '"week"' in JS_NAV
         assert JS_WEEK in INDEX_HTML
 
@@ -101,10 +103,13 @@ class TestArtifactPortable:
         for ch in ('"/"', '":"', '"*"', '"?"', '"<"', '">"', '"|"'):
             assert ch in body
 
-    def test_workbench_side_copy_export(self):
-        body = _body(JS_WORKBENCH_SIDE, "wbSidePaint")
+    def test_chat_side_copy_export(self):
+        # V1.185：工作台整页删除，答复的复制 / 导出搬到对话右栏。
+        from freeagent.web.js_chat_side import JS_CHAT_SIDE
+
+        body = _body(JS_CHAT_SIDE, "chatSidePaint")
         assert "复制答复" in body and "导出 .md" in body
-        assert "wbCopyText(turn.text)" in body and "wbExportMd(turn.text)" in body
+        assert "chatCopyAnswer(turn.text)" in body and "chatExportAnswer(turn.text)" in body
         # 答复原文走 textContent，不进 innerHTML。
         assert "pre.textContent = turn.text" in body
 
@@ -119,14 +124,21 @@ class TestChatWelcome:
     def test_hero_and_examples_come_from_menu(self):
         body = _body(JS_ONBOARD, "renderChatWelcome")
         assert "你好，我是值守" in body
-        assert "试试这样问" in body
+        # V1.194 起一组变两组：问句那组的标题从「试试这样问」改成
+        # 「想先知道点什么」，下面多一组任务稿（menu.drafts → cw-list）。
+        assert "想先知道点什么" in body and "cw-list" in body
         assert "menu.can_do" in body, "例子要来自服务端能力清单，别硬编码"
         assert "cw-hero" in body and "cw-grid" in body
 
     def test_click_fills_input_without_sending(self):
+        # V1.194 把「设值 + 派发 input」收进共用的 cwFill()（在
+        # renderChatWelcome 之外），所以设值那两句要在整份脚本里查，
+        # 而「首屏只调 cwFill、不调 sendChat」仍在函数体内查。
+        js = JS_ONBOARD  # 导入进来就是脚本本体
+        assert "ta.value = text" in js
+        assert 'new Event("input")' in js
         body = _body(JS_ONBOARD, "renderChatWelcome")
-        assert "ta.value = s" in body
-        assert 'new Event("input")' in body
+        assert "cwFill(" in body
         assert "sendChat" not in body
 
     def test_notice_is_escaped(self):
@@ -135,9 +147,13 @@ class TestChatWelcome:
 
     def test_hooked_into_chat_shell_and_page(self):
         shell = _body(JS_CHAT, "renderChatShell")
-        assert "renderChatWelcome(menu)" in shell
-        assert 'log.classList.add("is-empty")' in shell
+        # V1.192 起空态分两支（欢迎区 / 首屏占位），那一小段搬到了
+        # js_chat_empty 的 renderChatEmpty，所以这里钉的是「壳里调了它」。
+        assert "renderChatEmpty(log, menu)" in shell
+        assert "renderChatWelcome(menu)" in _body(JS_CHAT_EMPTY, "renderChatEmpty")
+        assert 'log.classList.add("is-empty")' in _body(JS_CHAT_EMPTY, "renderChatEmpty")
         assert JS_ONBOARD in INDEX_HTML
+        assert JS_CHAT_EMPTY in INDEX_HTML
 
     def test_first_message_removes_welcome(self):
         """真机点过才发现的坑：只摘 is-empty 的话，欢迎区仍堆在对话上面。"""
@@ -149,10 +165,12 @@ class TestChatWelcome:
 class TestUsageDisplay:
     """用量可见：读不到就说读不到，绝不显示 0。"""
 
-    def test_workbench_paint_shows_readable_and_unreadable(self):
-        body = _body(JS_WORKBENCH, "wbPaint")
-        assert "st.usage" in body
-        assert 'u.state === "ok"' in body and "Token 输入 " in body
+    def test_chat_side_shows_readable_and_unreadable(self):
+        # V1.185：用的仍是同一份 state.usage，只是画的地方换成对话右栏。
+        from freeagent.web.js_chat_side import JS_CHAT_SIDE
+
+        body = _body(JS_CHAT_SIDE, "chatSideEngine")
+        assert "u.state === \"ok\"" in body and "Token 输入 " in body
         assert "Token 读不到：" in body
 
     def test_agent_state_exposes_usage(self):

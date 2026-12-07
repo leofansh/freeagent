@@ -186,7 +186,7 @@ class ChannelReply:
     #: 非空的两个来源（V1.61 起）：**委派建好**（:meth:`Repl._cmd_delegate`，
     #: 文本里让人手打 ``/start <id>``，这张卡就是那句话的按钮版）与
     #: **today 最高优先事务**（:meth:`Repl._cmd_today`，今天排期第一条附
-    #: 开始 / 做完 / 放一放按钮）。第三项 ``state_label`` 是卡上「当前状态」
+    #: 开始做 / 做完啦 / 等会再做按钮）。第三项 ``state_label`` 是卡上「当前状态」
     #: 文案 —— 委派卡是「待办（执行器不会碰它）」，today 卡是事务实际状态。
     task_action: tuple[str, str, str] | None = None
 

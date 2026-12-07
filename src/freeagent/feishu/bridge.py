@@ -33,7 +33,7 @@ import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal
 
 if TYPE_CHECKING:  # 仅类型标注用：运行时不需要 services 层（装配在 main 里做）
     from ..services.pending import PendingService
@@ -52,6 +52,7 @@ from .events import (
     from_sdk_event,
 )
 from .identity import resolve_identity
+from ..help_text import render_help
 from . import brief_pending
 from .sender import (  # noqa: E402
     _approval_card,
@@ -64,6 +65,7 @@ from .sender import (  # noqa: E402
     PLAN_CONFIRM_ACTION,
     SELECT_ACTION,
     send_menu_card,
+    send_help_card,
     send_pairing_card,
     send_task_action_card,
 )
@@ -74,6 +76,16 @@ from .status import (
     record_sender,
     status_path,
 )
+
+def _wants_help_card(text: str) -> bool:
+    """这条输入是不是**纯** ``/help``。
+
+    刻意不认 ``/help xxx``：带参数时那个分支可能还回别的内容，一律换卡
+    会把它吞掉。判断依据是**用户输入**，不是回复文本的形状 —— 按文本形状
+    判就是「把文案当契约」（L5），改一句措辞就静默失效。
+    """
+    return (text or "").strip().lower() == "/help"
+
 
 __all__ = [
     "FeishuBridge",
@@ -539,6 +551,14 @@ class FeishuBridge:
             )
 
         plan = _menu_dispatch(kind)
+        if plan.get("menu"):
+            # 「我能做什么」打字路径：与按钮路径**发同一张卡**
+            # （同一个 _send_capability_card、同一份 plan["menu"]）。
+            problem = _send_capability_card(
+                self.sender, open_id=msg.sender_open_id,
+                chat_id=msg.chat_id, items=plan["menu"],
+            )
+            return problem or ""          # 发不出去才说原因，发出去就不必再回话
         if plan.get("roles"):
             return self._send_role_card(msg)
         text = plan.get("text")
@@ -548,6 +568,83 @@ class FeishuBridge:
             return text
         self._send_entry_menu(msg)
         return ""                            # 卡已说明一切，不必再回文字
+
+    def _route_action_hint(self, msg) -> str | None:
+        """这句话像不像「某条事务做完了 / 开工了」？像就发一张**确认卡**。
+
+        返回值口径同 :meth:`_route_menu`：``None`` 不拦、空串已处理不发言、
+        非空是要回出去的话。
+
+        ## 为什么只发卡、不直接执行
+
+        一句话里的动词与「哪条事务」都不是确凿的。这一层做的是**识别 +
+        摆按钮**：点一下才生效，而按钮走的仍是 ``_run_card_command`` 那条
+        老白名单。少写一步「直接改」，就少一类「一句话改错了数据」。
+
+        ## 三道闸门必须在发卡之前
+
+        这条路径与 :meth:`_route_menu` 一样绕过了 ``channel.handle``，而
+        白名单与去重都住在那里。少一道的后果很具体：群里任何人对 bot 说一句
+        「周报做完了」，bot 就弹一张卡 —— 那正是白名单要挡的泄露面。
+
+        ## 认不出就原样放行
+
+        ``match_open_task`` 返回 ``None``（没匹配 / 两条一样像 / 库读不到）
+        时**一个字都不发**，交回正常流程：这句话多半就是想新建一条事务。
+        「漏判」只是没被特殊处理，「错判」才是改错数据 —— 代价不对称。
+        """
+        if msg.unsupported_type:
+            return None
+        text = (msg.text or "").strip()
+        if not text:
+            return None
+        hit = action_hint(text)
+        if hit is None:
+            return None
+
+        if not self.channel.is_allowed(msg.sender_ids):
+            log.info(
+                "发送者不在白名单，动作提示不发：%s",
+                self.channel.allowlist_mismatch(msg.sender_ids),
+            )
+            return None
+        key = msg.dedup_key
+        if key and self.channel.dedup.is_duplicate(key):
+            return ""                        # 已处理过，静默
+
+        target = match_open_task(text)
+        if target is not None:
+            task_id, title, state = target
+            try:
+                send_task_action_card(
+                    self.sender,
+                    open_id=msg.sender_open_id,
+                    title=title,
+                    task_id=task_id,
+                    chat_id=msg.chat_id,
+                    state=state,
+                    prompt=f"你说的是这条吗？（「{hit[1]}」）",
+                )
+            except Exception:  # noqa: BLE001 - 发卡失败要能退回正常流程
+                log.warning("【动作提示】发确认卡失败，交回正常流程", exc_info=True)
+                return None
+            log.info("【动作提示】已发确认卡：task=%s 命中=%r",
+                     task_id[:8], hit[1])
+            return ""                        # 卡已说明一切，不必再回文字
+
+        # 分不出是哪一条（并列最像 / 一条都不像）：**把候选摆出来让人点**。
+        # 这正是「命令改成选择」那一半 —— 用户说了动作、没说对象，该点不该猜。
+        picks = pick_task_candidates(text)
+        if not picks:
+            return None                      # 库里没有未结束事务：多半想新建
+        problem = _send_task_pick_card(
+            self.sender, open_id=msg.sender_open_id, chat_id=msg.chat_id,
+            items=picks, said=hit[1],
+        )
+        if problem is not None:
+            return None                      # 发不出去 → 交回正常流程，别吞话
+        log.info("【动作提示】已发选择卡：%d 条候选（命中=%r）", len(picks), hit[1])
+        return ""
 
     def _route_brief(self, msg) -> str | None:
         """这句话是不是「待填简报」的正文（第 5 步）。``None`` = 不拦。
@@ -873,6 +970,20 @@ class FeishuBridge:
                     log.exception("回捕获提示失败（chat=%s）", msg.chat_id)
             return
 
+        # 再问：这句话是不是在报告某条事务的状态（「周报做完了」）。
+        #
+        # **必须在 channel.handle 之前**：那句话会被意图分类当成「新建一条
+        # 事务」——于是库里多出一条叫「周报做完了」的待办，而用户以为它被
+        # 标成完成了。这一层只做识别 + 摆按钮，点一下才改状态。
+        hint = self._route_action_hint(msg)
+        if hint is not None:
+            if hint:
+                try:
+                    self.sender.send_text(msg.chat_id, hint)
+                except Exception:  # noqa: BLE001 - 回复失败不得拖垮处理
+                    log.exception("回动作提示失败（chat=%s）", msg.chat_id)
+            return
+
         reply = self.channel.handle(
             msg.chat_id, msg.sender_ids, msg.text,
             event_id=key or None,
@@ -1019,6 +1130,41 @@ class FeishuBridge:
                          len(reply.choices))
             except Exception:  # noqa: BLE001 - 发卡失败不该让消息变没反应
                 log.warning("发选项卡失败，回退成纯文本", exc_info=True)
+        # **``/help`` 发卡**（V1.206）：50 多条命令原先是**一整段文本**，
+        # 飞书虽然会自动折成「展开」，但那份清单只能从头读到尾 ——
+        # 而命令本来就分成 8 组，天然该是 8 个折叠面板。
+        #
+        # 只认**纯 ``/help``**：带参数或夹在别的话里的仍旧走文本。
+        # 理由是这里的判据只能看输入串，而「顺口问一句」被一张大卡盖住
+        # 比「多读两屏」糟得多（L5：文案不是契约，所以按用户输入判，
+        # 不按回复文本的形状判）。
+        if _wants_help_card(msg.text):
+            try:
+                send_help_card(
+                    self.sender,
+                    open_id=msg.sender_open_id,
+                    chat_id=msg.chat_id,
+                )
+                # Plan 模式下 ``/help`` 前面还有一句「当前：Plan 模式……」，
+                # 卡片里没有它 —— 丢了就等于没说，所以单独补一句。
+                #
+                # ⚠️ 判「有没有前缀」只能用**结尾匹配**，不能用 ``str.replace``：
+                # 真机踩过 —— ``reply.text`` 与 ``render_help()`` 首尾空白不同，
+                # ``replace`` 匹配不上，``prefix`` 就成了整份命令表，
+                # 于是「卡片 + 全文」各发一条，同一句说两遍。
+                body = reply.text.strip()
+                full = render_help().strip()
+                if body != full and not body.endswith(full):
+                    # 拼法变了（``_cmd_help`` 改了写法）。不猜：抛出去让外层
+                    # 回退成纯文本 —— 宁可这次不发卡，也不许发错或发两遍。
+                    raise ValueError("帮助正文的前缀无法识别，回退成纯文本")
+                prefix = body[: len(body) - len(full)].strip()
+                if prefix:
+                    self.sender.send_text(msg.chat_id, prefix)
+                log.info("已发帮助卡：chat=%s", msg.chat_id)
+                return
+            except Exception:  # noqa: BLE001 - 发卡失败必须回退，不能没反应
+                log.warning("发帮助卡失败，回退成纯文本", exc_info=True)
         self.sender.send_text(msg.chat_id, reply.text)
 
     def _maybe_send_pairing_card(self, msg: IncomingMessage) -> None:
@@ -1505,6 +1651,45 @@ def lock_port_from_env() -> int:
 # --------------------------------------------------------------------------- #
 # 装配
 # --------------------------------------------------------------------------- #
+def bootstrap_principals(app: Any, allowed_users: Iterable[str]) -> tuple[str, ...]:
+    """把白名单里的每张脸登记成「一个人」，返回**新建**的 user id。
+
+    ## 为什么建人只发生在启动这一处
+
+    白名单里的 open_id 是**人写进配置的、确定的值** —— 拼错在启动时就能看出来，
+    所以「这张脸从今天起是一个新的人」这个断言有依据可写进 ``evidence``。
+    消息处理路径**不建人**：那里拿到的标识可能来自任意输入，
+    「不认识就建」会让每拼错一次都静默多出一个查不到的人。
+
+    ## 为什么在启动时做，而不是第一次收到消息时
+
+    启动时做，表里的数据来自配置、可复现；等第一条消息再做，表里有什么就
+    取决于「谁先来打招呼」—— 同一份配置重装之后长出不同的表。而且启动时
+    出错会当场抛（配置坏了就起不来），不会静默跑出半截状态。
+
+    ## 已存在的不动
+
+    ``PrincipalService.ensure`` 幂等：同一个人重启多少次也只有一行。
+    这个方法因此**不用记「上次建到哪」** —— 那会变成第二个真源。
+    """
+
+    created: list[str] = []
+    for raw in allowed_users:
+        alias = (raw or "").strip()
+        if not alias:
+            continue
+        # 裸 open_id 补上通道前缀；已经带前缀的原样交给 split_alias 校验
+        # （未知前缀在那里报错，不在这里猜）。
+        if ":" not in alias:
+            alias = f"feishu:{alias}"
+        user, is_new = app.principal.ensure(
+            alias, evidence="飞书白名单（config.allowed_users）"
+        )
+        if is_new:
+            created.append(user.id)
+    return tuple(created)
+
+
 def _build_handler(bridge: FeishuBridge) -> Any:
     """注册消息回调。**这里才 import SDK**，所以不装也不影响其它模块。"""
     import lark_oapi as lark
@@ -1629,6 +1814,23 @@ def _card_action(data: Any = None) -> dict[str, Any]:
         operator = event.get("operator") or {}
         who = operator.get("open_id") or operator.get("user_id") or "unknown"
         event_id = (payload.get("header") or {}).get("event_id")
+
+        # **一次点击必须留下痕迹**（V1.213）。
+        #
+        # 真机实证：卡上点一下，事务状态确实从 ``inbox`` 变成 ``done``（库时间
+        # 戳与收到的帧差 9 毫秒），而 ``feishu.log`` 里**一行业务日志都没有**
+        # —— 只有 websocket 的二进制 DEBUG 帧。于是「点了没反应」这种最难查的
+        # 症状，在日志里分不出是「**事件没到**」还是「**到了没执行**」——
+        # 这两件事的排查方向完全相反（前者是客户端/权限，后者是代码）。
+        #
+        # 写在 ``_card_action`` 这一处、分派之前：卡片有七八种，各分支各写一遍
+        # 就是七八个写入口，而「收到点击」本来只该有一个事实（L3）。
+        if value:
+            log.info(
+                "【卡片点击】收到 action=%r choice=%r cmd=%r id=%r who=%s event_id=%s",
+                value.get("action"), value.get("choice"), value.get("cmd"),
+                value.get("id"), who, event_id,
+            )
 
         # **只读选项**：不需要审批凭据，点了就跑那个视图并回话。
         #
@@ -1855,6 +2057,175 @@ _card_channel: Any = None
 _card_sender: Any = None
 
 
+# ── 自然语言 → 状态动作的识别（V1.209）────────────────────────────────── #
+#
+# 用户不该为了「周报做完了」去记 ``/done <id>``。但**一句话里的动词不是确凿
+# 证据**：「帮我把它弄完」是请求、「周报做完了吗」是提问，只有陈述句才该被接；
+# 更关键的是「哪一条」。所以这一层只做两件事：认出动作、找出**唯一**像的那条，
+# 然后**发一张确认卡让人点**。点之前一个字都不改 —— 与审批链同一把尺子。
+#
+# 为什么不做成「自动改状态」：错判一条状态迁移改的是用户的真实数据，而漏判
+# 只是「这句话没被特殊处理」（照常走建事务 / 问答）。**错判的代价远大于漏判**。
+
+#: 动作词表：命令 → 会被认成「这句在说这件事」的说法。
+#: 只收**陈述句**里的说法（「做完了」），不收祈使句（「帮我做完」）—— 后者
+#: 由 :data:`ACTION_HINT_REFUSALS` 整句排除，两组配合才成立。
+ACTION_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("/done", ("做完了", "弄完了", "搞定了", "完成了", "已经做完")),
+    ("/start", ("开始做", "开工了", "开始弄", "动手了")),
+    ("/pause", ("放一放", "等会再做", "晚点再做", "先缓缓")),
+)
+
+#: 出现这些词就整句不接：请求 / 提问 / 命令 / 转述别人。
+ACTION_HINT_REFUSALS: tuple[str, ...] = (
+    "帮我", "请", "要不要", "能不能", "可以帮", "提醒我", "怎么", "吗", "？", "?",
+)
+
+#: 一句话最多多长才可能是「报告一条事务的状态」。再长就该走正常理解。
+ACTION_HINT_MAX_CHARS = 40
+
+#: 标题与整句的**最长公共连续片段**至少要这么长才算「像同一条」。
+#: 定 2 是因为中文标题里两字词（周报 / 报价 / 门锁）已经是明确指称；
+#: 定 3 会把「周报」这种最常见的说法漏掉。
+ACTION_HINT_MIN_RUN = 2
+
+
+def action_hint(text: str) -> tuple[str, str] | None:
+    """认出这句话在说「对某条事务做了什么」。``None`` = 不认。
+
+    返回 ``(命令, 命中词)``。命中词只用于日志与卡面措辞，不参与执行。
+
+    纯函数（不读库、不碰网络），所以可以单独测边界：祈使句、问句、命令、
+    超长散文都必须原样返回 ``None``。
+    """
+    body = (text or "").strip()
+    if not body or body.startswith("/"):
+        return None
+    if len(body) > ACTION_HINT_MAX_CHARS:
+        return None
+    if any(w in body for w in ACTION_HINT_REFUSALS):
+        return None
+    for cmd, words in ACTION_HINTS:
+        for word in words:
+            if word in body:
+                return cmd, word
+    return None
+
+
+def _longest_common_run(a: str, b: str) -> int:
+    """两个字符串的最长公共**连续**片段长度（滚动数组，O(len(a)×len(b))）。"""
+    if not a or not b:
+        return 0
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for ca in a:
+        cur = [0] * (len(b) + 1)
+        for j, cb in enumerate(b, start=1):
+            if ca == cb:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
+def match_open_task(text: str) -> tuple[str, str, str] | None:
+    """在**未结束**事务里找唯一最像的一条。找不到、或分不出胜负都返回 ``None``。
+
+    分不出胜负就**不发卡**：两条事务一样像的时候，发哪一条都是猜，而猜错会
+    改错数据。这时候退回正常流程（这句话多半是想新建一条）反而更诚实。
+    """
+    if _card_conn is None:
+        return None
+    from ..storage.repos import TaskRepo
+
+    try:
+        tasks = TaskRepo(_card_conn).list_open()
+    except Exception:  # noqa: BLE001 - 读不到就按「认不出」处理
+        log.exception("【动作提示】读未结束事务失败")
+        return None
+
+    scored: list[tuple[int, Any]] = []
+    for task in tasks:
+        run = _longest_common_run(task.title, text)
+        if run >= ACTION_HINT_MIN_RUN:
+            scored.append((run, task))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        log.info("【动作提示】两条事务一样像（run=%d），不猜", scored[0][0])
+        return None
+    top = scored[0][1]
+    return top.id, top.title, top.state.label
+
+
+#: 选择卡上最多摆几条。再多就变成一张清单 —— 选择卡是「让你点」，不是「让你读」。
+ACTION_PICK_LIMIT = 8
+
+
+def pick_task_candidates(text: str) -> list[tuple[str, str, str]]:
+    """这句可能在说的那几条事务：``(id, 标题, 状态文案)``，最多 ``ACTION_PICK_LIMIT`` 条。
+
+    两种情形合并成一个函数，因为**下一步动作是同一个**（发选择卡让人点）：
+
+    - 有明确最像的几条 → 只给**并列最像**的那几条（他就是那几条之一准备好）；
+    - 一条都不像 → 给**全部未结束**的事务（他说了「做完了」却没说哪条，
+      这时该让他点，而不是替他猜一条）。
+
+    未结束事务为空 → 返回 ``[]``，调用方据此不拦（那句话多半是要新建）。
+    """
+    if _card_conn is None:
+        return []
+    from ..storage.repos import TaskRepo
+
+    try:
+        tasks = TaskRepo(_card_conn).list_open()
+    except Exception:  # noqa: BLE001 - 读不到就当没有候选
+        log.exception("【动作提示】读未结束事务失败")
+        return []
+    if not tasks:
+        return []
+
+    scored = [(run, t) for t in tasks
+              for run in (_longest_common_run(t.title, text),)
+              if run >= ACTION_HINT_MIN_RUN]
+    if scored:
+        best = max(run for run, _ in scored)
+        picked = [t for run, t in scored if run == best]
+    else:
+        picked = list(tasks)
+    return [(t.id, t.title, t.state.label) for t in picked[:ACTION_PICK_LIMIT]]
+
+
+def _send_task_pick_card(
+    sender: Any, *, open_id: str, chat_id: str,
+    items: list[tuple[str, str, str]], said: str,
+) -> str | None:
+    """「哪一条？」—— 把候选事务摆成按钮。``None`` = 已发出。
+
+    按钮 value 只带 ``task:<id>``，由 :func:`_run_menu` 接住再出动作卡。
+    **选完不执行任何东西**：点一条只是「你说的可能是这条」，出卡后还要再点
+    一次状态按钮。两次点击看着多，但第一下错了不花任何代价。
+    """
+    if sender is None:
+        return "没连上通道，暂时发不了卡，稍后再试。"
+    try:
+        send_menu_card(
+            sender,
+            open_id=open_id,
+            subject="哪一条？",
+            items=[(title[:24], f"task:{task_id}")
+                   for task_id, title, _state in items],
+            note=f"你说的是「{said}」—— 点一条，再选要做什么。",
+            chat_id=chat_id,
+        )
+    except Exception:  # noqa: BLE001 - 发卡失败要能退回正常流程
+        log.warning("【动作提示】发选择卡失败", exc_info=True)
+        return "没能把候选事务发到聊天里，稍后再试。"
+    return None
+
+
 def _role_names() -> list[str]:
     """当前角色名（不含已合并的）。**读不到就返回空，不猜。**"""
     if _card_conn is None:
@@ -1871,7 +2242,7 @@ def _role_names() -> list[str]:
 def _menu_entries() -> list[tuple[str, str]]:
     """入口菜单项。
 
-    **刻意只 5 项。**选项越多越没人选**（选择过载），而这五项覆盖了
+    **刻意只 4 项。**选项越多越没人选**（选择过载），而这四项覆盖了
     「我现在到底想干什么」的全部常见答案。每加一项都要问一句
     「真的会有人点它吗」。
     """
@@ -1881,6 +2252,53 @@ def _menu_entries() -> list[tuple[str, str]]:
         ("今天该做什么", "today"),
         ("我能做什么", "help"),
     ]
+
+
+#: 「我能做什么」那张卡的动作项：(按钮文案, 回传 choice)。
+#:
+#: 比入口卡多几项，因为这一次是**用户主动问「你会什么」**——他愿意多看，
+#: 而入口卡是打断他、要他现在就选一件，所以必须克制。
+#:
+#: 每一项都必须落在 :func:`_menu_dispatch` 表里，且**全部是只读视图**：
+#: 点一下出结果，不写库、不问审批。带副作用的能力（建事务、改状态）
+#: 不放进这张卡 —— 「我能做什么」是看能力清单，不是授权执行。
+CAPABILITY_ITEMS: tuple[tuple[str, str], ...] = (
+    ("今天该做什么", "today"),
+    ("全部事务", "all"),
+    ("该催的", "nudge"),
+    ("本周回顾", "week"),
+    ("我有哪些角色", "roles"),
+    ("让它改代码", "oc_select"),
+)
+
+
+def _send_capability_card(
+    sender: Any, *, open_id: str, chat_id: str,
+    items: list[tuple[str, str]] | None = None,
+) -> str | None:
+    """把能力卡发进聊天窗口。``None`` = 已发出；否则是发不出去的原因。
+
+    返回值形状与 :func:`_send_role_card_via` 一致，好让两条调用路径
+    （按钮 / 打字）用同一段收尾逻辑。
+
+    ``items`` 由 :func:`_menu_dispatch` 下发 —— 那张表是唯一真源，
+    这里不另存一份清单。
+    """
+    if sender is None:
+        return "没连上通道，暂时发不了卡，稍后再试。"
+    try:
+        send_menu_card(
+            sender,
+            open_id=open_id,
+            subject="我能做什么",
+            items=list(items if items is not None else CAPABILITY_ITEMS),
+            note="点一个就行，任何一张都不改数据。",
+            chat_id=chat_id,
+        )
+    except Exception:  # noqa: BLE001 - 发卡失败不该让消息变成没反应
+        log.warning("【菜单】发能力卡失败", exc_info=True)
+        return "没能把能力清单发到聊天里，稍后再试。"
+    return None
 
 
 def _run_menu(value: dict[str, Any], *, who: str) -> dict[str, Any]:
@@ -1925,6 +2343,50 @@ def _run_menu(value: dict[str, Any], *, who: str) -> dict[str, Any]:
             return _no_card_change("选项不完整，未处理")
         return _run_view_choice({"view": f"/role {name}", "chat": chat_id}, who=who)
 
+    if choice.startswith("task:"):
+        # 选择卡上点了一条 → 出它的**动作卡**（还是什么都不执行）。
+        #
+        # 与 ``role:`` 同族：前缀表示「选了一个**对象**」，不是「选了要做
+        # 什么」。所以这里不能直接把状态改了 —— 用户在第一张卡上只回答了
+        # 「哪条」，没回答「做什么」。
+        task_id = choice[len("task:"):].strip()
+        if not task_id or _card_conn is None:
+            return _no_card_change("选项不完整，未处理")
+        from ..storage.repos import TaskRepo
+
+        try:
+            picked_task = TaskRepo(_card_conn).find(task_id)
+        except Exception:  # noqa: BLE001 - 读库出错不该掀翻回调
+            log.exception("【菜单】读事务失败（id=%r）", task_id)
+            return _no_card_change("读不到那条事务")
+        if picked_task is None:
+            return _no_card_change("这条事务已不在了")
+        try:
+            send_task_action_card(
+                _card_sender,
+                open_id=who,
+                title=picked_task.title,
+                task_id=picked_task.id,
+                chat_id=chat_id,
+                state=picked_task.state.label,
+                prompt="要对这条做什么？",
+            )
+        except Exception:  # noqa: BLE001 - 发不出去要说出来，不许静默
+            log.warning("【菜单】发动作卡失败（id=%r）", task_id, exc_info=True)
+            return _card_action_response(
+                _decided_card("没发出去", "**没能把动作卡发到聊天里**，请直接发消息。",
+                              granted=False),
+                "error", "没发出去",
+            )
+        # 选完这一下**不改状态**，所以只能在日志里留一句「选了哪条」——
+        # 否则事后看库里一片安静，会误判成「他根本没点」。
+        log.info("【菜单】选了事务（id=%r who=%s）→ 已出它的动作卡", task_id, who)
+        return _card_action_response(
+            _decided_card("已打开", "**这条的动作在下面**，点一个就行。",
+                          granted=True),
+            "success", "已打开",
+        )
+
     if choice == "oc_select":
         # 发第一段卡。**成功就一个字都不再说** —— 新卡就在下面，
         # 再补一句「点一下就行」既教用户操作、又指向他已经在看的那张卡。
@@ -1947,6 +2409,23 @@ def _run_menu(value: dict[str, Any], *, who: str) -> dict[str, Any]:
     plan = _menu_dispatch(choice)
     if not plan:
         return _no_card_change(f"未知的菜单项：{choice[:20]}")
+
+    if plan.get("menu"):
+        # 「我能做什么」：发一张按钮卡，**不再给一屏命令**。
+        # 发出去就一个字都不再说 —— 新卡就在下面。
+        problem = _send_capability_card(
+            _card_sender, open_id=who, chat_id=chat_id, items=plan["menu"],
+        )
+        if problem is None:
+            return _card_action_response(
+                _decided_card("已打开", "**能力清单在下面**，点一个就行。",
+                              granted=True),
+                "success", "已打开",
+            )
+        return _card_action_response(
+            _decided_card("没发出去", f"**{problem}**", granted=False),
+            "error", "没发出去",
+        )
 
     if plan.get("roles"):
         # 发角色卡需要 sender，而这里只有模块级的 ``_card_sender``。
@@ -1997,36 +2476,6 @@ def _run_menu(value: dict[str, Any], *, who: str) -> dict[str, Any]:
         _decided_card("已打开", "**已发在上面**，照着做就行。", granted=True),
         "success", "已打开",
     )
-
-
-def _menu_help_text() -> str:
-    """「我能做什么」。**给命令本身，不教命令。**
-
-    规范性约束（设计文档 12.1.3）：菜单项**不许以「发 /xxx ……」结束**——
-    菜单存在的意义是「识别优于回忆」，回一句命令让用户自己去打，等于把菜单
-    刚省掉的那一步又塞回去。
-
-    所以下面每一行都是**可以直接照着发的那句话**，不是说明书。
-    """
-    return (
-        "常用操作（**照着发就行**）：\n"
-        "· 今天该做什么 → 发 `/today`\n"
-        "· 记一件事 → 发 `/new <角色> | <描述>`\n"
-        "· 有哪些角色 → 点上面「我有哪些角色」那张卡里的角色名\n"
-        "· 交给它改代码 → 点「让它改代码」，选项目/模型后说清要做的事\n"
-        "\n完整命令表发 `/help`。"
-    )
-
-
-def _menu_today_text() -> str:
-    """「今天该做什么」。
-
-    刻意**不**在这里直接调视图渲染：那份渲染属于 :class:`ChannelService`，
-    而 12.1.1 规定同一能力只能有一份实现。这里转成 `/today` 再走
-    :func:`_run_view_choice`，于是菜单与「直接打 /today」的输出**逐字一致**——
-    分叉的表现极隐蔽（设计文档 12.1.1 记录过一次真实分叉）。
-    """
-    return "__VIEW__/today"
 
 
 def _send_role_card_via(*, open_id: str, chat_id: str, sender=None) -> str | None:
@@ -2096,17 +2545,29 @@ def _menu_dispatch(choice: str) -> dict[str, Any]:
     因为各自的测试只覆盖自己那条路。这正是 12.1.1「入口不得自建第二份判流
     逻辑」要防的东西。
 
-    形态只有两种，因为它们对应两件本质不同的事：
+    形态只有三种，因为它们对应三件本质不同的事：
 
     - ``{"view": ...}`` —— 有现成只读渲染，走 :func:`_run_view_choice`。
       菜单只是把它送进去，于是输出与「直接打那条命令」逐字一致。
-    - ``{"text": ...}`` —— 没有现成渲染，只能给文字。**但必须直接给结果**，
-      不许教用户去打字。
+    - ``{"roles": True}`` / ``{"oc": True}`` —— 需要在发卡时现查数据的
+      按钮卡，各自有既有实现。
+    - ``{"menu": ...}`` —— **发一张按钮卡**，项就是括号里那份清单。
+      ``help`` 走这一支：原来它返回 ``{"text": _menu_help_text()}``，
+      也就是「照着一行行打命令」—— 那正是 V1.207 要拆掉的东西。
     """
     if choice == "today":
         return {"view": "/today"}
+    if choice == "all":
+        return {"view": "/all"}
+    if choice == "nudge":
+        return {"view": "/nudge"}
+    if choice == "week":
+        return {"view": "/week"}
     if choice == "help":
-        return {"text": _menu_help_text()}
+        # 「我能做什么」**不再给命令**，改为给一张能点的能力卡。
+        # 命令表仍然存在（``/help``），但退回「进阶」：只有明确要看命令的人
+        # 才会去要它。认得「我能做什么」这句话的人，要的是按钮。
+        return {"menu": list(CAPABILITY_ITEMS)}
     if choice == "roles":
         # 角色**列表**没有现成视图（/roles 的渲染在 ChannelService 里），
         # 所以给按钮而不是文字：点角色名 → /role <名字> → 走只读视图。
@@ -2731,6 +3192,11 @@ def _run_card_command(value: dict[str, Any], *, who: str) -> dict[str, Any]:
         log.warning("【动作卡】回话失败（chat=%s）", chat_id, exc_info=True)
 
     heading = f"已{cmd.lstrip('/')}"
+    # 「收到」那行只证明**事件到了**；**执行结果**要有自己的一行。
+    # 少了它，仍然有一种查不出来的症状：「点了、事件也到了、但什么也没做」。
+    # 这一行与上面几条「被拒 / 失败」凑成完整的三态：执行了 / 被拒 / 出错。
+    log.info("【动作卡】已执行（cmd=%r id=%r who=%s）→ %s",
+             cmd, task_id, who, reply.text[:40])
     return _card_action_response(
         _decided_card(heading, f"**{reply.text}**", granted=True),
         "success", heading,
@@ -3045,6 +3511,13 @@ def main(argv: list[str] | None = None) -> int:
         global _card_channel, _card_sender
         _card_channel = ChannelService(app, allowed_senders=config.allowed_users)
         _card_sender = sender
+
+        # 身份（V1.218）：白名单里每张脸登记成一个人。放在这、放在任何消息
+        # 之前 —— 表要先于消息存在，否则第一条消息到达时「谁在说话」无从查。
+        # 失败就抛（配置里的标识不合法 = 配置错），不带着半截身份继续跑。
+        new_users = bootstrap_principals(app, config.allowed_users)
+        if new_users:
+            log.info("白名单登记了 %d 个新的人", len(new_users))
 
         # 状态文件跟着 ``--db`` 走：改了库的位置，去重记录和身份缓存也跟着走，
         # 不会「换了一套数据却还记着旧的事件 id」。

@@ -1,4 +1,4 @@
-"""工作台的状态与「答卡 / 停止」端点（设计文档 21.4 / V1.114）。
+"""引擎状态与「答卡 / 停止」端点（设计文档 21.4 / V1.114）：对话页右栏与等待条共用。
 
 ## 为什么单独一个模块
 
@@ -18,11 +18,12 @@ from typing import Any, Callable
 
 from ..app import App
 from ..domain import FreeAgentError
-from ..services import agent_turn, engine_host
+from ..services import agent_turn, engine_host, oc_selection as oc_sel
 from . import endpoints_agent_workspace as workspace
 from . import endpoints_agent_intake
 from . import endpoints_reveal
 from . import endpoints_agent_sessions as sessions
+from .endpoints_feishu import state_home_for
 
 __all__ = ["agent_state", "agent_turn_get", "agent_turns_list", "agent_decide",
            "agent_stop", "agent_post", "engine_dict", "turn_dict"]
@@ -38,13 +39,11 @@ def _host(app: App) -> Any:
 def _turns(app: App) -> Any:
     with app.lock:
         if app.agent_turns is None:
-            # 这里**不**调 ``_host(app)``：那会在同一把锁上再取一次，
-            # 而 ``App.lock`` 只是「现在是 RLock」这个偶然事实在兜底。
+            # 这里**不**调 ``_host(app)``：同一把锁再取一次只靠 RLock 这个偶然事实兜底。
             # 能在锁里顺手做掉的事，就别指望上层锁可重入。
             if app.engine is None:
                 app.engine = engine_host.EngineHost()
-            # ``repo`` 是「历史能回访」的那一半（V1.115）：有了它，一轮在
-            # 结束时会落库、重启后还能点开；没有它（老装配 / 测试替身）
+            # ``repo`` 是「历史能回访」的那一半（V1.115）：没有它（老装配 / 测试替身）
             # 就退回 V1.114 的纯内存行为，**不装作有历史**。
             app.agent_turns = agent_turn.AgentTurnService(
                 app.engine, repo=getattr(app, "turn_repo", None),
@@ -78,8 +77,7 @@ def turn_dict(view: agent_turn.TurnView | None) -> dict[str, Any] | None:
         # 这一轮带了什么背景（V1.115），否则「它怎么没看见我刚记的承诺」没答案。
         "context_note": view.context_note,
         "tools": list(view.tools),
-        # 逐步清单（V1.115）：``name`` / ``target`` / ``status`` 三样够了 ——
-        # 多给的字段界面用不上，反而会让「这一格该谁来算」变成两处。
+        # 逐步清单（V1.115）：三样够了 —— 多给字段会让「这一格谁来算」变成两处。
         "steps": [
             {"name": s.name, "target": s.target, "status": s.status}
             for s in view.steps
@@ -98,8 +96,7 @@ def turn_dict(view: agent_turn.TurnView | None) -> dict[str, Any] | None:
         "mode": view.mode,
         "started_at": view.started_at,
         "elapsed": view.elapsed,
-        # 授权卡与提问卡**不同形**：前者两个按钮，后者要一个输入框。
-        # 合成一个字段、让前端猜，会养出「点允许但没答案」的空答复。
+        # 授权卡与提问卡**不同形**：草率合成一个字段会养出「点允许但没答案」。
         "ask": None if view.ask is None else {
             "request_id": view.ask.request_id,
             "kind": view.ask.kind,
@@ -113,14 +110,14 @@ def agent_state(app: App) -> dict[str, Any]:
     """``GET /api/agent/state`` —— 引擎状态 + 最近一轮 + 上次的选择。"""
     prefs = workspace.load_prefs(app)
     projects = workspace.agent_projects(app)
+    # 模型 / 工作模式 / 推理档的真源是 oc_selection.json（V1.184）：飞书、委派
+    # 总览、执行器、对话页派活都读这一份。两套存储曾让界面显示 Hy4、实际跑成 Pickle。
+    sel = oc_sel.load_selection(state_home_for(app))
     return {
         "kind": "agent_state",
         "engine": engine_dict(_host(app).state()),
-        # 用量是轮询接口上的附加信息：读不到也只回 unreadable + 原因，
-        # 不让状态页整体失败（host.usage() 内部已 fail-closed + TTL 缓存）。
+        # 用量 / 账（V1.135）：读不到回 unreadable + 原因，不落成「没改」。
         "usage": _host(app).usage(),
-        # 改动账同理（V1.135）：工作台「变更」视图的数据源，走 engine_ledger
-        # 的会话消息接口；读不到回 unreadable + 原因，不落成「没改」。
         "ledger": _host(app).ledger(),
         "turn": turn_dict(_turns(app).latest()),
         "projects": projects["projects"],
@@ -128,9 +125,9 @@ def agent_state(app: App) -> dict[str, Any]:
         "prefs": {
             "directory": prefs.get("directory", ""),
             "project_id": prefs.get("project_id", ""),
-            "model": prefs.get("model", ""),
-            "agent": prefs.get("agent", ""),
-            "variant": prefs.get("variant", ""),
+            "model": sel.model,
+            "agent": sel.agent,
+            "variant": sel.variant,
             "mode": prefs.get("mode", engine_host.ENGINE_ASK),
         },
         "modes": [
@@ -209,15 +206,18 @@ def agent_stop(app: App, body: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "agent_stop", "id": turn_id}
 
 
-#: ``POST /api/agent/<动作>`` 的派发表。做成表而不是三段 if：动作会继续加
-#: （将来还要「接着上一句说」），而 ``routes_write.py`` 已经贴着行数上限。
+#: ``POST /api/agent/<动作>`` 的派发表：做成表而不是三段 if —— 动作还会加，
+#: 而 ``routes_write.py`` 已贴着行数上限。
 def _prefs_save(app: App, body: dict[str, Any]) -> dict[str, Any]:
     """输入框下方那排选择器写偏好（V1.156）：只认白名单键，不接收任意字段。
 
-    V1.174：先 load 再合并 —— 下拉 onchange 只传一个键，而 save_prefs 全量覆盖写，
-    不合并就会冲掉选中项目的 directory / project_id（「选了项目却说没选工作目录」）。
+    V1.174：先 load 再合并 —— 只传一个键，而 save_prefs 全量覆盖写，不合并就会
+    冲掉选中项目的 directory / project_id（「选了项目却说没选工作目录」）。
+    V1.184：model / agent / variant **不在这里** —— 唯一写入口是
+    ``POST /api/oc/selection``（飞书、执行器、对话页读同一份选择文件）；
+    两套存储曾让对话页显示 Hy4、实际按引擎默认跑成 Big Pickle。
     """
-    keys = ("directory", "project_id", "model", "agent", "variant", "mode", "session_id")
+    keys = ("directory", "project_id", "mode", "session_id")
     prefs = workspace.load_prefs(app)
     prefs.update({k: str(body[k]) for k in keys if k in body})
     workspace.save_prefs(app, prefs)

@@ -4,21 +4,19 @@
 
 这个模块的 docstring 一直写着「只读 / 写**刻意拆成两条**」，而实际上两个
 方向挤在同一个文件里——**说了没做**。写侧搬去了
-:mod:`.endpoints_oc_selection_write`（改选择、改清单）与
-:mod:`.endpoints_oc_dispatch`（建委派事务）。
+:mod:`.endpoints_oc_selection_write`（改选择、改清单）。
 
-分三条而不是两条，是因为第三件事**根本不是「改选择」**：
-:func:`~.endpoints_oc_dispatch.oc_dispatch` 建的是一条**事务**，
-落的是 ``tasks`` 表。把它塞进 ``oc_selection_write`` 会让模块名与内容
-不符——而模块名不符的代价是后来的人以为改选择会连带建事务。
+（V1.186 之前还有第三条：:mod:`.endpoints_oc_dispatch` 建委派事务。委派总览
+页整页删除、那条「建事务 → 执行器」的界面入口随之下线，端点一并删了 ——
+它建的只是 ``tasks`` 表里的一行，而真实在跑的一直是对话页那条引擎链。）
 
 **为什么要拆**：``tests/test_web.py::TestWebPackageStaysSmall`` 守着
 web 包每个文件 ≤ 250 行。那条守卫的意义正是逼这种职责分流，
 所以「超了就拆」不是绕过它，是照它行事。
 
-## 为什么这个页签与飞书共用一份选项
+## 为什么对话页与飞书共用一份选项
 
-委派总览页要的东西和飞书那四张卡**完全一样**，所以它必须走
+对话页输入栏与飞书那四张卡要的东西**完全一样**，所以它必须走
 :mod:`freeagent.services.oc_discovery` —— 那是两个前端共用的发现层。
 如果 Web 自己查一遍 OpenCode，就会变成两套实现，而它们的症状是
 「Web 上选得到、飞书里选不到」，且没人知道该信哪个。

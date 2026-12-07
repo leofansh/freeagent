@@ -87,15 +87,19 @@ class TestPrefsSaveEndpoint:
         save_prefs 是全量覆盖写；_prefs_save 若只写 body 出现的键，动一下模型/
         授权档就会把 directory 抹掉 —— 于是「明明选了项目却提示还没选工作目录」。
         这里先记下选中态，再单字段保存，钉住它仍在。
+
+        V1.184：model 已不在这个白名单里（它唯一的写入口是 ``/api/oc/selection``），
+        所以这里用授权档当那个「单字段」，并钉住 model 不会经由这条老路写进偏好。
         """
         app = _app(tmp_path)
         endpoints_agent_workspace.save_prefs(
             app, {"directory": "D:/proj", "project_id": "pid-1", "mode": "ask"})
-        endpoints_agent._prefs_save(app, {"model": "m2"})
+        endpoints_agent._prefs_save(app, {"mode": "auto_dir", "model": "m2"})
         prefs = endpoints_agent_workspace.load_prefs(app)
         assert prefs["directory"] == "D:/proj"
         assert prefs["project_id"] == "pid-1"
-        assert prefs["model"] == "m2"
+        assert prefs["mode"] == "auto_dir"
+        assert "model" not in prefs, "模型不许经 prefs_save 留下第二份真源"
 
 
 class TestIntakeReadinessEndpoint:
@@ -230,6 +234,41 @@ class TestStart:
              "force": True}, turns)
         assert data["routed"] is True
         assert "强制" in data["decision"]["reason"], "推翻规则必须留痕"
+
+    def test_model_falls_back_to_selection_when_the_body_has_none(self, tmp_path):
+        """V1.184：派活入口不带 model 时，回退的是**选择文件**而不是旧偏好。
+
+        真机 13:38 那一轮：委派总览里选了 Hy4（写进 oc_selection.json），
+        对话页派活读的是 workbench.json（空），引擎按自己默认跑成 Big Pickle。
+        所以唯一真源只能是选择文件 —— 两条派活路径都读它。
+        """
+        from freeagent.services import oc_selection as sel
+        from freeagent.web.endpoints_feishu import state_home_for
+
+        turns = _FakeTurns()
+        app = _app(tmp_path, turns)
+        chosen = sel.load_selection(state_home_for(app))
+        chosen.model = "opencode/hy4-flash-free"
+        sel.save_selection(chosen, state_home_for(app))
+        endpoints_agent_workspace.agent_start(
+            app, {"text": "把 src/app.py 改一下", "directory": str(tmp_path),
+                  "force": True}, turns)
+        assert turns.started[0]["model"] == "opencode/hy4-flash-free"
+
+    def test_body_model_still_wins_over_selection(self, tmp_path):
+        """显式给了就照用（工作台重发走的就是这条路），别让回退盖掉它。"""
+        from freeagent.services import oc_selection as sel
+        from freeagent.web.endpoints_feishu import state_home_for
+
+        turns = _FakeTurns()
+        app = _app(tmp_path, turns)
+        chosen = sel.load_selection(state_home_for(app))
+        chosen.model = "opencode/hy4-flash-free"
+        sel.save_selection(chosen, state_home_for(app))
+        endpoints_agent_workspace.agent_start(
+            app, {"text": "把 src/app.py 改一下", "directory": str(tmp_path),
+                  "force": True, "model": "opencode/big-pickle"}, turns)
+        assert turns.started[0]["model"] == "opencode/big-pickle"
 
     def test_relative_directory_is_refused_before_a_turn(self, tmp_path):
         """相对路径在起线程前就挡下 —— 不先落库、不起一轮后台失败。"""

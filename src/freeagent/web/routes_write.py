@@ -29,18 +29,21 @@ from . import (
     endpoints_delegate_action,
     endpoints_delegate_projects,
     endpoints_feishu_config,
-    endpoints_oc_dispatch,
     endpoints_oc_selection_write,
     endpoints_pending,
     endpoints_promise,
     endpoints_read,
     endpoints_services,
+    endpoints_settings,
     endpoints_system,
     endpoints_write,
     llm_probe,
 )
 from .actions import is_allowed_action, is_allowed_promise_action
 from .body import MAX_IMAGE_BODY
+from .routes_learning import route_learning
+from .routes_roles import route_role
+from .routes_task_roles import route_task_roles
 
 __all__ = ["dispatch_post", "MAX_IMAGE_BODY"]
 
@@ -58,8 +61,13 @@ def dispatch_post(
     if parts == ["api", "task"]:
         return HTTPStatus.CREATED, endpoints_write.create_task(app, read_body())
 
+    for route in (route_role, route_task_roles, route_learning):
+        routed = route(app, parts, read_body)
+        if routed is not None:
+            return routed
+
     if parts == ["api", "settings"]:
-        return HTTPStatus.OK, endpoints_read.save_settings(app, read_body())
+        return HTTPStatus.OK, endpoints_settings.save_settings(app, read_body())
 
     if parts == ["api", "llm", "test"]:
         # 走 POST 而不是 GET：它会**花掉一次真实请求**（计费），所以不能
@@ -143,14 +151,6 @@ def dispatch_post(
     if parts == ["api", "oc", "curation"]:
         # 改「日常可选模型」清单。同样只走 POST，理由同上。
         return HTTPStatus.OK, endpoints_oc_selection_write.oc_curation_save(
-            app, read_body()
-        )
-
-    if parts == ["api", "oc", "dispatch"]:
-        # **建委派事务** —— 终点是本地代码执行，所以它必须走
-        # Repl._create_delegation（白名单闸门在那儿），而不是网页自己拼一条
-        # ``/delegate`` 文本命令。只走 POST。
-        return HTTPStatus.CREATED, endpoints_oc_dispatch.oc_dispatch(
             app, read_body()
         )
 

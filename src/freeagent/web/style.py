@@ -150,7 +150,7 @@ STYLE_CSS = r"""  :root {
   }
   input[type=text] { flex: 1 1 260px; min-width: 0; }
   input[type=number] { width: 82px; }
-  /* 委派总览页的四个下拉要**占满整行**：模型名有长有短（「Nemotron 3.5
+  /* 设置页 / 输入栏的下拉要**占满整行**：模型名有长有短（「Nemotron 3.5
      Lightning Free」29 字 vs「Big Pickle」10），窄的下拉会把长名截断成
      「Nemotron 3.5 Lig…」，而那正好是最难认的一批。 */
   .field > select { width: 100%; box-sizing: border-box; }
