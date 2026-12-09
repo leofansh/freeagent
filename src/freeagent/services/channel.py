@@ -401,6 +401,8 @@ class ChannelService:
         else:
             with self._chat_lock(chat_id):
                 reply = self._run(chat_id, sender, text)
+        # 记流水在锁外：它只是追加一行，不该再占一次会话锁。
+        self._note(chat_id, text, reply)
         return ChannelReply(
             text=self._clip(reply),
             choices=self._last_choices,
@@ -408,6 +410,23 @@ class ChannelService:
             task_action=self._last_task_action,
             suggestions=self._last_suggestions,
         )
+
+    def _note(self, chat_id: str, said: str, reply: str) -> None:
+        """把这一问一答记进聊天流水（V1.238）。
+
+        **记在服务层，不记在桥接**：桥接是传输层，Web 与终端不经过它，
+        记在那里就只有飞书有流水。而「电脑上问一半、手机上接着看」要求
+        的是**一条线有两个使用者**。
+
+        键只到 ``chat_id``，不含话题 —— 见
+        :mod:`freeagent.services.conversation_log` 里那段「为什么现在换键
+        更坏」：机器人自己开的卡话题也在同一个 chat 下，换键会让用户
+        在进度卡下面回一句就掉进另一个会话。
+        """
+        log = getattr(self.app, "conversations", None)
+        if log is None:  # 直接构造 App 的旧测试：没有流水就照旧跑
+            return
+        log.exchange(self.channel, chat_id, said, reply)
 
     @staticmethod
     def _canonical(sender_ids: str | Iterable[str]) -> str:

@@ -27,11 +27,11 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+import contextlib
 from datetime import datetime, timedelta
 from enum import Enum
 
 from ..domain import (
-    ORIGIN_SELF,
     ArtifactStatus,
     ScoredTask,
     Task,
@@ -41,6 +41,7 @@ from ..domain import (
 from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
+from ..services.capture import capture_task
 
 if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注里
     from .capability import CapabilityRouter, CapabilityView
@@ -334,6 +335,12 @@ _TAIL_ONLY_RE = re.compile(
 )
 
 
+#: 没注入锁时的退路 —— **只有直接构造 ChatService 的测试会走到**。
+#: 生产路径由 ``build_app`` 把 ``App.lock``（同一把 RLock）注入进来，
+#: 因为「找角色 + 建事务」是三步写入，需要与终端/飞书同一把锁（V1.237）。
+_NULL_LOCK = contextlib.nullcontext()
+
+
 class ChatService:
     """把白话变成对用户数据的回答。**不改动已有事务。**"""
 
@@ -350,6 +357,7 @@ class ChatService:
         view_routing: bool = False,
         capabilities: CapabilityView | None = None,
         capability_router: CapabilityRouter | None = None,
+        lock=None,
     ) -> None:
         self._view_routing = view_routing
         self._tasks = tasks
@@ -371,6 +379,9 @@ class ChatService:
         #: 能力问题的路由器（LLM 裁决）。没注入时 :mod:`capability`
         #: 一律闭嘴 —— 既有的每个测试因此照旧通过。
         self._capability_router = capability_router
+
+        #: 写库用的锁（与 ``Repl`` / 飞书共用同一把）。见 :data:`_NULL_LOCK`。
+        self._lock = lock
 
     # -- 入口 ---------------------------------------------------------------- #
     def respond(self, text: str, *, context_ids: Sequence[str] = ()) -> ChatReply:
@@ -721,8 +732,8 @@ class ChatService:
 
     # -- 记事 ---------------------------------------------------------------- #
     def _record(self, text: str) -> ChatReply:
-        from ..cli.parse import parse_date_expr, parse_time_expr
-
+        # 解析与落库都在 ``capture_task`` 里 —— 这里不再自己 parse 日期，
+        # 否则又是「两份时间规则」（V1.237）。
         existing = self._roles.list_roles()
         if not existing:
             from ..domain import DEFAULT_ROLE_NAME
@@ -753,19 +764,24 @@ class ChatService:
             role_ids = [role.id]
 
         today = self._clock.today()
-        scheduled = parse_date_expr(text, today)
-        reminder = parse_time_expr(text, scheduled) if scheduled is not None else None
         # classify 给的是字符串枚举，create 要 TaskKind —— 这里显式转换，
         # 不让类型不匹配溜到仓储层才炸
         kind = TaskKind(self._llm.classify(text, []).kind)
-        task = self._tasks.create(
-            self._llm.refine_title(text),
-            role_ids,
+        # 落库与终端/飞书**同一个**函数（V1.237）：同一句话在哪个入口说，
+        # 都该落成同一条事务 —— 此前这里只填 reminder_time，而 ``Repl._create``
+        # 会填 due_time / intent / waiting_on，两边回执却都说「已记下」。
+        captured = capture_task(
+            text,
             kind=kind,
-            scheduled_for=scheduled,
-            reminder_time=reminder,
-            origin=ORIGIN_SELF,
+            resolve_roles=lambda: list(role_ids),
+            tasks=self._tasks,
+            clock=self._clock,
+            llm=self._llm,
+            lock=self._lock if self._lock is not None else _NULL_LOCK,
         )
+        task = captured.task
+        scheduled = captured.scheduled
+        reminder = captured.reminder
         bits = [f"形状 {task.kind.label}", f"角色 {'、'.join(self._role_names(task))}"]
         if scheduled is not None:
             bits.append(f"排到 {scheduled}")
@@ -774,6 +790,8 @@ class ChatService:
             # 会拿到「今天没有排进来的事务」—— 而这条明明刚记进去。
             # 静默的代价是用户以为没记上，于是再记一遍。
             bits.append("没排期，不在今天视图里")
+        if captured.due is not None:
+            bits.append(f"截止 {captured.due:%H:%M}")
         if reminder is not None:
             bits.append(f"提醒 {reminder:%H:%M}")
         return ChatReply(

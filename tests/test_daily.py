@@ -176,4 +176,6 @@ class TestMigration:
         # v38（users + user_links，V1.217）：canonical principal，一版两张表
         # （走 _DOMAIN_STEPS，同 v36 的先例）。
         # v39（reminder_sends，V1.234）：到点提醒的去重令牌（单语句 CREATE TABLE）。
-        assert SCHEMA_VERSION == 39
+        # v40（conversations + conversation_turns，V1.238）：聊天流水
+        # （一版两张表 + 两个索引，走 _DOMAIN_STEPS）。
+        assert SCHEMA_VERSION == 40

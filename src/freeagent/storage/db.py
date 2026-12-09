@@ -83,7 +83,10 @@ __all__ = [
 #:      与 daily_digests 同款：**跨进程去重必须原子占坑**（INSERT OR IGNORE），
 #:      先查后写在两个进程下必然竞态（V1.233 真机事故的同款，这次一并铲掉）。
 #:      审计记录仍写 task_records（append-only 不动）；这张表只管「送没送过」。
-SCHEMA_VERSION = 39
+#: 40 → conversations + conversation_turns（聊天流水，V1.238）。
+#:      与 chat_sessions 不是一件事（那是 Web 派活页的工作单位，这是账本）；
+#:      **只存说了什么，不存 Repl 的指代状态** —— 见那一步的注释。
+SCHEMA_VERSION = 40
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -1161,6 +1164,57 @@ _DOMAIN_STEPS: tuple[tuple[int, str], ...] = (
         );
 
         CREATE INDEX IF NOT EXISTS idx_user_links_user ON user_links(user_id);
+        """,
+    ),
+    # 40 → conversations + conversation_turns（**聊天流水**，V1.238）。
+    #
+    # ## 与 ``chat_sessions``（v36）不是一件事，别合并
+    #
+    # ``chat_sessions`` 是 **Web 派活页的会话**：归属一个工作目录、用来把
+    # 委派轮次分堆。它回答「这个目录下我们干过哪几摊活」。
+    #
+    # 这两张表是**说过的每一句话**：一条消息一行，按 `channel + 外部键`
+    # （飞书的 chat_id / 将来的话题键、终端的 `terminal`）归堆。它回答
+    # 「刚才聊到哪了」。前者是工作单位，后者是账本 —— 混在一张表里，
+    # 两边都会开始装对方不理解的东西。
+    #
+    # ## 为什么必须落库（而不是继续留在 Repl 的内存里）
+    #
+    # `ChannelService._repls` 是容量 64 的 LRU，`Repl` 只活在桥接进程内：
+    # 重启即丢。于是「电脑上问到一半、手机上接着看」在结构上就不可能 ——
+    # 而三端像一个东西，靠的正是会话是一个**对象**，不是一个进程里的变量。
+    #
+    # 这一版只存「说了什么」，**不存 Repl 的指代状态**（`_last_items` /
+    # `_pending` / `_plan`）。理由：那三样是**视图状态**，序列化它等于把
+    # Repl 的内部形状写进库，改一次 Repl 就要迁移一次库。代价如实写在这里：
+    # 重启后流水还在，但「它」这类指代不恢复 —— 下一步把状态做成显式的
+    # `conversation_state` 表，而不是 pickle 一个对象。
+    (
+        40,
+        """
+        CREATE TABLE IF NOT EXISTS conversations (
+            id           TEXT PRIMARY KEY NOT NULL,
+            channel      TEXT NOT NULL,
+            external_key TEXT NOT NULL,
+            title        TEXT NOT NULL DEFAULT '',
+            created_at   TEXT NOT NULL,
+            updated_at   TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_key
+            ON conversations(channel, external_key);
+
+        CREATE TABLE IF NOT EXISTS conversation_turns (
+            seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL
+                            REFERENCES conversations(id) ON DELETE CASCADE,
+            role            TEXT NOT NULL,
+            text            TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_turns_conversation
+            ON conversation_turns(conversation_id, seq);
         """,
     ),
 )

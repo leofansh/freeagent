@@ -19,6 +19,7 @@ from .services.capability import CapabilityRouter, CapabilityView
 from .services.care import CareService
 from .services.chat import ChatService
 from .services.clock import Clock, SystemClock
+from .services.conversation_log import ConversationLog
 from .services.decision import DecisionService
 from .services.principal import PrincipalService
 from .services.knowledge import KnowledgeService
@@ -96,6 +97,12 @@ class App:
     reminders: ReminderEngine
 
     chat: ChatService
+    #: 聊天流水（V1.238）：说过的每一句话，按 `channel + 外部键` 归堆。
+    #:
+    #: **不是** ``chat_sessions``（那是 Web 派活页的工作单位）；这里回答的是
+    #: 「刚才聊到哪了」。两个入口共用一份 —— 会话成为对象，才谈得上
+    #: 「电脑上问一半、手机上接着看」。
+    conversations: ConversationLog
     #: 角色脉络知识。检索结果**自带来源说明**（关键词命中 / 近期回落 / 被截断）——
     #: 见 :class:`~freeagent.services.knowledge.RetrievalResult`。
     knowledge: KnowledgeService
@@ -452,9 +459,15 @@ def build_app(
         # 之前建好（见上），越过后它们才可用。
         decisions=decision_repo, promises=promise_repo, turns=turn_repo,
     )
+    # 一把锁，两个入口共用（V1.237）：「找角色 + 建事务」是三步写入，
+    # 而 Web 的请求是**多线程**的（ThreadingHTTPServer 每个请求一个线程），
+    # 飞书桥接是另一个进程。这把锁只管进程内不交错 —— 跨进程仍靠 SQLite
+    # 自己，这一点没被这里假装解决。
+    the_lock = threading.RLock()
     chat_service = ChatService(
         task_service, task_repo, role_service, restore_service,
         today_service, the_clock, the_llm,
+        lock=the_lock,
         # ``the_config`` **可能真是 None**：上面只在「config 没给**且**
         # llm/energy_windows 至少缺一个」时才从盘上读。所以调用方同时
         # 传 llm= 和 energy_windows= 时它会留成 None。
@@ -477,10 +490,13 @@ def build_app(
     vision = (
         vision if vision is not None else build_vision_provider(the_config)
     )
+    conversation_log = ConversationLog(conn, the_clock)
 
     return App(
         conn=conn,
         clock=the_clock,
+        lock=the_lock,
+        conversations=conversation_log,
         llm=the_llm,
         roles=role_service,
         tasks=task_service,

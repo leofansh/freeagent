@@ -33,6 +33,7 @@ from ..domain import (
 )
 from ..help_text import render_help
 from ..services.chat import ChatReplyKind
+from ..services.capture import capture_task
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
     DEFAULT_USAGE_DAYS,
@@ -181,7 +182,58 @@ _USAGE: dict[str, str] = {
     "/quit": "/quit",
 }
 
-_WAIT_TARGET_RE = re.compile(r"等([^，。；、]{1,10}?)(?:回复|回|答复|结果|确认|通知|消息)")
+# ── 撤销不掉的动手，聊天框里不做（设计文档 〇.9.3 / V1.236）────────────── #
+#
+# 为什么拦在**命令层**而不是各命令内部：这是**一条判据**（后果能不能撤销），
+# 不是二十个命令各自的偏好。写二十处等于二十个地方会漂，而漂掉的那一处
+# 不会报错 —— 它会安静地把一条事务删掉。
+#
+# 为什么只拦**动手**、不拦**看**：``/task-del <id>`` 不带 confirm 时只打印
+# 「删了会带走什么」，那是安全的那一半，挡掉它等于把教学路径也拿走了。
+# 用户要先看得见后果，才谈得上「去 Web 上动手」。
+#: 撤销不掉的命令 → 触发条件。**一张表，不写 if/elif 链**（12.1.3）。
+#:
+#: - ``None``：整条命令都不可撤销；
+#: - 字符串：只有出现这个标记词的那一种用法不可撤销。
+#:
+#: 为什么 ``/task-del`` ``/memory`` 是标记词而不是整条：``/task-del <id>``
+#: 不带 confirm 时只打印「删了会带走什么」，``/memory list`` 更是只读 ——
+#: 那是安全的那一半，挡掉它等于把「先看后果」也一起拿走了。**拦的是动手，
+#: 不是看。**
+IRREVERSIBLE_RULES: dict[str, str | None] = {
+    "/role-del": None,     # 删角色：底下的事务会变成无归属
+    "/merge": None,        # 合并角色：原子重定向，拆不回来
+    "/reset-data": None,   # 恢复出厂
+    "/link": None,         # 绑脸：错绑会把两个人的记录混成一个
+    "/pair": None,         # 加白名单：授权
+    "/task-del": "confirm",
+    "/memory": "del",
+}
+
+#: 「表里没有这条命令」的哨兵。``dict.get`` 的默认值不能是 ``None`` ——
+#: 那和「整条都拦」撞成同一个值，而撞了之后的表现是**所有命令都被拦**。
+_ABSENT = object()
+
+#: 拦下时说的话。**说后果、给去处、不说教** —— 界面不该替用户复述命令语法。
+IRREVERSIBLE_REMOTE_REPLY = (
+    "这一步收不回来，我不在聊天里做。\n"
+    "到电脑上打开值守的 Web 页 —— 那里看得见它会连带影响什么。"
+)
+
+
+def refuses_irreversible(cmd: str, args: list[str]) -> bool:
+    """这条命令在**远程聊天通道**里该不该只给去处、不动手（〇.9.3）。
+
+    纯函数，因为这条判据要能被单独钉住：命令表越长，越需要一个地方回答
+    「哪些属于收不回来的那一类」，而不是散在二十个 handler 里各判一次。
+    """
+    rule = IRREVERSIBLE_RULES.get(cmd, _ABSENT)
+    if rule is _ABSENT:
+        return False
+    if rule is None:
+        return True
+    return any(arg.lower() == rule for arg in args)
+
 
 _RELATION_MARK = "关系="
 
@@ -1150,67 +1202,35 @@ class Repl:
 
     # -- 自然语言建事务 ----------------------------------------------------- #
     def _create(self, text: str, kind: str, role_names: list[str]) -> None:
-        # ── 锁外：网络调用 ────────────────────────────────────────────────
-        #
-        # 标题保留「下周二」这类时间信息 —— 那是标题的一部分，不是噪声。
-        #
-        # **刻意放在锁外**：这是网络往返（配置 20s），而下面那个写入是三条
-        # 语句的序列。锁只该盖住后者（设计文档 12.7.2 的 R1）。
-        title = self.app.llm.refine_title(text)
+        """把这句话落成一条事务，然后**按终端/飞书的说法**念出来。
 
-        today = self.app.clock.today()
-        scheduled = parse.parse_date_expr(text, today)
+        落库那一段全在 :func:`~freeagent.services.capture.capture_task`
+        —— Web 的自然语言记同一句话也走它（V1.237）。这里只留两件事：
+        角色的取法（没归属就放进「未分类」，Web 那边是拒绝新建），
+        以及怎么念。
+        """
 
-        task_kind = TaskKind(kind)
-        waiting_on = None
-        intent = self._guess_intent(text)
-        if task_kind is TaskKind.WAIT:
-            waiting_on = WaitingOn(
-                kind=WaitingKind.PERSON,
-                who_or_what=self._guess_wait_target(text),
-                since=self.app.clock.now(),
-            )
-
-        due = None
-        reminder = None
-        parsed_time = parse.parse_time_expr(text, scheduled or today)
-        if parsed_time is not None:
-            if task_kind is TaskKind.REMINDER:
-                reminder = parsed_time
-            else:
-                due = parsed_time
-        # 「下午三点提醒我」没说哪一天 —— 对提醒来说就是今天
-        if scheduled is None and task_kind is TaskKind.REMINDER and reminder is not None:
-            scheduled = reminder.date()
-
-        # ── 锁内：角色解析 + 建事务的**三条语句** ─────────────────────────
-        #
-        # ``TaskService.create`` 是 ``INSERT tasks`` → ``task_roles`` →
-        # ``task_records``。而 ``sqlite3.threadsafety == 3`` 只保证**语句级**
-        # 串行，不保证**序列**原子 —— 两个线程交错时，一个线程可能在自己的
-        # ``task_roles`` 插入那一刻另一个线程已推进到下一条，于是外键找不到
-        # 父行。实测过：``sqlite3.IntegrityError: FOREIGN KEY constraint
-        # failed``。
-        #
-        # 所以锁必须盖住**整个序列**，而不是「大概包一下」。
-        with self.app.lock:
-            role_ids: list[str] = []
+        def resolve_roles() -> list[str]:
+            ids: list[str] = []
             for name in role_names:
-                role = self._match_role(name) or self._ensure_role(name)
-                role_ids.append(role.id)
-            if not role_ids:
-                role_ids = [self._ensure_role("未分类").id]
-            task = self.app.tasks.create(
-                title,
-                role_ids,
-                kind=task_kind,
-                intent=intent,
-                scheduled_for=scheduled,
-                due_time=due,
-                reminder_time=reminder,
-                waiting_on=waiting_on,
-                origin=ORIGIN_SELF,
-            )
+                ids.append((self._match_role(name) or self._ensure_role(name)).id)
+            if not ids:
+                ids.append(self._ensure_role("未分类").id)
+            return ids
+
+        captured = capture_task(
+            text,
+            kind=kind,
+            resolve_roles=resolve_roles,
+            tasks=self.app.tasks,
+            clock=self.app.clock,
+            llm=self.app.llm,
+            lock=self.app.lock,
+        )
+        task = captured.task
+        scheduled = captured.scheduled
+        due = captured.due
+        reminder = captured.reminder
         self._say()
         self._say(f"已记下：{task.title}")
         self._say(
@@ -1220,8 +1240,8 @@ class Repl:
         # V1.84：不再自动追问「意图还没说清楚」—— 快速记一笔不该被盘问。
         # intent 是可选项，缺了有 [TODO] 兜底（rules.py / deepseek.py），
         # 用户真要补自会用 /steps、/draft 或再补一句。**默认安静记下**。
-        if task_kind is TaskKind.WAIT and waiting_on is not None:
-            self._say(f"  在等：{waiting_on.who_or_what}")
+        if captured.waiting_on is not None:
+            self._say(f"  在等：{captured.waiting_on.who_or_what}")
         if reminder is not None:
             self._say(f"  提醒时间：{reminder:%Y-%m-%d %H:%M}")
         if due is not None:
@@ -1253,20 +1273,6 @@ class Repl:
                 f"  /draft {task.id[:8]} 出个骨架，/steps {task.id[:8]} 拆步骤。"
             )
 
-    def _guess_intent(self, text: str) -> str | None:
-        for marker in ("先理一版", "先出个初稿", "先整一版"):
-            if marker in text:
-                return marker
-        return None
-
-    def _guess_wait_target(self, text: str) -> str:
-        m = _WAIT_TARGET_RE.search(text)
-        if m:
-            return m.group(1).strip() or "对方"
-        if "审批" in text:
-            return "审批"
-        return "对方"
-
     # -- 命令派发 ----------------------------------------------------------- #
     def _command(self, line: str) -> bool:
         parts = line.split()
@@ -1275,6 +1281,17 @@ class Repl:
         handler = self._handlers().get(cmd)
         if handler is None:
             self._say(f"未知命令 {cmd}。/help 看命令列表。")
+            return True
+        # 撤销不掉的动手，只给去处（〇.9.3）。判据与命令表都在模块顶部，
+        # 这里只管**在哪儿生效** —— 只有推送通道（飞书）拦：
+        # 终端看得见后果（能先跑一遍只打印后果的形式），Web 本来就是
+        # 那个「看得见全貌」的地方。拦的是渠道，不是能力。
+        if (
+            self.channel_ctx is not None
+            and self.channel_ctx.channel in PUSH_CHANNELS
+            and refuses_irreversible(cmd, args)
+        ):
+            self._say(IRREVERSIBLE_REMOTE_REPLY)
             return True
         handler(args)
         return True

@@ -141,7 +141,10 @@ class TestMigration:
         # （走 _DOMAIN_STEPS，同 v19 / v36 的占位理由）。
         # v39（reminder_sends，V1.234）：到点提醒的去重令牌，单语句 CREATE TABLE
         # （与 v20 daily_digests 同款：跨进程去重必须原子占坑）。
-        assert SCHEMA_VERSION == 39
+        # v40（conversations + conversation_turns，V1.238）：聊天流水，
+        # 一版两张表 + 两个索引，走 _DOMAIN_STEPS（同 v19 / v36 的占位理由）。
+        # 与 chat_sessions 不是一件事：那是 Web 派活页的工作单位，这是账本。
+        assert SCHEMA_VERSION == 40
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}

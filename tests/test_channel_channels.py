@@ -158,3 +158,87 @@ class TestNoChannelKnowledgeLeaksIntoDelegate:
     def test_policy_default_is_still_disabled(self) -> None:
         """顺带钉住：这次改动没碰任何闸门的默认值。"""
         assert DelegationPolicy().enabled is False
+
+
+class TestIrreversibleNeedsTheWeb:
+    """撤销不掉的动手，聊天里只给去处（设计文档 〇.9.3 / V1.236）。
+
+    判据只有一条：**后果能不能撤销**。能撤销的三处都能做；不能撤销的
+    （删角色 / 删事务 / 合并 / 重置 / 绑脸 / 加白名单）只在看得见后果的
+    地方做 —— 终端看得见（能先跑一遍只打印后果的形式），Web 看得见
+    （整页的事务与角色），聊天框看不见。
+    """
+
+    @pytest.mark.parametrize(
+        "cmd,args,expected",
+        [
+            ("/role-del", ["周报"], True),
+            ("/merge", ["a", "b"], True),
+            ("/reset-data", ["清空"], True),
+            ("/link", ["feishu:ou_x", "mos:49", "同名"], True),
+            ("/pair", ["123456"], True),
+            # **看后果**放行：不带 confirm 的 /task-del 只打印它会带走什么。
+            # 挡掉这一半，等于把「先去 Web」的路也堵了。
+            ("/task-del", ["ab12"], False),
+            ("/task-del", ["ab12", "confirm"], True),
+            # /memory 是个总命令，只拦真正删东西的那一支。
+            ("/memory", ["list"], False),
+            ("/memory", ["del", "3"], True),
+            # 日常动作不在这一类里 —— 拦多了就是把遥控器收走。
+            ("/done", ["ab12"], False),
+            ("/drop", ["ab12"], False),
+            ("/today", [], False),
+        ],
+    )
+    def test_the_judgement(self, cmd: str, args: list[str], expected: bool) -> None:
+        from freeagent.cli.app import refuses_irreversible
+
+        assert refuses_irreversible(cmd, args) is expected
+
+    def test_feishu_does_not_delete(self, app, role) -> None:
+        """飞书里带 confirm 也不删 —— 而且**真没删**，不只是回话说没删。"""
+        import io
+
+        task = app.tasks.create("这条不该在聊天里被删", [role.id])
+        repl = Repl(app, out=io.StringIO())
+        repl.channel_ctx = _ChannelCtx(
+            chat_id="oc_real_chat", sender_open_id="ou_x", channel=CHANNEL_FEISHU,
+        )
+        out = io.StringIO()
+        repl.out = out
+        repl.handle(f"/task-del {task.id[:6]} confirm")
+        assert "收不回来" in out.getvalue()
+        assert app.tasks.get(task.id) is not None, "回了话却还是删了 —— 最坏的一种成功"
+        assert "Web" in out.getvalue(), "拦下必须给去处，不能只说不行"
+
+    def test_feishu_still_lets_you_look_first(self, app, role) -> None:
+        """不带 confirm 的 ``/task-del`` 照旧放行：先看后果是安全的那一半。"""
+        import io
+
+        task = app.tasks.create("先看看删了会怎样", [role.id])
+        repl = Repl(app, out=io.StringIO())
+        repl.channel_ctx = _ChannelCtx(
+            chat_id="oc_real_chat", sender_open_id="ou_x", channel=CHANNEL_FEISHU,
+        )
+        out = io.StringIO()
+        repl.out = out
+        repl.handle(f"/task-del {task.id[:6]}")
+        assert "收不回来" not in out.getvalue(), "只看后果也被拦了 —— 拦过了头"
+
+    def test_web_is_not_blocked(self, app, role) -> None:
+        """Web 是「看得见全貌」的那个地方，不拦。
+
+        拦的是**渠道**，不是能力：判据是「看不看得见后果」，不是
+        「是不是在浏览器里」。
+        """
+        import io
+
+        task = app.tasks.create("Web 上删得掉的那条", [role.id])
+        repl = Repl(app, out=io.StringIO())
+        repl.channel_ctx = _ChannelCtx(
+            chat_id=CHANNEL_WEB, sender_open_id="", channel=CHANNEL_WEB,
+        )
+        out = io.StringIO()
+        repl.out = out
+        repl.handle(f"/task-del {task.id[:6]} confirm")
+        assert "收不回来" not in out.getvalue()
