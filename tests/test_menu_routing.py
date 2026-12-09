@@ -100,17 +100,20 @@ class _Reply:
     所以替身必须声明，缺失就该炸而不是被兜底成空串。
 
     ``task_action`` 同理：桥接摸它来决定要不要发事务动作卡（11.9.8）。
+
+    ``suggestions`` 同理（V1.235）：桥接摸它来决定要不要挂情境建议按钮。
     """
 
     def __init__(self, text: str, *, choices=(), denied: bool = False,
                  plan_confirm=(), deny_reason: str = "",
-                 task_action=None) -> None:
+                 task_action=None, suggestions=()) -> None:
         self.text = text
         self.choices = list(choices)
         self.denied = denied
         self.plan_confirm = tuple(plan_confirm)
         self.deny_reason = deny_reason
         self.task_action = task_action
+        self.suggestions = tuple(suggestions)
 
 
 class _Dedup:
@@ -141,7 +144,8 @@ class _Channel:
         self.dedup = _Dedup()
         self.allowed = True
 
-    def handle(self, chat_id, sender_ids, text, *, event_id=None):
+    def handle(self, chat_id, sender_ids, text, *, event_id=None,
+               conversation_key=None):
         self.calls.append(text)
         if not self.allowed:
             # 真实的 ChannelService 在这里就拒了，且**一个字都不回**
@@ -150,6 +154,10 @@ class _Channel:
             # 一个比真实实现更宽松的假货通过的。
             return _Reply("", denied=True)
         return self.reply
+
+    def conversation_key(self, chat_id, root_id="", **_kw):
+        # V1.242：桥接按话题算会话键；替身统一答「主线」。
+        return chat_id
 
     def is_allowed(self, sender_ids) -> bool:
         return self.allowed

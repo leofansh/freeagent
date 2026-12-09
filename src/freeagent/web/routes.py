@@ -33,6 +33,7 @@ from . import (
     endpoints_pending,
     endpoints_read,
     endpoints_model,
+    endpoints_sessions,
     endpoints_summary,
     serialize,
     serialize_api,
@@ -140,6 +141,10 @@ READ_ROUTES: dict[str, Callable[..., Any]] = {
         app, (q.get("scope") or ["open"])[0]
     ),
     "/api/roles": endpoints_read.roles,
+    # 聊天会话读口（〇.10.6 / V1.243）：与我们聊过什么，带最后几句与「现在」
+    # 标记。**只读**，且与 ``/api/agent/sessions``（引擎的工作单位）不是同一
+    # 件事 —— 那个按工作目录分堆，这个按「通道 + 外部键」分。路径刻意分开。
+    "/api/sessions": endpoints_sessions.sessions,
     "/api/reminders": _reminders,
     "/api/settings": endpoints_read.settings,
     "/api/chat": endpoints_read.chat_menu,

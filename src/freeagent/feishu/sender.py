@@ -305,6 +305,36 @@ class FeishuSender:
         """发到**会话**。``chat_id`` 是 ``oc_`` 开头的那种。"""
         self._send(chat_id, text, id_type="chat_id")
 
+    # -- 反查一条消息的发送者（V1.241）--------------------------------------- #
+    def message_sender(self, message_id: str) -> str:
+        """这条消息是谁发的（`open_id`）。查不到就返回空串。
+
+        只为一件事存在：判断「这个话题是不是用户自己建的」。飞书的话题
+        根消息不带 `root_id`（它是起点），只有根消息**自己的发送者**能回答
+        「这是我们发的卡，还是用户新建的话题」。
+
+        查不到时**返回空串而不是抛**：上层据此退回「归主线」（保守方向，
+        见 `ChannelService.conversation_key`）。多一次失败的查询不该让
+        一条正常消息沉默。
+        """
+        message_id = (message_id or "").strip()
+        if not message_id:
+            return ""
+        try:
+            raw = self._transport(
+                f"{self.config.base_url}/open-apis/im/v1/messages/{message_id}",
+                None,
+                {"Authorization": f"Bearer {self.token()}"},
+                self.timeout,
+            )
+            body = _decode_twice(raw)
+            items = ((body.get("data") or {}).get("items") or [])
+            if not items:
+                return ""
+            return str(((items[0].get("sender") or {}).get("id")) or "")
+        except Exception:  # noqa: BLE001 - 查不到就当不知道，见 docstring
+            return ""
+
     # -- 下载媒体（捕获摩擦） ---------------------------------------------- #
     def download_media(
         self, key: str, *, media_type: str,

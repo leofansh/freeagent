@@ -93,9 +93,10 @@ class _Cards:
 class _Reply:
     """`ChannelService.handle` 的最小返回。"""
 
-    def __init__(self, text: str, *, denied: bool = False) -> None:
+    def __init__(self, text: str, *, denied: bool = False, suggestions=()) -> None:
         self.text = text
         self.denied = denied
+        self.suggestions = tuple(suggestions)
 
 
 class _Dedup:
@@ -132,9 +133,14 @@ class _Channel:
         self.allowed = True
         self.dedup = _Dedup()
 
-    def handle(self, chat_id, who, text):
+    def handle(self, chat_id, who, text, **kwargs):
         self.seen = (chat_id, who, text)
         return self.reply
+
+    def conversation_key(self, chat_id, root_id="", **_kw):
+        # V1.242：菜单这条路由在 `channel.handle` 之前就分走了，用不到会话键；
+        # 但桥接会问，替身得答得上来（与真实实现的第 4 条一致：归主线）。
+        return chat_id
 
     def is_allowed(self, sender_ids) -> bool:
         return self.allowed

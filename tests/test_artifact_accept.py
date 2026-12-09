@@ -227,12 +227,16 @@ class TestFeishuSide:
         按钮 value 是客户端回传的，而 ``ChannelService.handle`` 见
         ``/`` 开头就派发 —— 照单全收等于开一个「点一下执行任意命令」
         的口子。这条断言是那个窄白名单的守门测试。
+
+        ``/draft`` 不在其中，是 V1.235 的**有意放宽**：记完事务后挂的
+        「先起草」建议按钮要能直接派发，而它只写一份草稿、不改事务状态，
+        可撤销（与 ``/reset`` ``/role-del`` 那种收不回来的不是一类）。
         """
         from freeagent.feishu.bridge import _CARD_COMMAND_ALLOWLIST
 
         forbidden = {
             "/delegate", "/merge", "/role-del", "/role-rename",
-            "/redispatch", "/reset", "/draft",
+            "/redispatch", "/reset",
         }
         assert not (forbidden & _CARD_COMMAND_ALLOWLIST), (
             "危险命令进了卡片白名单"

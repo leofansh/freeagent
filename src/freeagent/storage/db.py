@@ -86,7 +86,13 @@ __all__ = [
 #: 40 → conversations + conversation_turns（聊天流水，V1.238）。
 #:      与 chat_sessions 不是一件事（那是 Web 派活页的工作单位，这是账本）；
 #:      **只存说了什么，不存 Repl 的指代状态** —— 见那一步的注释。
-SCHEMA_VERSION = 40
+#: 41 → conversation_bindings + sent_roots（会话绑定与守卫，V1.241 / 〇.10）。
+#:      **会话不可变、绑定可变**：外部键（chat / 话题根消息）只是一条可改的
+#:      指向，所以 `conversations` 上那条 `(channel, external_key)` 唯一索引
+#:      必须**去掉** —— 留着它，一个键永远只可能有一条会话，`/new` 就无处
+#:      落脚。同时补历史数据：已有会话各自认领一个绑定，否则升级后第一次
+#:      `open()` 会给每条老会话再造一条新的（症状是「流水看起来丢了」）。
+SCHEMA_VERSION = 41
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -1215,6 +1221,69 @@ _DOMAIN_STEPS: tuple[tuple[int, str], ...] = (
 
         CREATE INDEX IF NOT EXISTS idx_turns_conversation
             ON conversation_turns(conversation_id, seq);
+        """,
+    ),
+    # 41 → conversation_bindings + sent_roots（**会话绑定与守卫**，V1.241 / §〇.10）。
+    #
+    # ## 一句话：会话不可变，绑定可变
+    #
+    # 外部键（飞书的 `chat:<id>` / 话题的 `root_id` / 终端的 `terminal:local`）
+    # 只是一个**位置**，而「这个位置现在指着哪条会话」是会变的：用户说一句
+    # `/new`，位置不动、指向换一条。把这件事做成一张表，`conversations` 就
+    # 不需要「代次」后缀，也不需要 partial unique index —— 一条 INSERT 改指向。
+    #
+    # ## 为什么必须去掉 v40 那条唯一索引
+    #
+    # `idx_conversations_key` 让 `(channel, external_key)` 永远只有一行，于是
+    # 一个键只可能有一条会话 —— `/new` 无处落脚。去掉之后，「同一个键永远
+    # 同一条会话」的幂等性改由**绑定表**保证：`open()` 先查绑定，没有才建。
+    # 代价写在这里：谁绕过 `ConversationLog.open()` 直接查 `conversations`，
+    # 就会看到同一个键的多条历史（那是**特性**，不是脏数据）。
+    #
+    # ## sent_roots：我们发出去的根消息
+    #
+    # V1.90 起每张回执卡都是 `reply_in_thread: True` 发出去的，**私聊也开
+    # 话题**。于是「用户在卡下面回一句」这条最常见的路径，会带着
+    # `root_id = 那张卡的 message_id` 回来 —— 如果不认得这张卡是自己发的，
+    # 它就会被当成「用户新建了一个话题」，落进另一条会话，`_last_items` 空、
+    # 指代全断。这张表就是那个「认得」：发送前登记，路由前查。
+    #
+    # 只存 `message_id` 与归属，不存卡片内容 —— 它是**判据**，不是日志。
+    (
+        41,
+        """
+        CREATE TABLE IF NOT EXISTS conversation_bindings (
+            channel         TEXT NOT NULL,
+            external_key    TEXT NOT NULL,
+            conversation_id TEXT NOT NULL
+                            REFERENCES conversations(id) ON DELETE CASCADE,
+            updated_at      TEXT NOT NULL,
+            PRIMARY KEY (channel, external_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bindings_conversation
+            ON conversation_bindings(conversation_id);
+
+        DROP INDEX IF EXISTS idx_conversations_key;
+
+        CREATE INDEX IF NOT EXISTS idx_conversations_channel
+            ON conversations(channel, updated_at);
+
+        CREATE TABLE IF NOT EXISTS sent_roots (
+            message_id      TEXT PRIMARY KEY NOT NULL,
+            conversation_id TEXT NOT NULL
+                            REFERENCES conversations(id) ON DELETE CASCADE,
+            chat_id         TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sent_roots_chat
+            ON sent_roots(chat_id, created_at);
+
+        INSERT OR IGNORE INTO conversation_bindings
+            (channel, external_key, conversation_id, updated_at)
+            SELECT channel, external_key, id, updated_at FROM conversations
+            ORDER BY updated_at DESC;
         """,
     ),
 )

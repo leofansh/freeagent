@@ -13,7 +13,14 @@
 「没装 extra 时说没说人话」那两条始终跑，因为它们恰恰是没装时的行为。
 """
 
-from _docsamples import cid_pdf, encrypted_pdf, docx_bytes, textless_pdf, xlsx_bytes
+from _docsamples import (
+    _require,
+    cid_pdf,
+    encrypted_pdf,
+    docx_bytes,
+    textless_pdf,
+    xlsx_bytes,
+)
 from freeagent.services import doc_text
 from freeagent.services.doc_text import extract
 
@@ -62,6 +69,10 @@ class TestDocx:
 
     def test_broken_file_is_a_reason_not_a_crash(self, tmp_path):
         """扩展名是 .docx 但内容不是 —— 提示要指向「格式不一致」，别让用户猜。"""
+        # 这条自己拼字节、不走 ``docx_bytes``，所以得自己去要课代表：
+        # 没装 python-docx 时 ``extract`` 只会回「还没装组件」，
+        # 那时断言「打不开」是在考缺依赖，不是考解析器。
+        _require("docx")
         path = _write(tmp_path, "c.docx", b"PK\x03\x04not really a zip")
         got = extract(path)
         assert not got.ok
@@ -142,6 +153,9 @@ class TestXlsx:
 class TestPdf:
     def test_chinese_with_identity_h_and_tounicode(self, tmp_path):
         """**这条是整个 V1.226 的理由**：手写解析在这里一个字都读不出。"""
+        # 样本是手搓的（不受 extra 影响），但读它要靠 pypdf —— 缺库时
+        # ``extract`` 只会回「还没装组件」，那不是在考这条路径。
+        _require("pypdf")
         path = _write(tmp_path, "a.pdf", cid_pdf("季度汇报"))
         got = extract(path)
         assert got.ok, got.reason
@@ -161,6 +175,7 @@ class TestPdf:
         assert "密码" in got.reason, got.reason
 
     def test_not_a_pdf_at_all(self, tmp_path):
+        _require("pypdf")
         path = _write(tmp_path, "d.pdf", b"just some bytes")
         got = extract(path)
         assert not got.ok

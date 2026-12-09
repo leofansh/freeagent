@@ -287,9 +287,36 @@ class _FakeChannel:
 
 
 class _FakeSender:
+    #: 卡片那条路要的东西（``send_suggestion_card`` 会问这三个）。
+    #: 不给就等于「每收一张图都在日志里炸一次」，而炸掉的是**回执里的按钮**
+    #: —— 正文照旧、测试照绿，于是「按钮没了」这件事只能靠人眼看真机。
+    class _Config:
+        base_url = "https://open.feishu.invalid"
+
+    config = _Config()
+    timeout = 5
+
     def __init__(self, fail=False):
         self.sent = []
+        self.cards = []
         self.fail = fail
+
+    def token(self) -> str:
+        return "t-fake"
+
+    def _transport(self, url, payload, headers, timeout):
+        self.cards.append(payload)
+        return {"code": 0, "data": {"message_id": "om_fake"}}
+
+    @staticmethod
+    def _receive_id_type(open_id: str) -> str:
+        """与真 ``FeishuSender`` 同一条形状判据（V1.233）。
+
+        发卡那几条路径会先问 id 类型再发（``ou_`` = open_id、
+        其余当 user_id）。替身没有它就等于「离线全绿、真机发不出卡」——
+        测试里遇到的是 ``AttributeError``，真机上遇到的是 HTTP 400。
+        """
+        return "open_id" if (open_id or "").startswith("ou_") else "user_id"
 
     def send_text(self, chat_id, text):
         self.sent.append((chat_id, text))
@@ -330,7 +357,9 @@ class TestBridgeEnqueues:
         item = app.pending.pending()[0]
         assert item.kind == "image" and item.media_key == "k1"
         assert Path(item.path).read_bytes() == b"IMGDATA-bytes"
-        assert any("待处理队列" in t for _, t in bridge.sender.sent)
+        assert any("待处理清单" in t for _, t in bridge.sender.sent)
+        # V1.235：回执尾巴挂的是按钮，不是「打 /pending 1」那行命令教学
+        assert bridge.sender.cards, "「看待处理清单」按钮必须真的发出去"
 
     def test_capture_failure_enqueues_reference(self, env, tmp_path):
         app, _clock, _role = env
@@ -474,6 +503,9 @@ class TestChannelCanClarify:
         bridge._capture_unsupported(
             _msg(attachment=AttachmentRef("image", "k9", "image", 0)),
         )
-        reply = next(t for _, t in bridge.sender.sent if "待处理队列" in t)
+        reply = next(t for _, t in bridge.sender.sent if "待处理清单" in t)
         assert "终端" not in reply, f"飞书回话不许把人指去终端：{reply!r}"
-        assert "/pending" in reply, f"要指明在哪看：{reply!r}"
+        # V1.235 改口径：不再教人打 ``/pending <序号>``，改成挂按钮。
+        # 这两条一起钉住「把能力入口写成命令拼写课」不许复发。
+        assert "/pending" not in reply, f"别教人打命令，挂按钮就行：{reply!r}"
+        assert bridge.sender.cards, "按钮没发出去，那句「点下面按钮」就是空话"

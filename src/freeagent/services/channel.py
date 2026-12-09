@@ -346,10 +346,66 @@ class ChannelService:
             lock = self._chat_locks[chat_id] = threading.Lock()
         return lock
 
-    def _has_pending(self, chat_id: str) -> bool:
+    def _has_pending(self, conversation_key: str) -> bool:
         """这个会话正等着用户回答吗？（见上面「追问期走全局锁」的理由）"""
-        repl = self._repls.get(chat_id)
+        repl = self._repls.get(conversation_key)
         return repl is not None and getattr(repl, "_pending", None) is not None
+
+    # -- 会话键（V1.241 / 设计文档 §〇.10）------------------------------------ #
+    def conversation_key(
+        self, chat_id: str, root_id: str = "", *, root_sender: str = "",
+        sender_open_id: str = "",
+    ) -> str:
+        """这句话属于哪条会话。
+
+        四条规则，顺序即优先级（§〇.10.4）：
+
+        1. 根消息**是我们发的**（在 `sent_roots` 里）→ 归它记着的那条会话。
+           机器人自己开的话题不新开线 —— 这是整件事的地基；
+        2. 这个 `root_id` 已经是一条会话的键（我们认过它是用户话题）→ 就它；
+        3. `root_id` 不认识，但它**是说话人自己发的** → 用户新建的话题 →
+           新会话，键 = `root_id`；
+        4. 其余（含查不出发送者）→ 该 chat 的主线，键就是 `chat_id`。
+
+        **第 3 条的判据是「根消息也是这个人发的」，不是「我们不认识它」。**
+        差别至关重要：V1.90 起我们发出去的每张卡都是一个话题根，而
+        **升级前那些卡没有登记过**。若把「不认识」等同于「用户建的」，
+        用户在任意一张老卡下面回一句就会掉进一条新会话 —— 那正是 V1.238
+        记下的坑（`_last_items` 空、指代全断），比不做更坏。
+
+        第 4 条的键用**裸 chat_id** 而不是 `chat:<id>`：V1.238 起落库的
+        会话键就是这个形状，改格式等于让所有老流水「对不上号」—— 而那
+        不会报错，只会让用户觉得「昨天聊的没了」。root_id 是 `om_` 开头、
+        chat_id 是 `oc_` 开头，天然不撞。
+        """
+        root = (root_id or "").strip()
+        if not root:
+            return chat_id
+        log = getattr(self.app, "conversations", None)
+        if log is None:
+            return chat_id
+        owner = log.owner_of_root(root)
+        if owner is not None:
+            return owner.external_key
+        if log.by_key(self.channel, root) is not None:
+            return root
+        if root_sender and sender_open_id and root_sender == sender_open_id:
+            return root
+        return chat_id
+
+    def remember_card_root(self, message_id: str, chat_id: str) -> None:
+        """记下「这张卡是我们发的」，发卡之后调（V1.241）。
+
+        登记在**发出去之后**：`message_id` 是响应里回来的。漏登记的后果
+        不是报错，而是「用户在卡下面回一句，那句话掉进一条新会话」——
+        所以它必须和发卡写在一起，见 `FeishuSender.on_sent`。
+        """
+        log = getattr(self.app, "conversations", None)
+        if log is None or not (message_id or "").strip():
+            return
+        with self.app.lock:
+            conv = log.open(self.channel, chat_id)
+            log.remember_root(message_id, conv.id, chat_id)
 
     # -- 路由 --------------------------------------------------------------- #
     def handle(
@@ -359,10 +415,16 @@ class ChannelService:
         text: str,
         *,
         event_id: str | None = None,
+        conversation_key: str | None = None,
     ) -> ChannelReply:
         """处理一条消息，返回要回给用户的内容。
 
         ``sender_ids`` 收一个或多个标识，见 :meth:`is_allowed`。
+
+        ``conversation_key`` 是「这句话属于哪条会话」（由传输层用
+        :meth:`conversation_key` 算好）。**默认退回 ``chat_id``**：老调用方
+        与老测试一条都不用改，且行为与 V1.238 逐字相同 —— 没有这个话题，
+        一个 chat 就是一条线。
         """
         if not self.is_allowed(sender_ids):
             # 回给对方的仍然只有「没有权限」—— 说清「你差哪个 ID」等于给
@@ -390,19 +452,29 @@ class ChannelService:
             )
 
         sender = self._canonical(sender_ids)
-        if text.startswith("/") or self._has_pending(chat_id):
+        # 「哪条会话」与「发回哪个 chat」是两件事（V1.241）：前者是桶
+        # （`_repls` / 锁 / 流水），后者永远是飞书的 chat_id。
+        key = conversation_key or chat_id
+        if text.startswith("/") or self._has_pending(key):
             # 命令与追问期仍走**进程级**锁：
             # - 命令是读-改-写的高发区（``/role-rename``、``/merge`` 改的是
             #   组织结构），交错会真的把数据搞坏；
             # - 追问期是在接续**上一条**的半截对话。
             # 而它们通常很快 —— 真正慢的是自由文本里的模型调用。
             with self.app.lock:
-                reply = self._run(chat_id, sender, text)
+                reply = self._run(chat_id, sender, text, key)
         else:
-            with self._chat_lock(chat_id):
-                reply = self._run(chat_id, sender, text)
-        # 记流水在锁外：它只是追加一行，不该再占一次会话锁。
-        self._note(chat_id, text, reply)
+            with self._chat_lock(key):
+                reply = self._run(chat_id, sender, text, key)
+        # 记流水必须持**进程级**锁（不要改回锁外）：它虽然只是追加两行，
+        # 但结尾会 ``commit()``，而这条 sqlite 连接是所有线程共用的 ——
+        # 别人正写到「INSERT tasks 写完、task_roles 还没写」时被这一次
+        # commit 提交掉，库里就留下一条没有角色的事务。加压实测（8 线程
+        # × 20 轮）必现 ``InvariantViolation: 事务 … 没有关联角色``，
+        # 而按会话分的锁挡不住它：两条消息落在不同 chat 上，锁根本不相遇。
+        # 追加很快、也不含网络，占进程级锁的代价可以忽略。
+        with self.app.lock:
+            self._note(key, text, reply)
         return ChannelReply(
             text=self._clip(reply),
             choices=self._last_choices,
@@ -411,22 +483,22 @@ class ChannelService:
             suggestions=self._last_suggestions,
         )
 
-    def _note(self, chat_id: str, said: str, reply: str) -> None:
+    def _note(self, conversation_key: str, said: str, reply: str) -> None:
         """把这一问一答记进聊天流水（V1.238）。
 
         **记在服务层，不记在桥接**：桥接是传输层，Web 与终端不经过它，
         记在那里就只有飞书有流水。而「电脑上问一半、手机上接着看」要求
         的是**一条线有两个使用者**。
 
-        键只到 ``chat_id``，不含话题 —— 见
-        :mod:`freeagent.services.conversation_log` 里那段「为什么现在换键
-        更坏」：机器人自己开的卡话题也在同一个 chat 下，换键会让用户
-        在进度卡下面回一句就掉进另一个会话。
+        V1.241 起键是**会话键**（`ChannelService.conversation_key` 算出来的
+        那个），不再是裸 `chat_id`：话题里说的话进那条话题的流水，主聊天流
+        说的话进主线的流水。两个位置的守卫在 `conversation_key` 里，这里
+        只管记。
         """
         log = getattr(self.app, "conversations", None)
         if log is None:  # 直接构造 App 的旧测试：没有流水就照旧跑
             return
-        log.exchange(self.channel, chat_id, said, reply)
+        log.exchange(self.channel, conversation_key, said, reply)
 
     @staticmethod
     def _canonical(sender_ids: str | Iterable[str]) -> str:
@@ -446,11 +518,14 @@ class ChannelService:
                     return candidate
         return ids[0] if ids else ""
 
-    def _run(self, chat_id: str, sender_id: str, text: str) -> str:
+    def _run(self, chat_id: str, sender_id: str, text: str, key: str | None = None) -> str:
         from ..cli.app import Repl, _ChannelCtx  # 局部导入：cli 层较重
 
+        # `key` 缺省退回 chat_id：老调用方（含测试里直接调 `_run` 的那几处）
+        # 与「这个 chat 只有一条线」的情况逐字等价。
+        key = key or chat_id
         buffer = io.StringIO()
-        repl = self._repls.get(chat_id)
+        repl = self._repls.get(key)
         if repl is None:
             repl = Repl(self.app, out=buffer)
             # **新建就意味着旧的刚被 LRU 淘汰掉**（``popitem(last=False)``）。
@@ -468,14 +543,14 @@ class ChannelService:
                 repl.restore_plan()
             except Exception:  # noqa: BLE001 - 恢复不了就当没在规划
                 pass
-            self._repls[chat_id] = repl
+            self._repls[key] = repl
             while len(self._repls) > self.max_chats:
                 # 会话锁跟 Repl **一起淘汰**，否则这个字典只增不减。
                 # 刻意不在删除时解锁：可能还有别的线程正持有它。
                 self._chat_locks.pop(next(iter(self._repls)), None)
                 self._repls.popitem(last=False)   # 丢最久没用的那个会话
         else:
-            self._repls.move_to_end(chat_id)
+            self._repls.move_to_end(key)
 
         # **每条消息都要重绑 out**。踩过的坑（真在飞书里撞出来的）：
         # 上面只在**首次**创建 Repl 时把 ``buffer`` 传进构造函数，而 Repl 把它
@@ -520,6 +595,14 @@ class ChannelService:
         # check_reminders=False：提醒由 due_reminders() 单独推。
         # 顺带消费的话，一条无关消息就能把提醒吞掉（见模块 docstring）。
         repl.handle(text, check_reminders=False)
+        # `/session new` / `/session use` 改了「这个位置指着哪条会话」，
+        # 那么这个桶里的 Repl 就该换人：它的 `_last_items` / `_pending`
+        # 属于**上一条线**。留着不会报错 —— 只会让新会话的第一句「第二个」
+        # 指到旧会话的事务上，而那种错用户只能靠「它怎么答非所问」察觉。
+        # 旗子由 Repl 立（它自己知道刚切过会话），回收只能在这里做。
+        if getattr(repl, "_session_reset", False):
+            repl._session_reset = False
+            self._repls.pop(key, None)
         self._last_choices = tuple(getattr(repl, "_last_choices", ()) or ())
         self._last_plan_confirm = tuple(
             getattr(repl, "_last_plan_confirm", ()) or ())

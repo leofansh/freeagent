@@ -59,9 +59,10 @@ class _Sender:
 
 
 class _Reply:
-    def __init__(self, text: str, *, denied: bool = False) -> None:
+    def __init__(self, text: str, *, denied: bool = False, suggestions=()) -> None:
         self.text = text
         self.denied = denied
+        self.suggestions = tuple(suggestions)
 
 
 class _Channel:
@@ -71,9 +72,13 @@ class _Channel:
         self.seen = None
         self.allowed = True
 
-    def handle(self, chat_id, who, text):
+    def handle(self, chat_id, who, text, **kwargs):
         self.seen = (chat_id, who, text)
         return self.reply
+
+    def conversation_key(self, chat_id, root_id="", **_kw):
+        # V1.242：桥接会问「这句话属于哪条会话」，替身统一答「主线」。
+        return chat_id
 
     def is_allowed(self, sender_ids) -> bool:
         # 签名照抄 ChannelService.is_allowed：它**接受一个裸字符串**

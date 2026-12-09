@@ -78,10 +78,12 @@ class _Reply:
     """
 
     def __init__(self, text: str, *, denied: bool = False,
-                 task_action: tuple[str, str, str] | None = None) -> None:
+                 task_action: tuple[str, str, str] | None = None,
+                 suggestions=()) -> None:
         self.text = text
         self.denied = denied
         self.task_action = task_action
+        self.suggestions = tuple(suggestions)
 
 
 class _Role:
@@ -119,11 +121,16 @@ class _Channel:
         self.allowed = allowed
         self.app = _App(roles)
 
-    def handle(self, chat_id, sender_ids, text, *, event_id=None):
+    def handle(self, chat_id, sender_ids, text, *, event_id=None,
+               conversation_key=None):
         self.calls.append(text)
         if not self.allowed:
             return _Reply("没有权限。", denied=True)
         return self.reply
+
+    def conversation_key(self, chat_id, root_id="", **_kw):
+        # V1.242：替身只回答「都是主线」，与真实实现的第 4 条一致。
+        return chat_id
 
     def is_allowed(self, sender_ids) -> bool:
         return self.allowed

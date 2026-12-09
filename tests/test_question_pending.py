@@ -144,7 +144,10 @@ class TestMigration:
         # v40（conversations + conversation_turns，V1.238）：聊天流水，
         # 一版两张表 + 两个索引，走 _DOMAIN_STEPS（同 v19 / v36 的占位理由）。
         # 与 chat_sessions 不是一件事：那是 Web 派活页的工作单位，这是账本。
-        assert SCHEMA_VERSION == 40
+        # v41（conversation_bindings + sent_roots，V1.241）：外部键变成一条
+        # 可改的绑定（`/new` 只改指向），守卫「我们发过的根消息」；
+        # 去掉 v40 的唯一索引并回填老会话绑定（走 _DOMAIN_STEPS）。
+        assert SCHEMA_VERSION == 41
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}

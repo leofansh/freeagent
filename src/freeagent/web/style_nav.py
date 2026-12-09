@@ -55,6 +55,14 @@ STYLE_NAV_CSS = r"""  /* hidden 属性复位：作者样式的 display（inline-
      一条九行长清单 —— 去掉描边之后，组与组之间只剩这点留白可分。 */
   .menu-group { margin: 10px 4px 2px; color: var(--ink-3); font-size: 12px; }
   .menu-group:first-child { margin-top: 2px; }
+  /* 「现在」标记（V1.243）：一行小字级的状态点，不做成按钮、不用重色块 ——
+     它回答的是「某个位置正指着这条」，不是「这条最新」。最新已经由排序说了，
+     再涂一遍就是同一件事说两次。 */
+  .now-tag {
+    margin-left: 8px; padding: 1px 7px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent);
+    font-size: 11px; letter-spacing: .04em;
+  }
   /* 次级按钮（刷新 / 搜索）：实线细边 + 常规字色，不跟主按钮同级抢视线。
      统一成 .btn.ghost 而不是只认 nav button —— 聊天栏里的搜索与导航条上的
      刷新是同一类「工具」，样式必须跨区域一致（V1.148）。

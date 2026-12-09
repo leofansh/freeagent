@@ -19,7 +19,7 @@ JS_NAV = r"""// 收进「更多」下拉的视图清单。选中其中任一视�
 const MENU_VIEWS = new Set([
   "closed", "roles", "model", "week", "contacts", "promises", "pending",
   "nudge", "services", "feishu", "settings", "harness",
-  "know", "review", "owing", "learning",
+  "know", "review", "owing", "learning", "sessions",
 ]);
 
 const moreBtn = $("#more-btn");

@@ -1433,11 +1433,15 @@ class TestBridgeWorker:
         original = bridge.channel.handle
         calls: list[str] = []
 
-        def flaky(chat_id, sender_id, text, *, event_id=None):
+        def flaky(chat_id, sender_id, text, *, event_id=None,
+                  conversation_key=None):
             calls.append(text)
             if text == "/boom":
                 raise RuntimeError("炸了")
-            return original(chat_id, sender_id, text, event_id=event_id)
+            return original(
+                chat_id, sender_id, text,
+                event_id=event_id, conversation_key=conversation_key,
+            )
 
         bridge.channel.handle = flaky        # type: ignore[method-assign]
         bridge.start_worker()

@@ -17,13 +17,19 @@
 工作目录、把委派轮次分堆；这里问的是「刚才聊到哪了」。两件事混在一张表里，
 两边都会开始装对方不理解的东西。
 
-## 键是 `channel + external_key`
+## 键是 `channel + external_key`，但它只是一条**绑定**
 
-- 飞书：`("feishu", chat_id)` —— 一个私聊、一个群各一条线；
-- 终端：`("terminal", "local")`；
-- 话题键（`root_id`）留给下一步：它需要先解决「机器人自己开的卡话题
-  不能被当成新会话」，而那要先有一张「我们发过的根消息」表。现在换键，
-  用户在进度卡下面回一句就会掉进另一个会话、指代全断 —— 那比不做更坏。
+- 飞书主线：`("feishu", "chat:<chat_id>")`；
+- 飞书话题：`("feishu", "<root_id>")`（根消息 id，见 V1.241）；
+- 终端：`("terminal", "terminal:local")`。
+
+**会话不可变，绑定可变**（V1.241 / 设计文档 §〇.10.2）：外部键只是一个位置，
+「这个位置现在指着哪条会话」存在 `conversation_bindings` 里，`/new` 改的是
+那一行，会话本身不删不改。所以 `conversations` 上**没有** `(channel,
+external_key)` 唯一索引 —— 一个键可以有多条历史会话，只有一条被绑定。
+
+这条代价值得写在这里：谁绕过 :meth:`ConversationLog.open` 直接查
+`conversations`，就会看到同一个键的多条行，那是**特性不是脏数据**。
 """
 
 from __future__ import annotations
@@ -84,20 +90,131 @@ class ConversationLog:
 
     # -- 会话 --------------------------------------------------------------- #
     def open(self, channel: str, external_key: str, *, title: str = "") -> Conversation:
-        """拿到这条会话；没有就建。**幂等** —— 同一个键永远同一个 id。
+        """拿到这个位置**当前**指着的那条会话；没有就建一条并绑上。**幂等**。
 
-        `title` 只在**首次**建立时写入：它是「这条线是干什么的」的第一印象，
-        后来那句更准的话不该静默覆盖它（要改走 :meth:`rename`，显式）。
+        幂等性由绑定表保证（不是由 `conversations` 的唯一索引 —— 那条在 v41
+        去掉了，因为一个键要能有多条历史会话）。`title` 只在**首次**建立时
+        写入：它是「这条线是干什么的」的第一印象，后来那句更准的话不该静默
+        覆盖它（要改走 :meth:`rename`，显式）。
         """
-        now = self._clock.now().isoformat(timespec="seconds")
+        bound = self.by_key(channel, external_key)
+        if bound is not None:
+            return bound
+        conv = self._create(channel, external_key, title=title)
+        self.bind(channel, external_key, conv.id)
+        return conv
+
+    def reopen(self, channel: str, external_key: str, *, title: str = "") -> Conversation:
+        """把光标移到一条**新**会话上（`/new` 的服务层动作）。
+
+        旧会话不删、不改：它只是不再被绑定指向。于是「刚才那条还在吗」的
+        答案是「在，但不在这个位置了」—— 看历史走 :meth:`list_recent`。
+        """
+        conv = self._create(channel, external_key, title=title)
+        self.bind(channel, external_key, conv.id)
+        return conv
+
+    def by_key(self, channel: str, external_key: str) -> Conversation | None:
+        """这个位置现在指着哪条会话；没绑过就是 ``None``。
+
+        用它而不是「按 external_key 查 conversations」：后者在一个键有多条
+        历史时会返回任意一条，而那个错**不会抛异常**，只会答非所问。
+        """
         row = self._conn.execute(
-            "SELECT id, channel, external_key, title, created_at, updated_at"
-            " FROM conversations WHERE channel = ? AND external_key = ?",
+            "SELECT c.id, c.channel, c.external_key, c.title, c.created_at, c.updated_at"
+            " FROM conversation_bindings b"
+            " JOIN conversations c ON c.id = b.conversation_id"
+            " WHERE b.channel = ? AND b.external_key = ?",
             (channel, external_key),
         ).fetchone()
-        if row is not None:
-            return Conversation(*row)
+        return Conversation(*row) if row is not None else None
 
+    def bind(self, channel: str, external_key: str, conversation_id: str) -> None:
+        """把某个位置指向某条会话（已有指向就改）。"""
+        now = self._clock.now().isoformat(timespec="seconds")
+        self._conn.execute(
+            "INSERT INTO conversation_bindings"
+            " (channel, external_key, conversation_id, updated_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(channel, external_key) DO UPDATE SET"
+            " conversation_id = excluded.conversation_id,"
+            " updated_at = excluded.updated_at",
+            (channel, external_key, conversation_id, now),
+        )
+        self._conn.commit()
+
+    def bound_ids(self) -> set[str]:
+        """此刻**被任何位置指着**的会话 id（V1.243）。
+
+        Web「我们聊过什么」用它画「现在」那个标记。它不是「哪些会话还活着」
+        —— 会话没有生死，只有「还指着」与「不指着」（V1.241 去掉了
+        `closed_at`，理由见模块 docstring）。
+        """
+        rows = self._conn.execute(
+            "SELECT conversation_id FROM conversation_bindings"
+        ).fetchall()
+        return {row[0] for row in rows}
+
+    def turn_count(self, conversation_id: str) -> int:
+        """这条会话说过几句。列表页只要一个数字，不为此把流水全读出来。"""
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM conversation_turns WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def by_id(self, conversation_id: str) -> Conversation | None:
+        row = self._conn.execute(
+            "SELECT id, channel, external_key, title, created_at, updated_at"
+            " FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        return Conversation(*row) if row is not None else None
+
+    # -- 守卫：我们发过的根消息 --------------------------------------------- #
+    def remember_root(self, message_id: str, conversation_id: str, chat_id: str) -> None:
+        """记下「这条消息是我们发的」，以及它属于哪条会话。
+
+        为什么要它（V1.241 / 设计文档 §〇.10.4）：我们每张卡都是
+        `reply_in_thread: True` 发出去的，于是**这张卡自己就是一个话题根**。
+        用户在卡下面回一句，事件的 `root_id` 正是这张卡的 `message_id` ——
+        不认得它，那句话就会被当成「用户新建了一个话题」，落进另一条会话。
+
+        幂等：同一个 `message_id` 重复登记只是覆盖同一行（主键）。
+        """
+        message_id = (message_id or "").strip()
+        if not message_id:
+            return
+        now = self._clock.now().isoformat(timespec="seconds")
+        self._conn.execute(
+            "INSERT INTO sent_roots (message_id, conversation_id, chat_id, created_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(message_id) DO UPDATE SET"
+            " conversation_id = excluded.conversation_id,"
+            " chat_id = excluded.chat_id",
+            (message_id, conversation_id, chat_id, now),
+        )
+        self._conn.commit()
+
+    def owner_of_root(self, message_id: str) -> Conversation | None:
+        """这条根消息是我们发的吗？是的话它属于哪条会话。
+
+        返回 `None` 有明确含义：**这是一条用户自己创建的话题**（或者
+        我们没登记过的老消息）—— 那时它才算一条新会话。
+        """
+        message_id = (message_id or "").strip()
+        if not message_id:
+            return None
+        row = self._conn.execute(
+            "SELECT c.id, c.channel, c.external_key, c.title, c.created_at, c.updated_at"
+            " FROM sent_roots s JOIN conversations c ON c.id = s.conversation_id"
+            " WHERE s.message_id = ?",
+            (message_id,),
+        ).fetchone()
+        return Conversation(*row) if row is not None else None
+
+    def _create(self, channel: str, external_key: str, *, title: str = "") -> Conversation:
+        now = self._clock.now().isoformat(timespec="seconds")
         conv_id = uuid.uuid4().hex
         self._conn.execute(
             "INSERT INTO conversations"

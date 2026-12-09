@@ -156,6 +156,18 @@ HELP_SECTIONS: tuple[Section, ...] = (
         ),
     ),
     Section(
+        title="会话（设计文档 〇.10）",
+        heading="  ── 会话（设计文档 〇.10）──",
+        lines=(
+            "  /session            最近 8 条会话（新→旧，标出「现在」这条）",
+            "  /session new [标题]  开一条新线；旧线不删，随时能切回去",
+            "  /session use <序号>  切回第几条（序号取自 /session list）",
+            "  /session rename <标题>  给当前这条改个名字",
+            "  注：飞书里还有两条不用命令的路 —— 私聊右键「创建话题」＝从这句话分叉，",
+            "      话题群「新建话题」＝天然一条新线；它们与 /session new 同义。",
+        ),
+    ),
+    Section(
         title="其它",
         heading="  ── 其它 ──",
         lines=(

@@ -133,3 +133,51 @@ def test_same_task_gets_complete_role_links(svc):
     for task in app.tasks.list_all():
         assert task.role_ids, f"{task.id[:8]} 没有任何角色关联 —— 序列被打断"
         assert set(task.role_ids) <= role_ids, "角色关联指向了不存在的角色"
+
+
+#: 加压轮数。一轮 6 条撞不上那个窗口，多轮才稳定。
+STRESS_ROUNDS = 3
+
+
+def test_chat_log_commit_does_not_commit_a_half_written_task(svc):
+    """**V1.239 的真 bug**：记聊天流水那一次 commit，把别人的半截写入提交了。
+
+    `ChannelService.handle` 记流水（V1.238）原本放在锁外，理由是「只是追加
+    一行、别占会话锁」。可这条 sqlite 连接是**所有线程共用**的：A 线程正走到
+    「``INSERT tasks`` 写完、``task_roles`` 还没写」，B 线程的
+    ``ConversationLog._touch()`` 一句 ``commit()`` —— 那条没有角色的事务
+    就落库了。读写都返回成功，症状要等到下次 ``list_all()`` 水化时才炸：
+
+        InvariantViolation: 事务 … 没有关联角色，数据已损坏
+
+    按会话分的锁挡不住它（两条消息在不同 chat 上，锁根本不相遇），所以修法
+    是让写流水持**进程级**锁。
+
+    这条测试跑多轮、每轮 6 个会话：断言条数对得上，且每条都能水化
+    （``list_all()`` 本身就会校验角色关联，孤儿会在这里抛出来）。
+    """
+    service, app = svc
+    errors: list[BaseException] = []
+
+    def make(round_: int, i: int) -> None:
+        try:
+            service.handle(f"c{round_}_{i}", WHO, f"工作的第{i}件事要做")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    for round_ in range(STRESS_ROUNDS):
+        threads = [threading.Thread(target=make, args=(round_, i), daemon=True)
+                   for i in range(N_THREADS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+
+    assert not errors, (
+        "并发写流水时抛了异常：\n  "
+        + "\n  ".join(f"{type(e).__name__}: {e}" for e in errors[:4])
+    )
+    tasks = app.tasks.list_all()  # 水化会自己校验「有没有角色」
+    assert len(tasks) == STRESS_ROUNDS * N_THREADS, (
+        f"只建成 {len(tasks)}/{STRESS_ROUNDS * N_THREADS} 条"
+    )

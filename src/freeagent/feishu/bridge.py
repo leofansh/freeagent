@@ -605,7 +605,7 @@ class FeishuBridge:
         已经用一句话说清了要做什么，只是那句话被关键词误吞了（V1.228）。
         """
         try:
-            send_menu_card(
+            card_id = send_menu_card(
                 self.sender,
                 open_id=msg.sender_open_id,
                 subject="你想做什么，直接说就行",
@@ -613,6 +613,11 @@ class FeishuBridge:
                 note="一句话说给我听就好；下面这些只是常用入口，不点也没关系。",
                 chat_id=msg.chat_id,
             )
+            # V1.241：**登记这张卡是话题根**。用户最常做的事就是在这张
+            # 卡下面点「回复」接着说一句 —— 不登记，那句话的 `root_id`
+            # 就是一个我们不认识的消息，只能退回「查根消息发送者」那条
+            # 慢路（且一旦查不动就归主线，等于分桶失效）。
+            self.channel.remember_card_root(card_id, msg.chat_id)
             log.info("【菜单】已发入口卡：chat=%s", msg.chat_id)
         except Exception:
             log.warning("【菜单】发入口卡失败", exc_info=True)
@@ -1176,6 +1181,22 @@ class FeishuBridge:
         )
         return "" if problem is None else problem
 
+    def _root_is_known(self, root_id: str) -> bool:
+        """这个话题根我们认得吗（V1.241）。
+
+        认得 = 「我们发的卡」或「已经建过会话的用户话题」。认得就不必反查
+        发送者 —— 那是多一次接口调用，而话题里每条消息都会带 `root_id`，
+        一句一查等于把每句话都变慢。
+        """
+        log = getattr(self.app, "conversations", None)
+        if log is None or not root_id:
+            return False
+        channel = getattr(self.channel, "channel", "feishu")
+        return (
+            log.owner_of_root(root_id) is not None
+            or log.by_key(channel, root_id) is not None
+        )
+
     def _process(self, msg: IncomingMessage) -> None:
         # 认人先于一切（架构文档 §10 Step 0 的验收：同一人用飞书和业务系统
         # 各问一句，审计里归到同一个 user_id）。放在最前面而不是白名单之后：
@@ -1408,10 +1429,24 @@ class FeishuBridge:
             )
             return
 
+        # 只在**不认识这个根**时才反查一次发送者（多一次接口调用，见
+        # `FeishuSender.message_sender`）。认识的根（我们自己发的卡）不走这里。
+        root = (getattr(msg, "root_id", "") or "").strip()
+        root_sender = ""
+        if root and not self._root_is_known(root):
+            root_sender = self.sender.message_sender(root)
         reply = self.channel.handle(
             msg.chat_id, msg.sender_ids, msg.text,
             # 附件先收那条路已经记过去重，这里不能再记一次（见上面的说明）。
             event_id=None if received is not None else (key or None),
+            # V1.241：这句话属于哪条会话 —— 话题里说的话与主聊天流分开。
+            # 键由服务层算（四条第 1—2 条要查库），桥接只把 `root_id` 和
+            # 「根消息是谁发的」递过去。
+            conversation_key=self.channel.conversation_key(
+                msg.chat_id, root,
+                root_sender=root_sender,
+                sender_open_id=msg.sender_open_id or "",
+            ),
         )
         if reply.denied:
             # **被拒时必须打出发送者的每一层标识 + 白名单内容。**

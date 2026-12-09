@@ -75,6 +75,10 @@ KIND_ALIASES: dict[str, TaskKind] = {
 }
 
 _USAGE: dict[str, str] = {
+    "/session": "/session    最近 8 条会话（新→旧，标出「现在」这条）\n"
+    "           /session new [标题] 开一条新线（旧线不删，切得回去）\n"
+    "           /session use <序号> 切回第几条（序号取自上一屏）\n"
+    "           /session rename <标题> 给当前这条改名",
     "/today": "/today",
     "/weigh": "/weigh     代价对照：两件事撞在同一处时，把各自的代价摆出来供你拍板（只摆事实，不替你决定）\n"
     "           /weigh <序号> 记下这一板（当时那板会被冻结，7 天后与现在并排对质）",
@@ -369,6 +373,10 @@ CHANNEL_FEISHU = "feishu"
 #: 要改的是**一处名单**，而不是散落在各处的等值比较。
 PUSH_CHANNELS = frozenset({CHANNEL_FEISHU})
 
+#: ``/session list`` 一屏最多几条。八条的理由很实际：手机上一屏能看完，
+#: 而序号也只有一位数 —— 「/session use 11」在飞书里是没有意义的输入。
+SESSION_LIST = 8
+
 
 @dataclass(frozen=True, slots=True)
 class _ChannelCtx:
@@ -465,6 +473,13 @@ class Repl:
         #: 与 ``_last_task_action`` 同归属 —— 属于「那一条回复」的卡，
         #: channel 每条消息清空（见 services/channel.py 的重置点）。
         self._last_suggestions: tuple[tuple[str, str, str], ...] = ()
+        #: 本轮刚刚**切换了会话**（``/session new`` / ``/session use``）。
+        #:
+        #: 由通道层读一次并回收这个桶里的 Repl（见 `ChannelService._run`）：
+        #: 换了线，指代状态（``_last_items`` / ``_pending`` / ``_plan``）就
+        #: 不该跟着走 —— 但清空动作发生在本对象内部，而「这桶该换人」只有
+        #: 持有 ``_repls`` 的通道层能做，所以留一个旗子交接。
+        self._session_reset = False
         #: 远程来源。**刻意做成构造参数而不是全局** —— 这样「谁发起的」
         #: 是显式传入的，不会因为某个 handler 忘了传递就静默变成「来自终端」。
         self.channel_ctx = channel_ctx
@@ -1329,6 +1344,7 @@ class Repl:
             "/role-del": self._cmd_role_del,
             "/task-del": self._cmd_task_del,
             "/merge": self._cmd_merge,
+            "/session": self._cmd_session,
             "/new": self._cmd_new,
             "/delegate": self._cmd_delegate,
             "/task": self._cmd_task,
@@ -2804,6 +2820,135 @@ class Repl:
         )
 
     # ---- 建事务 ---- #
+    # ---- 会话（设计文档 §〇.10.6 / V1.243）---- #
+    def _session_where(self) -> tuple[str, str]:
+        """当前这句话落在**哪个位置**（通道 + 外部键）。
+
+        它只是位置，不是会话 ——「这个位置现在指着哪条会话」由绑定表回答。
+        终端没有 ``channel_ctx``，用 ``("terminal", "terminal:local")``：
+        与 V1.238 起落库的形状一致，改格式会让老流水对不上号。
+        """
+        ctx = self.channel_ctx
+        if ctx is None:
+            return CHANNEL_TERMINAL, "terminal:local"
+        return ctx.channel, ctx.chat_id
+
+    def _session_rows(self, log) -> list:
+        """这个位置上最近看得到的几条会话（新→旧，最多 :data:`SESSION_LIST`）。
+
+        **列表与 ``use`` 用同一份计算**：序号是「这一刻这一屏的第几条」，
+        不是持久 id。两者各算一次就会出现「照着序号敲过去却是另一条」——
+        那种错不报异常，只会答非所问。
+        """
+        channel, _ = self._session_where()
+        rows = [c for c in log.list_recent(limit=200) if c.channel == channel]
+        return rows[:SESSION_LIST]
+
+    def _cmd_session(self, args: list[str]) -> None:
+        """会话：看、开新的、切回去、改名（§〇.10.6）。
+
+        **为什么命令叫 ``/session`` 而不是设计稿里的 ``/new`` / ``/sessions``**：
+        ``/new`` 在本仓早就被「新建事务」占着（``/new <角色> | <描述>``），
+        再挂一个同名命令就是**静默覆盖**——那正是 V1.x 里 ``/plan`` 撞名的
+        老坑。一个命名空间 + 子命令既躲开撞名，也把「会话」这件事说成
+        一件事，而不是三个散落的动词。
+        """
+        log = getattr(self.app, "conversations", None)
+        if log is None:
+            self._say("这个入口没有会话账本（未启用流水）。")
+            return
+        channel, key = self._session_where()
+        sub = (args[0].lower() if args else "")
+        # `/session 3` 与 `/session use 3` 同义：人看着一屏编号，手就会直接敲数字。
+        # 少一层「用法」提示，代价是完全没有的 —— 数字不可能是一个子命令名。
+        if sub.isdigit():
+            args = ["use", sub]
+            sub = "use"
+
+        if sub in ("", "list", "ls"):
+            rows = self._session_rows(log)
+            cur = log.by_key(channel, key)
+            out = [f"会话（{channel}，最近 {len(rows)} 条，新→旧）："]
+            for i, conv in enumerate(rows, 1):
+                mark = " ←现在" if cur is not None and conv.id == cur.id else ""
+                out.append(
+                    f"  {i}. {conv.title or '(未命名)'}"
+                    f" · {conv.updated_at[:16].replace('T', ' ')}{mark}"
+                )
+            if not rows:
+                out.append("  （还没有会话，说一句话就有第一条）")
+            out.append("用法：/session new [标题] 开新的 · /session use <序号> 切回去")
+            self._say("\n".join(out))
+            return
+
+        if sub in ("new", "n"):
+            title = " ".join(args[1:]).strip()
+            conv = log.reopen(channel, key, title=title)
+            # 新线不该继承旧线的指代：`_last_items` / `_pending` / `_plan`
+            # 都是「刚才那句话」的状态。清在这里、由通道层回收 Repl
+            # （见 `ChannelService._run` 对 `_session_reset` 的处理）。
+            self._forget_references()
+            self._session_reset = True
+            self._say(
+                f"已开新会话「{conv.title or '(未命名)'}」。"
+                "旧会话没删，/session list 还能切回去。"
+            )
+            return
+
+        if sub in ("use", "switch", "resume"):
+            if len(args) < 2 or not args[1].isdigit():
+                self._usage("/session use <序号>")
+                return
+            rows = self._session_rows(log)
+            idx = int(args[1])
+            if idx < 1 or idx > len(rows):
+                self._say(
+                    f"没有第 {idx} 条（现在一共 {len(rows)} 条）。"
+                    "/session list 看一遍再敲。"
+                )
+                return
+            conv = rows[idx - 1]
+            log.bind(channel, key, conv.id)
+            self._forget_references()
+            self._session_reset = True
+            out = [f"切到「{conv.title or '(未命名)'}」· {conv.external_key}"]
+            # 摆出这条线最后几句**原文**，不替它总结：流水是账本，
+            # 让用户自己认「是不是这条」比任何摘要都准。
+            for turn in log.recent(conv.id, limit=4):
+                who = "我" if turn.role == "user" else "你"
+                out.append(f"  {who}：{turn.text}")
+            if len(out) == 1:
+                out.append("  （这条还没说过话）")
+            self._say("\n".join(out))
+            return
+
+        if sub in ("rename", "title"):
+            title = " ".join(args[1:]).strip()
+            cur = log.by_key(channel, key)
+            if cur is None:
+                self._say("这个位置还没有会话。")
+                return
+            if not title:
+                self._usage("/session rename <新标题>")
+                return
+            log.rename(cur.id, title)
+            self._say(f"已改名为「{title}」。")
+            return
+
+        self._usage("/session [list|new [标题]|use <序号>|rename <标题>]")
+
+    def _forget_references(self) -> None:
+        """丢掉「刚才那句话」的指代状态。切会话/开新会话时必须调。
+
+        不清的后果是**静默错答**：新会话第一句说「第二个」，而
+        ``_last_items`` 还是上一条线的 —— 它不会报错，只会答错人。
+        """
+        self._last_items = []
+        self._pending = None
+        self._plan = []
+        self._last_plan_confirm = ()
+        self._mode = MODE_BUILD
+
     def _cmd_new(self, args: list[str]) -> None:
         if len(args) < 2:
             self._usage("/new")

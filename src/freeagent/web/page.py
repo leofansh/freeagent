@@ -50,6 +50,7 @@ from .js_pending import JS_PENDING
 from .js_nudge import JS_NUDGE
 from .js_model import JS_MODEL
 from .js_week import JS_WEEK
+from .js_sessions import JS_SESSIONS
 from .js_harness import JS_HARNESS
 from .js_learning import JS_LEARNING
 from .js_chat_probe import JS_CHAT_PROBE
@@ -238,6 +239,10 @@ INDEX_HTML = (
             # 深链 data-view=learning）。只用 JS_CORE 的 el/esc/api/post/toast
             # 与 js_boot 的 load/view，必须在 JS_BOOT 之前进页面。
             JS_LEARNING,
+            # sessions（V1.243）提供 renderSessions（「回顾」组里那段 +
+            # 深链 data-view=sessions）。只用 JS_CORE 的 el/esc/api，
+            # 必须在 JS_BOOT 之前进页面。
+            JS_SESSIONS,
             # chat_probe（V1.205）提供 chatProbe（对话页进门出抽认卡），由
             # JS_CHAT 的 loadChat 末尾调用；用 JS_CORE 的 el/api/post/toast
             # 与 chatKey，必须在 JS_CHAT 之后、JS_BOOT 之前进页面。

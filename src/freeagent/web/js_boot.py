@@ -203,8 +203,9 @@ async function load(next) {
       if (superseded()) return;
       return;
     }
-    if (view === "week" || view === "harness") {
-      await (view === "week" ? renderWeek(root) : renderHarness(root));
+    if (view === "week" || view === "harness" || view === "sessions") {
+      await (view === "week" ? renderWeek(root)
+        : view === "sessions" ? renderSessions(root) : renderHarness(root));
       if (superseded()) return;
       return;
     }

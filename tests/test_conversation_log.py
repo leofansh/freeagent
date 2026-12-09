@@ -16,6 +16,7 @@ LRU —— **重启即丢**。于是「电脑上问一半、手机上接着看�
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ from freeagent.services.conversation_log import (
     ConversationLog,
 )
 from freeagent.services.sorting import EnergyWindows
+from freeagent.storage.db import connect, migrate
 
 
 def _build(db: Path, clock: FrozenClock) -> App:
@@ -102,6 +104,162 @@ class TestTurns:
         log.exchange("feishu", "a", "一", "好")
         log.exchange("feishu", "b", "二", "好")
         assert [c.external_key for c in log.list_recent()][:2] == ["b", "a"]
+
+
+class TestBindings:
+    """会话不可变、绑定可变（V1.241 / 设计文档 §〇.10.2）。
+
+    这一层守的是「一个位置现在指着哪条会话」：`/new` 改的是指向，不是会话。
+    如果哪天有人把唯一索引加回来，`reopen` 会直接抛约束错误 —— 那正是
+    这些用例存在的原因。
+    """
+
+    def test_open_is_idempotent_through_binding(self, app: App) -> None:
+        log = app.conversations
+        conv = log.open("feishu", "chat:oc_1")
+        assert log.by_key("feishu", "chat:oc_1") is not None
+        assert log.by_key("feishu", "chat:oc_1").id == conv.id
+        assert log.by_key("feishu", "chat:oc_other") is None, (
+            "没绑过的位置不该凭空有一条会话"
+        )
+
+    def test_reopen_moves_the_cursor_and_keeps_the_old_line(self, app: App) -> None:
+        log = app.conversations
+        old = log.open("feishu", "chat:oc_1")
+        log.exchange("feishu", "chat:oc_1", "旧线第一句", "好")
+
+        fresh = log.reopen("feishu", "chat:oc_1")
+        assert fresh.id != old.id
+        assert log.by_key("feishu", "chat:oc_1").id == fresh.id, "光标必须移到新线"
+        assert [t.text for t in log.recent(old.id)] == ["旧线第一句", "好"], (
+            "旧线不删不改 —— 它只是不再被绑定指向"
+        )
+
+    def test_one_key_can_hold_several_conversations(self, app: App) -> None:
+        """这条钉的是「v40 那条唯一索引已经拿掉」：同一个键要能有多条历史。
+
+        拿掉它的理由不是美观：`/new` 要在同一个位置上开新线，唯一索引会让
+        它撞约束 —— 症状是「一说 /new 就报错」，而不是静默。
+        """
+        log = app.conversations
+        log.open("feishu", "chat:oc_1")
+        log.reopen("feishu", "chat:oc_1")
+        same_key = [c for c in log.list_recent() if c.external_key == "chat:oc_1"]
+        assert len(same_key) == 2
+
+    def test_exchange_follows_the_binding(self, app: App) -> None:
+        """切段之后说的话进**新**会话 —— 否则「/new」只是换了个名字。"""
+        log = app.conversations
+        log.reopen("feishu", "chat:oc_1")
+        log.exchange("feishu", "chat:oc_1", "新线第一句", "好")
+        current = log.by_key("feishu", "chat:oc_1")
+        assert [t.text for t in log.recent(current.id)] == ["新线第一句", "好"]
+
+
+class TestUpgradeFromV40:
+    def test_old_conversations_get_a_binding_on_upgrade(self, tmp_path: Path) -> None:
+        """v40 → v41 的回填：老会话必须自己认领一个绑定。
+
+        不回填的症状很难查 —— 升级后第一次 `open()` 找不到绑定，于是给每条
+        老会话**再造一条新的**，用户看到的是「流水全没了」，而库里数据好好的。
+        """
+        db = tmp_path / "agent.db"
+        conn = connect(db)
+        try:
+            migrate(conn, target=40)   # 一个精确的 v40 库：有 conversations、没有绑定表
+            now = "2026-01-01T00:00:00"
+            conn.execute(
+                "INSERT INTO conversations (id, channel, external_key, title,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("legacy", "feishu", "oc_old", "", now, now),
+            )
+            conn.commit()
+
+            migrate(conn)              # 升到当前版本
+            log = ConversationLog(conn, FrozenClock(datetime(2026, 1, 2, 9, 0)))
+            assert log.by_key("feishu", "oc_old").id == "legacy"
+        finally:
+            conn.close()
+
+
+class TestGuardAndKeys:
+    """话题 → 会话的四条判据（V1.241 / 设计文档 §〇.10.4）。
+
+    这一组守的是一个**不对称**：机器人自己开的话题必须归主线，用户自己
+    新建的话题才算新会话。判错的两种方向代价不同 ——
+    把我们的卡当用户话题，用户在卡下回一句就断线（最常见的动作）；
+    把用户话题当主线，只是「新话题没有独立上下文」（少一个功能）。
+    所以**不确定就归主线**，用例把这条也钉住了。
+    """
+
+    def _channel(self, app: App) -> ChannelService:
+        return ChannelService(
+            app, allowed_senders=frozenset({"ou_me"}), channel="feishu"
+        )
+
+    def test_remember_root_links_message_to_conversation(self, app: App) -> None:
+        log = app.conversations
+        conv = log.open("feishu", "oc_1")
+        log.remember_root("om_card_1", conv.id, "oc_1")
+        log.remember_root("om_card_1", conv.id, "oc_1")   # 幂等
+        assert log.owner_of_root("om_card_1").id == conv.id
+        assert log.owner_of_root("om_unknown") is None
+
+    def test_flat_message_belongs_to_the_main_line(self, app: App) -> None:
+        channel = self._channel(app)
+        assert channel.conversation_key("oc_1") == "oc_1"
+
+    def test_our_own_card_thread_belongs_to_main_line(self, app: App) -> None:
+        """我们发的卡自己就是话题根 —— 在它下面说话**不能**算新会话。"""
+        log = app.conversations
+        conv = log.open("feishu", "oc_1")
+        log.remember_root("om_card_1", conv.id, "oc_1")
+
+        channel = self._channel(app)
+        assert channel.conversation_key("oc_1", "om_card_1") == "oc_1"
+
+    def test_user_created_topic_gets_its_own_key(self, app: App) -> None:
+        """用户对**自己**的消息创建话题 → 新会话，键是那条消息的 id。"""
+        channel = self._channel(app)
+        key = channel.conversation_key(
+            "oc_1", "om_user_msg", root_sender="ou_me", sender_open_id="ou_me"
+        )
+        assert key == "om_user_msg"
+
+    def test_unknown_root_falls_back_to_main_line(self, app: App) -> None:
+        """查不出发送者（接口失败 / 老卡）时归主线 —— 失败方向是保守的那个。"""
+        channel = self._channel(app)
+        assert channel.conversation_key("oc_1", "om_unknown") == "oc_1"
+        assert channel.conversation_key(
+            "oc_1", "om_unknown", root_sender="ou_someone_else",
+            sender_open_id="ou_me",
+        ) == "oc_1"
+
+    def test_known_user_topic_keeps_its_key_afterwards(self, app: App) -> None:
+        """认过一次之后就不再反查：第二条消息直接按已建的绑定走。"""
+        channel = self._channel(app)
+        app.conversations.open("feishu", "om_user_msg")
+        assert channel.conversation_key("oc_1", "om_user_msg") == "om_user_msg"
+
+    def test_topic_and_main_line_do_not_mix(self, app: App) -> None:
+        """两条线的流水互不相干 —— 这才是「一个话题一个上下文」。"""
+        channel = self._channel(app)
+        channel.handle("oc_1", "ou_me", "主线第一句")
+        channel.handle(
+            "oc_1", "ou_me", "话题里第一句", conversation_key="om_user_msg"
+        )
+
+        main = app.conversations.by_key("feishu", "oc_1")
+        topic = app.conversations.by_key("feishu", "om_user_msg")
+        assert [t.text for t in app.conversations.recent(main.id)][0] == "主线第一句"
+        assert [t.text for t in app.conversations.recent(topic.id)][0] == "话题里第一句"
+
+    def test_each_conversation_has_its_own_repl(self, app: App) -> None:
+        """指代不串台：两个话题各一个 `Repl`，不是共用一个。"""
+        channel = self._channel(app)
+        channel.handle("oc_1", "ou_me", "主线一句")
+        channel.handle("oc_1", "ou_me", "话题一句", conversation_key="om_user_msg")
+        assert set(channel._repls) == {"oc_1", "om_user_msg"}
 
 
 class TestSurvivesRestart:

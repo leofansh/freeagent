@@ -178,4 +178,7 @@ class TestMigration:
         # v39（reminder_sends，V1.234）：到点提醒的去重令牌（单语句 CREATE TABLE）。
         # v40（conversations + conversation_turns，V1.238）：聊天流水
         # （一版两张表 + 两个索引，走 _DOMAIN_STEPS）。
-        assert SCHEMA_VERSION == 40
+        # v41（conversation_bindings + sent_roots，V1.241）：会话绑定可变、
+        # 守卫「我们发过的根消息」；**去掉** v40 的唯一索引（一个键要能有多条
+        # 历史会话，只有一条被绑定），并回填老会话的绑定（走 _DOMAIN_STEPS）。
+        assert SCHEMA_VERSION == 41

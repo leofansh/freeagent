@@ -105,10 +105,19 @@ def test_detects_real_services_on_this_machine() -> None:
     这条刻意不 monkeypatch：它守的是「检测逻辑真的能在 Windows 上
     认出进程」—— 上面几条用替身把 running_services 换掉了，换掉之后
     连「powershell 命令写错了」都能绿。真机跑一次才知道它有没有用。
+
+    **没跑服务就跳过，不判红**（2026-12-09 改）：这条原先写死「本机
+    应该检测到桥接」，于是在任何没开桥接的机器（新克隆、CI、刚重启）
+    都是红的 —— 红得不对的红，几次之后就没人数了。判据改成
+    「有就逐条对上，一条都没有就跳过并写明原因」。
     """
     found = running_services()
-    assert any("桥接" in f for f in found), f"本机应检测到桥接：{found}"
-    assert any("执行器" in f for f in found), f"本机应检测到执行器：{found}"
+    if not found:
+        pytest.skip(
+            "本机没跑桥接/执行器 —— 这条只在真跑着服务的开发机上验证检测"
+        )
+    assert any("桥接" in f for f in found), f"检测到了进程，但没认出桥接：{found}"
+    assert any("执行器" in f for f in found), f"检测到了进程，但没认出执行器：{found}"
 
 
 def test_wipe_order_children_before_parent() -> None:

@@ -47,6 +47,9 @@ const NAV_GROUPS = {
   ]],
   review: ["回顾", [
     ["week", "周回顾", () => renderWeek($("#root"))],
+    // 聊过的会话（V1.243 / 〇.10.6）：与「周回顾」并列 —— 两个都是**回头看**，
+    // 一个看做过的事，一个看说过的话。会话是对象，所以它得有个能被看见的地方。
+    ["sessions", "我们聊过什么", () => renderSessions($("#root"))],
     ["closed", "已结束", async () => {
       const d = await api("/api/all?scope=closed");
       renderList(d, "还没有已结束的事务。");
