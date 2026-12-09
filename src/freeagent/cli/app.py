@@ -2887,7 +2887,7 @@ class Repl:
             # 新线不该继承旧线的指代：`_last_items` / `_pending` / `_plan`
             # 都是「刚才那句话」的状态。清在这里、由通道层回收 Repl
             # （见 `ChannelService._run` 对 `_session_reset` 的处理）。
-            self._forget_references()
+            self.forget_references()
             self._session_reset = True
             self._say(
                 f"已开新会话「{conv.title or '(未命名)'}」。"
@@ -2909,7 +2909,7 @@ class Repl:
                 return
             conv = rows[idx - 1]
             log.bind(channel, key, conv.id)
-            self._forget_references()
+            self.forget_references()
             self._session_reset = True
             out = [f"切到「{conv.title or '(未命名)'}」· {conv.external_key}"]
             # 摆出这条线最后几句**原文**，不替它总结：流水是账本，
@@ -2937,11 +2937,15 @@ class Repl:
 
         self._usage("/session [list|new [标题]|use <序号>|rename <标题>]")
 
-    def _forget_references(self) -> None:
+    def forget_references(self) -> None:
         """丢掉「刚才那句话」的指代状态。切会话/开新会话时必须调。
 
         不清的后果是**静默错答**：新会话第一句说「第二个」，而
         ``_last_items`` 还是上一条线的 —— 它不会报错，只会答错人。
+
+        **公开名**而不是 ``_forget_references``（V1.244）：Web 的会话写口
+        （``web/endpoints_sessions_write.py``）换完绑定也要清一次，跨模块
+        伸手进私有名要不得。
         """
         self._last_items = []
         self._pending = None

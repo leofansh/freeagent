@@ -31,6 +31,23 @@ JS_SESSIONS = r"""async function renderSessions(root) {
     return;
   }
   root.appendChild(el("h2", null, "我们聊过什么"));
+  // 「开一条新线」只对**本通道**的会话有意义：跨通道切会让流水合并而指代
+  // 不合并（见 endpoints_sessions_write 的模块说明），所以服务端会拒。
+  const news = el("button", "btn", "开一条新线");
+  news.onclick = async () => {
+    news.disabled = true;
+    try {
+      await api("/api/sessions/new", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "" }) });
+      toast("已开新会话");
+      await load("chat");
+    } catch (e) {
+      toast("开新会话失败：" + e.message);
+      news.disabled = false;
+    }
+  };
+  root.appendChild(news);
   if (!d.items.length) {
     root.appendChild(el("div", "note",
       "还没聊过 —— 在飞书里说一句就有第一条（这里列的是聊过的全部，不会因为换了一条就消失）。"));
@@ -58,7 +75,51 @@ JS_SESSIONS = r"""async function renderSessions(root) {
     // 位置只说在最后一行：它是「这句话从哪儿来」的注脚，不是标题的一部分。
     card.appendChild(el("div", "note",
       esc(c.key) + " · 共 " + c.turn_count + " 句"));
+    card.appendChild(actionsFor(c));
     root.appendChild(card);
   });
   root.appendChild(el("div", "note", esc(d.note)));
+}
+
+// 每张卡两枚动作。**只在 Web 自己的线上出现**：飞书那条切过来会让上下文
+// 断在半截（指代按会话分桶、不跨进程），所以那两枚按钮给的是命令行去处，
+// 不是「在这里点一下就接着聊」——后者是个会骗人的按钮。
+function actionsFor(c) {
+  const bar = el("div", "meta");
+  if (c.channel !== "web") {
+    bar.appendChild(el("span", null,
+      "这条线在" + esc(c.channel_label) + "里继续说（" + esc(c.key) + "）"));
+    return bar;
+  }
+  const use = el("button", "btn ghost", "在这条上接着说");
+  use.onclick = async () => {
+    use.disabled = true;
+    try {
+      await api("/api/sessions/" + encodeURIComponent(c.id) + "/use",
+        { method: "POST" });
+      toast("已切回「" + (c.title || "未命名") + "」");
+      await load("chat");
+    } catch (e) {
+      toast("切换失败：" + e.message);
+      use.disabled = false;
+    }
+  };
+  bar.appendChild(use);
+
+  const ren = el("button", "btn ghost", "改名");
+  ren.onclick = async () => {
+    const title = (prompt("这条会话叫什么？", c.title || "") || "").trim();
+    if (!title) return;
+    try {
+      await api("/api/sessions/" + encodeURIComponent(c.id) + "/rename",
+        { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title }) });
+      toast("已改名");
+      await renderSessions($("#root"));
+    } catch (e) {
+      toast("改名失败：" + e.message);
+    }
+  };
+  bar.appendChild(ren);
+  return bar;
 }"""

@@ -34,6 +34,7 @@ from . import (
     endpoints_promise,
     endpoints_read,
     endpoints_services,
+    endpoints_sessions_write,
     endpoints_settings,
     endpoints_system,
     endpoints_write,
@@ -61,7 +62,8 @@ def dispatch_post(
     if parts == ["api", "task"]:
         return HTTPStatus.CREATED, endpoints_write.create_task(app, read_body())
 
-    for route in (route_role, route_task_roles, route_learning):
+    for route in (route_role, route_task_roles, route_learning,
+                  endpoints_sessions_write.route):
         routed = route(app, parts, read_body)
         if routed is not None:
             return routed
@@ -98,9 +100,7 @@ def dispatch_post(
             app, read_body()
         )
 
-    # 委派实时交互（12.8 / V1.35）。三条都是「点一下就改授权状态」，
-    # 全部 POST-only —— 与 delegate/projects 同一条纪律：能被预取的
-    # 方法绝不能挂在改变安全状态的操作上。
+    # 委派实时交互（12.8 / V1.35）：点一下就改授权状态，全部 POST-only。
     if (len(parts) == 4 and parts[:3] == ["api", "delegate", "approvals"]):
         return HTTPStatus.OK, endpoints_delegate_action.approval_action(
             app, parts[3], read_body()
@@ -119,10 +119,7 @@ def dispatch_post(
             app, parts[3], read_body()
         )
 
-    # 陈旧委派的恢复动作（12.11.1 / V1.39）：重新派发 / 放弃。
-    # 与上面三条同一条纪律：改状态的操作只走 POST，绝不挂 GET。
-    # 放在 ``approvals`` / ``questions`` 之后、``tasks`` 命名空间下，
-    # 与「待批项按 credential」的路径天然不相撞。
+    # 陈旧委派的恢复动作（12.11.1 / V1.39）：重新派发 / 放弃。改状态，POST-only。
     if (len(parts) == 5 and parts[:3] == ["api", "delegate", "tasks"]
             and parts[4] in ("redispatch", "drop")):
         if parts[4] == "redispatch":

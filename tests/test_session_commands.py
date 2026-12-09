@@ -25,7 +25,13 @@ import io
 import pytest
 
 from freeagent.app import App
-from freeagent.cli.app import CHANNEL_FEISHU, CHANNEL_TERMINAL, Repl, _ChannelCtx
+from freeagent.cli.app import (
+    CHANNEL_FEISHU,
+    CHANNEL_TERMINAL,
+    CHANNEL_WEB,
+    Repl,
+    _ChannelCtx,
+)
 from freeagent.services.channel import ChannelService
 
 
@@ -186,6 +192,78 @@ class TestWebReadPort:
         assert "/api/sessions" in routes.READ_ROUTES
         posts = getattr(routes_write, "WRITE_ROUTES", {})
         assert "/api/sessions" not in posts, "读口不该带写入口"
+
+
+class TestWebWritePort:
+    """Web 的会话写口（`/api/sessions/new`、`/<id>/use`、`/<id>/rename`）。
+
+    只测**规则**，不测 HTTP 机制 —— 路由怎么派是 `server.py` 的事；这里要钉的
+    是「哪些会话允许切、切完指代有没有清、空标题收不收」。
+    """
+
+    def test_new_moves_the_web_position_and_keeps_the_old_line(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+
+        log = app.conversations
+        first = log.open(CHANNEL_WEB, w.KEY, title="旧的")
+        w.session_new(app, {"title": "新的"})
+
+        now = log.by_key(CHANNEL_WEB, w.KEY)
+        assert now is not None and now.id != first.id
+        assert log.by_id(first.id) is not None, "旧线不删，切得回去"
+
+    def test_use_switches_back(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+
+        log = app.conversations
+        old = log.open(CHANNEL_WEB, w.KEY, title="旧的")
+        w.session_new(app, {"title": "新的"})
+        w.session_use(app, old.id)
+        assert log.by_key(CHANNEL_WEB, w.KEY).id == old.id
+
+    def test_use_refuses_a_conversation_from_another_channel(self, app: App) -> None:
+        """跨通道切换会让流水合并而指代不合并 —— 断在半截还不说原因。
+
+        所以这里**明确拒绝**并指出原通道：那是一条能走的路，不是死胡同。
+        """
+        from freeagent.domain import FreeAgentError
+        from freeagent.web import endpoints_sessions_write as w
+
+        feishu = app.conversations.open("feishu", "oc_1", title="飞书那条")
+        with pytest.raises(FreeAgentError) as caught:
+            w.session_use(app, feishu.id)
+        assert "feishu" in str(caught.value)
+
+    def test_rename_rejects_an_empty_title(self, app: App) -> None:
+        from freeagent.domain import FreeAgentError
+        from freeagent.web import endpoints_sessions_write as w
+
+        conv = app.conversations.open(CHANNEL_WEB, w.KEY, title="有名字")
+        with pytest.raises(FreeAgentError):
+            w.session_rename(app, conv.id, {"title": "   "})
+
+    def test_switch_forgets_web_repl_references(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+
+        app.web_repl = _repl(app, chat_id="web")
+        app.web_repl._last_items = ["task-1"]
+        w.session_new(app, {})
+        assert app.web_repl._last_items == []
+
+    def test_write_paths_are_not_on_the_read_table(self) -> None:
+        from freeagent.web import routes
+
+        for path in (
+            "/api/sessions/new",
+            "/api/sessions/x/use",
+            "/api/sessions/x/rename",
+        ):
+            assert path not in routes.READ_ROUTES, (
+                "改绑定的动作不能挂在 GET 上（浏览器预取、<img src> 都会自动发）"
+            )
+
+
+class TestReferencesDoNotFollow:
     def test_new_session_forgets_what_second_meant(self, app: App) -> None:
         repl = _repl(app)
         _run(repl, "/session new 甲")
