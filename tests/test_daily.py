@@ -1,13 +1,15 @@
-"""每日「该看总览」主动推送（设计文档 11.21 / V1.60）。
+"""每日「该看总览」主动推送（设计文档 11.21 / V1.60 / V1.233）。
 
-服务层 :meth:`ChannelService.due_daily` / ``confirm_daily`` 的契约：
-**只在有事时推、每天一次去重、quiet_hours 压后不落令牌、只摆事实**。
+服务层 :meth:`ChannelService.due_daily` / ``release_daily`` 的契约：
+**只在有事时推、每天一次（坑先占）、quiet_hours 压后不占坑、只摆事实**。
 
 最该被锁住的四条反直觉行为（与 V1.58 角标同口径，不自算判定）：
 
 1. 空的一天**不推**「今天没事」的噪音 —— 全空返回空串。
-2. 取而不确认 = 还没送达，明天/下一轮还得推；确认后才落 ``day`` 令牌。
-3. quiet_hours 窗口内返回压后说明、**不落令牌**，窗口一过自然再推。
+2. **占坑式去重（V1.233）**：``due_daily`` 返回正文时今天的令牌**已经落库**；
+   再调一次就是空 —— 两个进程同时轮询也只推一份（「先检查、送达后再确认」
+   的两步写在跨进程下会双双过检查，真机实测同一天推四条）。
+3. quiet_hours 窗口内返回压后说明、**不占坑**，窗口一过自然再推。
 4. 只报数 + 关键标题，不替用户决定先做哪个；今天标题最多列前 3 条。
 """
 
@@ -81,16 +83,38 @@ class TestDailyDigestService:
         batch = channel.due_daily()
         assert "承诺逾期" in batch.text
 
-    def test_confirm_dedups_same_day(self, env):
+    def test_claim_dedups_same_day(self, env):
+        """**占坑式（V1.233）**：第一次取正文时令牌已落，第二次就是空。
+
+        旧契约「取而不确认、送达后再确认」是两步：两个桥接进程同时轮询时
+        都会过了检查、都没落令牌 —— 真机 2026-12-09 09:03 同一天推了四条
+        同文总览。现在 ``INSERT OR IGNORE`` 一条语句查 + 落，跨进程原子。
+        """
         app, channel, _, role = env
         _today(app, role)
         first = channel.due_daily()
         assert first.text, "第一次该推出去"
-        # 取而不确认 = 还没送达，令牌不落，下一轮还得推（同设计文档 9.2）。
-        assert channel.due_daily().text, "未确认前不该消失"
-        channel.confirm_daily(first)
-        assert channel.due_daily().text == "", "确认后当天不再推"
-        assert app.daily_digests.already_sent("2026-10-23")
+        assert app.daily_digests.already_sent("2026-10-23"), "取正文即占坑"
+        # 不需要任何确认动作：第二个进程 / 下一轮再来取，就是空。
+        assert channel.due_daily().text == "", "占坑后当天不再推"
+
+    def test_release_returns_the_claim(self, env):
+        """推送没送达退坑：退了之后下一轮还能再占再推。"""
+        app, channel, _, role = env
+        _today(app, role)
+        first = channel.due_daily()
+        assert first.text
+        channel.release_daily(first)
+        assert not app.daily_digests.already_sent("2026-10-23")
+        again = channel.due_daily()
+        assert again.text, "退坑后下一轮该能再推"
+
+    def test_claim_blocked_by_another_process(self, env):
+        """别的进程已占坑（令牌已在表里）→ 本进程空手而回。"""
+        app, channel, _, role = env
+        _today(app, role)
+        assert app.daily_digests.claim("2026-10-23", NOW)
+        assert channel.due_daily().text == "", "坑被占时不再出正文"
 
     def test_quiet_hours_postpones_without_token(self, env):
         app, channel, _, role = env
@@ -98,8 +122,7 @@ class TestDailyDigestService:
         app.quiet_hours = QuietHours(time(8, 0), time(10, 0))
         batch = channel.due_daily()
         assert "安静窗口内" in batch.text
-        assert batch.day is None, "窗口内不落令牌，窗口过自然再推"
-        channel.confirm_daily(batch)  # 即便调用方误确认，也不该落
+        assert batch.day is None, "窗口内不占坑，窗口过自然再推"
         assert not app.daily_digests.already_sent("2026-10-23")
 
 
@@ -152,4 +175,5 @@ class TestMigration:
         # v37（learning_items，V1.203）：学习单元与到期抽测（单语句 CREATE TABLE）。
         # v38（users + user_links，V1.217）：canonical principal，一版两张表
         # （走 _DOMAIN_STEPS，同 v36 的先例）。
-        assert SCHEMA_VERSION == 38
+        # v39（reminder_sends，V1.234）：到点提醒的去重令牌（单语句 CREATE TABLE）。
+        assert SCHEMA_VERSION == 39

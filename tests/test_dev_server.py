@@ -289,9 +289,132 @@ class TestServeSigbreak:
 
 class TestBridgeHint:
     def test_feishu_package_constant(self) -> None:
-        """``feishu/`` 的提醒靠这个常量拼路径 —— 它错了就永远不提醒，
-        而「没提醒」看起来与「没改 feishu」一模一样。"""
+        """``feishu/`` 的分流靠 ``_pkg_of`` 认顶层包名 —— 它错了就永远重启错对象。"""
         assert dev.BRIDGE_PACKAGE.rstrip("\\/") == "feishu"
+
+
+# --- 变更分流（V1.232：桥接也托管） ------------------------------------------ #
+
+
+class TestChangeRouting:
+    """``_pkg_of`` / ``_route_changes``：改哪个包要重启谁。
+
+    依赖事实（2026-12-09 核对）：
+    * Web 的飞书配置/状态页 import ``feishu.*`` → 改 feishu 两个都重启；
+    * 桥接懒加载 ``services.*``、import 顶层 ``help_text`` → 共享代码两个都中；
+    * 桥接不 import ``web`` 包 → 只改 web 只重启 Web。
+    """
+
+    def _p(self, rel: str) -> str:
+        return str(dev.WATCH_DIR) + "\\" + rel.replace("/", "\\")
+
+    def test_feishu_change_restarts_both(self) -> None:
+        assert dev._route_changes([self._p("feishu/bridge.py")]) == (True, True)
+
+    def test_web_only_change_restarts_web_alone(self) -> None:
+        assert dev._route_changes([self._p("web/serve.py")]) == (True, False)
+
+    def test_shared_change_restarts_both(self) -> None:
+        for rel in ("services/approval.py", "app.py", "help_text.py"):
+            assert dev._route_changes([self._p(rel)]) == (True, True), rel
+
+    def test_mixed_web_and_shared_restarts_both(self) -> None:
+        changed = [self._p("web/serve.py"), self._p("services/chat.py")]
+        assert dev._route_changes(changed) == (True, True)
+
+    def test_pkg_of_tops(self) -> None:
+        assert dev._pkg_of(self._p("feishu/bridge.py")) == "feishu"
+        assert dev._pkg_of(self._p("web/serve.py")) == "web"
+        assert dev._pkg_of(self._p("app.py")) == "app"
+
+    def test_pkg_of_outside_watch_tree_is_empty(self) -> None:
+        assert dev._pkg_of("D:/somewhere/else.py") == ""
+
+    def test_empty_change_list_restarts_nothing(self) -> None:
+        """没有变更就不该动手 —— 防抖清空后误触发空重启会把两个子进程都打断。"""
+        assert dev._route_changes([]) == (False, False)
+
+
+class TestBridgeSupervision:
+    """桥接托管的判据：命令、锁端口、退出码处置、优雅停的前提。"""
+
+    def test_bridge_child_command(self) -> None:
+        """与 ``_svc_bridge.cmd`` 同一入口 ``-m freeagent.feishu.bridge``，带 ``-u``。"""
+        cmd = dev._bridge_child_command()
+        assert cmd[1:4] == ["-u", "-m", "freeagent.feishu.bridge"]
+        assert "--verbose" in cmd
+
+    def test_bridge_lock_port_default_and_env(self) -> None:
+        assert dev._bridge_lock_port({}) == 8771
+        assert dev._bridge_lock_port({"FEISHU_LOCK_PORT": "8781"}) == 8781
+        # 坏值回默认，不抛 —— 监督进程不该被一个环境变量拼写错误弄死。
+        assert dev._bridge_lock_port({"FEISHU_LOCK_PORT": "abc"}) == 8771
+
+    def test_fatal_exit_disables_management(self) -> None:
+        """退出码 2/3/4（配置错/缺 extra/锁被占）再拉起只会循环失败。"""
+        server = dev.DevServer(8770, heartbeat=False)
+        server._bridge_last_spawn = time.time() - 60
+
+        class _Dead:
+            returncode = 4
+
+            def poll(self):
+                return 4
+
+        server.bridge_proc = _Dead()
+        spawned: list[object] = []
+        server.spawn_bridge = lambda: spawned.append(1)  # type: ignore[method-assign]
+        server._handle_bridge_exit()
+        assert server._bridge_managed is False
+        assert spawned == []
+
+    def test_crash_exit_respawns_after_debounce(self) -> None:
+        server = dev.DevServer(8770, heartbeat=False)
+        server._bridge_last_spawn = time.time() - 60
+
+        class _Dead:
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+        server.bridge_proc = _Dead()
+        spawned: list[object] = []
+        server.spawn_bridge = lambda: spawned.append(1)  # type: ignore[method-assign]
+        server._handle_bridge_exit()
+        assert server._bridge_managed is True
+        assert len(spawned) == 1
+
+    def test_crash_inside_debounce_does_not_respawn(self) -> None:
+        server = dev.DevServer(8770, heartbeat=False)
+        server._bridge_last_spawn = time.time()  # 刚拉起
+
+        class _Dead:
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+        server.bridge_proc = _Dead()
+        spawned: list[object] = []
+        server.spawn_bridge = lambda: spawned.append(1)  # type: ignore[method-assign]
+        server._handle_bridge_exit()
+        assert spawned == []
+
+    def test_bridge_sigbreak_registered(self) -> None:
+        """优雅停的前提：``bridge.main`` 必须装 SIGBREAK handler。
+
+        第二条用静态守卫而不是真跑 —— 桥接 ``main()`` 会连飞书长连接，
+        起一遍的副作用远大于它要证明的东西。``web/serve.py`` 在 V1.221
+        装了同一修法，桥接是 V1.232 补齐的同一缺口。
+        """
+        import inspect
+
+        from freeagent.feishu import bridge as bridge_mod
+
+        with pytest.raises(KeyboardInterrupt):
+            bridge_mod._interrupt_on_break(21, None)
+        assert "SIGBREAK" in inspect.getsource(bridge_mod.main)
 
 
 # --- 夹具 ------------------------------------------------------------------- #

@@ -48,6 +48,7 @@ from .storage.repos import (
     DecisionLogRepo,
     LearningItemRepo,
     LeaseRepo,
+    ReminderSendsRepo,
     PromiseRepo,
     RecordRepo,
     RoleRepo,
@@ -350,6 +351,10 @@ def build_app(
     contact_repo = ContactRepo(conn)
     promise_repo = PromiseRepo(conn)
     daily_digest_repo = DailyDigestRepo(conn)
+    # 到点提醒的去重令牌（V1.234，表 reminder_sends）：与 daily_digests
+    # 同一条占坑语义的另一半。跨进程去重必须原子占坑 —— V1.233 真机
+    # 事故（同一天总览连推四条）的根因就是先查后写，这一类到此铲完。
+    reminder_sends_repo = ReminderSendsRepo(conn)
     care_repo = CareRepo(conn)
     decision_repo = DecisionLogRepo(conn)
     #: 工作台每一轮（21.4 / V1.115）。它**只在这里建一次**：服务层拿它
@@ -419,7 +424,8 @@ def build_app(
         task_service, artifact_service, record_repo, role_service, the_clock
     )
     reminder_engine = ReminderEngine(
-        task_repo, record_repo, the_clock, quiet_hours=quiet_hours
+        task_repo, record_repo, the_clock, quiet_hours=quiet_hours,
+        sends=reminder_sends_repo,
     )
     # 角色知识只需要连接与角色仓储（要校验 role_id 存在），不碰任务仓储 ——
     # 知识是**角色的**，不是事务的。

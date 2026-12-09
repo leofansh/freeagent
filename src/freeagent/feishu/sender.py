@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -81,6 +82,11 @@ class ProgressCard:
 #: 免得边界上发出一个「已过期」的请求再失败一次。
 _TOKEN_TTL = 7200
 _TOKEN_MARGIN = 600
+#: ``resolve_open_id`` 的缓存有效期。租户 user_id → open_id 的映射基本
+#: 不变，缓存只为省每分钟一轮的推送去重查询，不必长。
+_OPEN_ID_TTL = 3600.0
+
+log = logging.getLogger(__name__)
 
 #: 单条消息最大长度。飞书超长会直接拒（错误码 230002 之类），
 #: 与其收一个看不懂的错，不如自己截并说明。
@@ -172,7 +178,22 @@ def _urllib_download(
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read()
     except urllib.error.HTTPError as exc:
-        raise FeishuError(f"飞书媒体下载 HTTP {exc.code}") from exc
+        # **保留 code / msg**（V1.233），与 :func:`urllib_transport` 同一修法：
+        # 飞书的 HTTP 400 必然带 JSON 体说明原因。真机踩过 —— 图片下载
+        # 只报「HTTP 400」，把唯一有用的线索（code=234001 Invalid request
+        # param，端点用错了）扔进了响应体，排查只能靠盲试别的端点。
+        try:
+            raw_error = exc.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - 读不到错误体也要报 HTTP 码
+            raw_error = ""
+        detail = ""
+        try:
+            parsed = json.loads(raw_error)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("code") is not None:
+            detail = f" code={parsed.get('code')} msg={parsed.get('msg')}"
+        raise FeishuError(f"飞书媒体下载 HTTP {exc.code}{detail}") from exc
     except urllib.error.URLError as exc:
         raise FeishuError(f"连不上飞书：{exc.reason}") from exc
 
@@ -200,6 +221,9 @@ class FeishuSender:
         self._token: str = ""
         self._expires_at: float = 0.0
         self._lock = threading.Lock()
+        #: ``resolve_open_id`` 的 TTL 缓存：``entry -> (过期时刻, open_id|None)``。
+        #: 刻意不加锁：dict 读写本身 GIL 原子，最坏情形是并发时多查一次接口。
+        self._open_id_cache: dict[str, tuple[float, str | None]] = {}
 
     # -- token -------------------------------------------------------------- #
     def _fetch_token(self) -> str:
@@ -283,26 +307,39 @@ class FeishuSender:
 
     # -- 下载媒体（捕获摩擦） ---------------------------------------------- #
     def download_media(
-        self, key: str, *, media_type: str, downloader=None,
+        self, key: str, *, media_type: str,
+        message_id: str | None = None, downloader=None,
     ) -> bytes:
         """下载图片/文件字节（**不解码 JSON**）。
 
-        飞书媒体接口：image 用 ``/open-apis/im/v1/images/{key}?download=1``，
-        file 用 ``/open-apis/im/v1/files/{key}``，都带
-        ``Authorization: Bearer <token>``。
+        V1.233 起有 ``message_id`` 就走**消息资源端点**
+        ``GET /open-apis/im/v1/messages/{message_id}/resources/{key}?type={media_type}``。
+        为什么：全局图片端点 ``/open-apis/im/v1/images/{key}`` 对消息里的
+        ``img_v3_…`` key 会回 **HTTP 400**（code=234001 Invalid request
+        param）—— 真机实测，图片消息全部「下载不下来」，而换成消息资源
+        端点同一张图 274 KB 完整落地。消息里的图片/文件本来就该按消息取。
+
+        没给 ``message_id``（老引用重试等）时退回原端点：image 用
+        ``/open-apis/im/v1/images/{key}?download=1``，file 用
+        ``/open-apis/im/v1/files/{key}``。
 
         ``downloader`` 可注入（测试离线用），默认是标准库 urllib 真下载。
         返回原始字节，调用方负责落盘与失败兜底。
         """
         if downloader is None:
             downloader = _urllib_download
+        headers = {"Authorization": f"Bearer {self.token()}"}
+        if message_id:
+            return downloader(
+                f"{self.config.base_url}/open-apis/im/v1/messages/"
+                f"{message_id}/resources/{key}?type={media_type}",
+                headers, self.timeout,
+            )
         path = "images" if media_type == "image" else "files"
         url = f"{self.config.base_url}/open-apis/im/v1/{path}/{key}"
         if media_type == "image":
             url += "?download=1"
-        return downloader(
-            url, {"Authorization": f"Bearer {self.token()}"}, self.timeout,
-        )
+        return downloader(url, headers, self.timeout)
 
     def send_to_user(self, open_id: str, text: str) -> None:
         """发到**某人私聊**。
@@ -836,6 +873,45 @@ class FeishuSender:
             )
         else:
             self._send(entry, text, id_type="user_id")
+
+    def resolve_open_id(self, entry: str) -> str | None:
+        """把白名单条目归一成 ``open_id``；解析不动返回 ``None``。
+
+        为什么要归一（V1.233）：同一个人常在白名单里出现两条 —— ``ou_…``
+        的 ``open_id`` 和租户级 ``user_id``（真机实测 ``2d1b7bec`` 与
+        ``ou_f4f16…`` 解析到同一个人），推送时就会双份刷屏。调用方
+        （``bridge._notify_operators``）据此跳重。
+
+        ``ou_`` 开头原样返回（零开销）；其余按租户级 ``user_id`` 走
+        通讯录 API 现查，结果带 TTL 缓存 —— 推送每分钟一轮，不能每轮都
+        多打一次接口。**查不动返回 ``None`` 而不抛**：调用方对 ``None``
+        的处理是照发原条目，宁可万一多一份，不因解析失败吞掉推送。
+        通讯录权限没申请时这里会安静地 ``None``，行为退回 V1.233 之前。
+        """
+        entry = (entry or "").strip()
+        if entry.startswith("ou_"):
+            return entry
+        if not entry or entry.startswith("oc_"):
+            return None
+        now = self._clock()
+        cached = self._open_id_cache.get(entry)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+        resolved: str | None = None
+        try:
+            body = self.get_json(
+                f"/open-apis/contact/v3/users/{entry}"
+                "?user_id_type=user_id&department_id_type=department_id"
+            )
+            user = (body.get("data") or {}).get("user") or {}
+            open_id = user.get("open_id")
+            if isinstance(open_id, str) and open_id.startswith("ou_"):
+                resolved = open_id
+        except FeishuError as exc:
+            # 没权限 / 查无此人 / 接口挂了：记日志，返回 None 照发原条目。
+            log.warning("解析 user_id %s 的 open_id 失败：%s", entry, exc)
+        self._open_id_cache[entry] = (now + _OPEN_ID_TTL, resolved)
+        return resolved
 
     def _send(self, receive_id: str, text: str, *, id_type: str) -> None:
         """空文本直接跳过 —— 飞书会拒，而且没必要。"""
@@ -1657,6 +1733,88 @@ def send_menu_card(
     if body.get("code") != 0:
         raise FeishuError(
             f"发菜单卡失败：code={body.get('code')} msg={body.get('msg')}"
+            f"（收件人={open_id!r} 形态={id_type}）"
+        )
+    return str(((body.get("data") or {}).get("message_id")) or "")
+
+
+def suggestion_card(
+    note: str,
+    items: Sequence[tuple[str, str, str]],
+    *,
+    chat_id: str,
+) -> dict[str, Any]:
+    """情境建议按钮卡（V1.235）：记完事务后的「下一步加工」一键直达。
+
+    与 :func:`task_action_card` 同族（都是 ``COMMAND_ACTION`` 按钮 →
+    合成命令），但语义分开：动作卡改的是**这条事务的状态**（写操作、
+    窄白名单），这张卡做的是**下一步加工**（``/steps``、``/draft``）。
+    ``items`` 是 ``(按钮文案, 命令, 任务id)``，id 允许为空（``/pending``
+    这类不带对象的命令）。
+
+    存在的理由：记事务回执以前教人手打 ``/draft xxx`` —— 那是把
+    「能力的入口」写成了「命令的拼写课」（V1.231：主体是语言，选择
+    是辅助）。按钮让命令从界面上消失，但能力一键可达。
+
+    **按钮文案必须说它做什么**（``TestButtonSaysWhatItDoes`` 同一条
+    纪律）：文案就是动作名，不许「了解更多」这种黑盒。
+    """
+    if not items:
+        raise ValueError("建议卡至少要一个按钮")
+    buttons = []
+    for label, cmd, task_id in items:
+        buttons.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": str(label)[:40]},
+                "type": "primary" if not buttons else "default",
+                "value": {
+                    "action": COMMAND_ACTION,
+                    "cmd": str(cmd),
+                    "id": str(task_id),
+                    "chat": str(chat_id),
+                },
+            }
+        )
+    elements: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "lark_md", "content": note or "下一步："}}
+    ]
+    elements.append({"tag": "action", "actions": buttons})
+    return {
+        "config": {"wide_screen_mode": True},
+        "elements": elements,
+    }
+
+
+def send_suggestion_card(
+    sender: Any,
+    *,
+    open_id: str,
+    note: str,
+    items: Sequence[tuple[str, str, str]],
+    chat_id: str,
+) -> str:
+    """发建议卡，返回 message_id。发卡失败由调用方决定怎么办（同
+    :func:`send_menu_card` 口径 —— 这里只抛）。"""
+    if not open_id:
+        raise ValueError("发建议卡必须给收件人标识")
+    id_type = sender._receive_id_type(open_id)
+    card = suggestion_card(note, items, chat_id=chat_id)
+    raw = sender._transport(
+        f"{sender.config.base_url}/open-apis/im/v1/messages"
+        f"?receive_id_type={id_type}",
+        {
+            "receive_id": open_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False),
+        },
+        {"Authorization": f"Bearer {sender.token()}"},
+        sender.timeout,
+    )
+    body = _decode_twice(raw)
+    if body.get("code") != 0:
+        raise FeishuError(
+            f"发建议卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
     return str(((body.get("data") or {}).get("message_id")) or "")

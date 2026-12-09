@@ -92,9 +92,15 @@ class _Role:
 class _Roles:
     def __init__(self, names) -> None:
         self.names = list(names)
+        self.created: list[str] = []
 
     def list_roles(self):
         return [_Role(n) for n in self.names]
+
+    def create(self, name: str, **kw):
+        self.created.append(name)
+        self.names.append(name)
+        return _Role(name)
 
 
 class _App:
@@ -216,14 +222,40 @@ def test_snapshot_drift_blocks_create(wired, monkeypatch):
     assert _heading(resp) == "选择已变"
 
 
-def test_no_roles_blocks_create(wired):
-    """没有任何脉络 —— 命令会因角色为空而回用法，那对用户毫无意义。"""
+def test_no_roles_auto_creates_default_instead_of_command(wired):
+    """没有脉络时自动建默认脉络、委派照常完成 —— 不把人顶回 /role-add。
+
+    真机截图 2026-12-08：四段选完、简报交了，最后一句「先 /role-add 建一个」
+    让用户前功尽弃。项目早有约定（chat.py / cli 的记事路径）：没有脉络就
+    自动建 ``DEFAULT_ROLE_NAME``。飞书这条弯路必须对齐。
+    """
     sender, channel = wired
     channel.app.roles.names = []
     _arm_and_fill()
     resp = _click("create")
+
+    assert channel.app.roles.created == ["默认脉络"], "没有脉络时该自动建默认脉络"
+    assert len(channel.calls) == 1, "自动建完脉络，委派必须照常建"
+    assert channel.calls[0].startswith("/delegate D:/p/freeagent | 默认脉络 | ")
+    assert _heading(resp) == "已建委派"
+    assert "自动建" in resp["card"]["data"]["elements"][0]["text"]["content"], (
+        "自动归类是推断，要在回执里说清，不能替用户默默背书"
+    )
+
+
+def test_role_creation_failure_reports_honestly(wired):
+    """自动建脉络失败时如实说没建 —— 绝不能报绿头「已建委派」。"""
+    sender, channel = wired
+    channel.app.roles.names = []
+
+    def _boom(name, **kw):
+        raise RuntimeError("DB down")
+
+    channel.app.roles.create = _boom
+    _arm_and_fill()
+    resp = _click("create")
     assert not channel.calls
-    assert _heading(resp) == "没有脉络"
+    assert _heading(resp) == "没能建脉络"
 
 
 def test_brief_with_pipe_still_routes(wired):

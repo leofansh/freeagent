@@ -725,3 +725,68 @@ class TestSingleTaskCommandsCarryCard:
             assert reply.task_action is None, "普通问答不该长按钮"
         finally:
             app.close()
+
+# --------------------------------------------------------------------------- #
+# 情境建议命令（V1.235）：/steps、/draft、/pending 与动作卡同走一条窄白名单
+# --------------------------------------------------------------------------- #
+
+class TestSuggestionCommands:
+    """建议按钮（拆步骤 / 出个骨架 / 看待处理）合成的命令必须过同一道闸。
+
+    放行不等于放松：``/steps``、``/draft`` 都带对象 id，缺 id 直接拒；
+    ``/pending`` 天生无参但只读。刻意**不含**任何改组织结构或触发本地
+    代码执行的命令 —— 与 ``TestNarrowAllowlist`` 同一条纪律。
+    """
+
+    @pytest.mark.parametrize("cmd", ["/steps", "/draft", "/pending"])
+    def test_suggestion_commands_are_allowlisted(self, cmd):
+        assert cmd in B._CARD_COMMAND_ALLOWLIST
+
+    def test_pending_click_without_id_still_runs(self, wired):
+        """``/pending`` 天生无参 —— 缺 id 必须照常执行，不能被形状校验拒掉。"""
+        _app, _channel, sender, _task = wired
+        resp = _click("/pending", "")
+        assert resp.get("toast", {}).get("type") != "error", resp
+        assert sender.texts, "点了看待处理必须把清单发回来"
+
+    @pytest.mark.parametrize("cmd", ["/done", "/steps", "/draft"])
+    def test_object_command_without_id_is_refused(self, wired, cmd):
+        """没有对象的 ``/done`` 是噪声、对着空气拆步骤是错误 —— 必须拒。"""
+        _app, _channel, _sender, _task = wired
+        resp = _click(cmd, "")
+        assert resp.get("toast", {}).get("type") == "error", resp
+
+
+class TestSuggestionCardShape:
+    """建议卡自身的 JSON 形状：按钮文案=动作名，value=可执行命令。"""
+
+    def test_buttons_say_what_they_do(self):
+        card = sender.suggestion_card(
+            "下一步：",
+            [("拆步骤", "/steps", "a" * 32), ("看待处理清单", "/pending", "")],
+            chat_id="oc_1",
+        )
+        buttons = [
+            a for el in card["elements"] if el.get("tag") == "action"
+            for a in el["actions"]
+        ]
+        assert [b["text"]["content"] for b in buttons] == ["拆步骤", "看待处理清单"]
+        assert all(b["value"]["action"] == sender.COMMAND_ACTION for b in buttons)
+        assert buttons[0]["value"]["cmd"] == "/steps"
+        assert buttons[0]["value"]["id"] == "a" * 32
+        assert buttons[0]["value"]["chat"] == "oc_1"
+        # 无对象命令（/pending）的 id 允许为空 —— 桥接侧按命令是否需要
+        # 对象分别校验，这里只负责如实携带。
+        assert buttons[1]["value"]["id"] == ""
+
+    def test_empty_items_are_refused(self):
+        with pytest.raises(ValueError):
+            sender.suggestion_card("下一步：", [], chat_id="oc_1")
+
+    def test_long_labels_are_clamped(self):
+        """飞书把超长按钮文案截成看不懂的样子 —— 构建时就压掉。"""
+        card = sender.suggestion_card(
+            "下一步：", [("很" * 50, "/steps", "x")], chat_id="oc_1",
+        )
+        btn = card["elements"][1]["actions"][0]
+        assert len(btn["text"]["content"]) <= 40

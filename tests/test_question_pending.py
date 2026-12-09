@@ -139,7 +139,9 @@ class TestMigration:
         # v37（learning_items，V1.203）：学习单元与到期抽测，单语句 CREATE TABLE。
         # v38（users + user_links，V1.217）：canonical principal，一版两张表
         # （走 _DOMAIN_STEPS，同 v19 / v36 的占位理由）。
-        assert SCHEMA_VERSION == 38
+        # v39（reminder_sends，V1.234）：到点提醒的去重令牌，单语句 CREATE TABLE
+        # （与 v20 daily_digests 同款：跨进程去重必须原子占坑）。
+        assert SCHEMA_VERSION == 39
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}

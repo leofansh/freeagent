@@ -210,7 +210,7 @@ def test_menu_card_rejects_empty_items():
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("text", [
     "/menu", "/菜单", "你好", "您好", "hi", "hello", "在吗", "你能做什么", "怎么用",
-    "你好啊，今天有什么",          # 中文按包含匹配：句中有「你好」就该回菜单
+    "你好啊", "您好呀", "在不在", "你好吗", "嗨",   # 封闭招呼词 + 语气词
 ])
 def test_greetings_and_menu_commands_land_on_the_menu(wired, text):
     bridge, sender, cards, _ = wired
@@ -250,12 +250,71 @@ def test_role_query_becomes_a_role_card(wired):
     assert choices == ["role:默认脉络", "role:工作"]
 
 
+@pytest.mark.parametrize("text", [
+    "你有什么角色？", "有哪些角色", "我有哪些角色", "你有几个角色", "角色有哪些呢",
+])
+def test_role_query_variants_still_open_role_card(wired, text):
+    """封闭说法内的角色查询仍回角色卡（收紧匹配不能修过头）。"""
+    bridge, sender, cards, app = wired
+    app.roles.create("默认脉络")
+    assert bridge._route_menu(_Msg(text)) == ""
+    choices = [c for _, c in cards.calls[0]["items"]]
+    assert choices == ["role:默认脉络"]
+
+
 def test_role_query_without_db_says_so_instead_of_guessing(wired, monkeypatch):
     bridge, sender, cards, _ = wired
     monkeypatch.setattr(bridge_mod, "_card_conn", None)
     said = bridge._route_menu(_Msg("有哪些角色"))
     assert said and "读不到角色" in said
     assert not cards.calls
+
+
+@pytest.mark.parametrize("text", [
+    # 真机 2026-12-08：用户这句话是第 5 步的简报，不是来要菜单。
+    # 旧代码把「菜单」当打招呼关键词做包含匹配，回了一张入口卡，
+    # 简报没进确认卡 —— 用户一句话石沉大海。
+    "左侧菜单中，模具寿命看板，放到分析报表菜单下",
+    "把左侧菜单里的模具寿命看板挪到分析报表下",
+    "修一下帮助文档的错别字",       # 「帮助」同样是常见名词
+])
+def test_menu_words_inside_real_tasks_pass_through(wired, text):
+    """「菜单／帮助」作**名词**出现在任务里，不许按包含匹配弹菜单卡。"""
+    bridge, sender, cards, _ = wired
+    assert bridge._route_menu(_Msg(text)) is None
+    assert not cards.calls
+    assert not sender.sent
+
+
+@pytest.mark.parametrize("text", [
+    # 真机 2026-12-08 第二批：这些是「招呼 + 正事」。V1.122 设计契约原话
+    # 「夹带正事的句子不在这里接」—— Web 侧早就照做（test_capability_route
+    # 钉住「你好，下周二交周报」），飞书侧此前还在做包含匹配，把整句吞掉。
+    "你好，把 README 改一下",
+    "你好，下周二交周报",
+    "在吗各位，周报的模板谁有",
+    "你好好检查一下这段日志",       # 「你好」恰好是「你好好」的前缀
+    "你好啊，今天有什么",           # 问的是今天清单，不是要菜单卡
+    # 角色词是**宾语/名词**，不是「我有哪些角色」的查询。
+    "帮我看下角色有什么权限",
+    "这个角色有什么用",
+])
+def test_greeting_and_role_words_inside_real_tasks_pass_through(wired, text):
+    """招呼词、角色词夹在正事里，不许被规则层吞成菜单卡/角色卡。"""
+    bridge, sender, cards, _ = wired
+    assert bridge._route_menu(_Msg(text)) is None
+    assert not cards.calls
+    assert not sender.sent
+
+
+@pytest.mark.parametrize("text", [
+    "菜单", "给我菜单", "看一下菜单", "帮助", "怎么用", "你能做什么",
+])
+def test_standalone_menu_nouns_still_open_menu(wired, text):
+    """整句就是来要菜单／帮助时，仍然回入口卡（不能修过头）。"""
+    bridge, _sender, cards, _ = wired
+    assert bridge._route_menu(_Msg(text)) == ""
+    assert len(cards.calls) == 1
 
 
 @pytest.mark.parametrize("text", [

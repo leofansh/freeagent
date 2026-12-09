@@ -79,7 +79,11 @@ __all__ = [
 #:      两张表建在一版里（走 _DOMAIN_STEPS，与 15 / 19 / 36 同款）。
 #:      **只存归属，不存权限**：link 只是把「同一人的多张脸」合成一张，
 #:      权限仍由被调用方（OpenMOS）按 principal 判。见 docs/三层架构 §4。
-SCHEMA_VERSION = 38
+#: 39 → reminder_sends（到点提醒的去重令牌，V1.234）。
+#:      与 daily_digests 同款：**跨进程去重必须原子占坑**（INSERT OR IGNORE），
+#:      先查后写在两个进程下必然竞态（V1.233 真机事故的同款，这次一并铲掉）。
+#:      审计记录仍写 task_records（append-only 不动）；这张表只管「送没送过」。
+SCHEMA_VERSION = 39
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -761,6 +765,16 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         "37 → 38：占位 —— v38 的真实步骤是多语句（users + user_links + 索引），"
         "走 _DOMAIN_STEPS keyed-38。",
         "SELECT 1",
+    ),
+    (
+        "38 → 39：reminder_sends（到点提醒的去重令牌，V1.234）",
+        # 整表新建，CREATE TABLE IF NOT EXISTS 幂等。与 daily_digests（v20）
+        # 同款：跨进程去重靠原子占坑，不靠先查后写。审计记录仍在
+        # task_records（append-only）；这张表只回答「这个令牌送过没有」，
+        # 发送失败可 DELETE 退坑 —— 审计历史不因失败而造假。
+        "CREATE TABLE IF NOT EXISTS reminder_sends ("
+        "task_id TEXT NOT NULL, token TEXT NOT NULL, sent_at TEXT NOT NULL,"
+        " PRIMARY KEY (task_id, token))",
     ),
 )
 

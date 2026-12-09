@@ -25,13 +25,14 @@ import logging
 import os
 import queue
 import re
+import signal
 import socket
 import sys
 import threading
 import time
 import uuid
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal
 
@@ -54,7 +55,8 @@ from .events import (
 )
 from .identity import resolve_identity
 from ..help_text import render_help
-from . import brief_pending
+from . import brief_pending, intake
+from .conversation import Focus, FocusState, focus_of
 from .sender import (  # noqa: E402
     _approval_card,
     _card_action_response,
@@ -68,6 +70,7 @@ from .sender import (  # noqa: E402
     send_menu_card,
     send_help_card,
     send_pairing_card,
+    send_suggestion_card,
     send_task_action_card,
 )
 from .status import (
@@ -141,7 +144,15 @@ _PAIRING_RATE_LIMIT_SECONDS = 3600.0
 #: :meth:`ArtifactService.accept` 自己校验（任务下最多一个 ACCEPTED）。
 _CARD_COMMAND_ALLOWLIST: frozenset[str] = frozenset({
     "/start", "/done", "/pause", "/accept",
+    # 情境建议按钮（V1.235）：记完事务后的「下一步加工」。
+    # /steps、/draft 都带对象 id（按钮载荷里必有），/pending 无参列出
+    # 待处理清单 —— 只读，不带对象。
+    "/steps", "/draft", "/pending",
 })
+
+#: 允许**不带对象 id** 的命令。载荷校验用：其余白名单命令的 id 缺失
+#: 直接拒（没有对象的 ``/done`` 是噪声），``/pending`` 天生无参。
+_CARD_IDLESS_COMMANDS: frozenset[str] = frozenset({"/pending"})
 
 #: 身份探测失败后的重试退避（秒）。取值抄 openclaw 的
 #: ``monitor.bot-identity.ts``：1min → 2min → 5min → 10min → 15min。
@@ -167,6 +178,48 @@ def _safe_attachment_name(name: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", (name or "").strip())
     cleaned = cleaned.strip(". ")
     return cleaned[:120] if cleaned else ""
+
+
+def _download_fail_reason(exc: Exception) -> str:
+    """下载失败回执里给人看的一句话原因。**照实说，不猜。**
+
+    V1.233 之前回执写死「多半没联网或没权限」，真机那次实际是端点用错
+    （HTTP 400）—— 用户照着去查自家网络，方向就是错的。这里把异常翻成
+    一句短人话：网络不通说网络不通，飞书拒了就说它拒了；细节（code/msg）
+    留在日志里，不往聊天里倒机器话。
+    """
+    text = str(exc)
+    if "连不上飞书" in text:
+        return "连不上飞书，像是网络问题"
+    matched = re.search(r"HTTP (\d+)", text)
+    if matched:
+        return f"飞书接口回了 HTTP {matched.group(1)}"
+    return "飞书那边没给文件"
+
+
+@dataclass(frozen=True, slots=True)
+class ReceivedAttachment:
+    """一次「收下附件」的结果：**给用户看的说明** + 读到的正文。
+
+    为什么不是直接返回字符串：说明（``note``）要发出去，而正文（``doc``）
+    要喂给模型 —— 两件东西同一次动作产生，传两个返回值会让调用方担心
+    「这次只拿到一半」。合成一个对象，谁要哪半谁取。
+
+    ``doc`` 只有**文本类文件**才有：图片没有文字层（那是视觉能力的活），
+    下载失败时也没有（字节都没拿到）。
+    """
+
+    #: 给用户看的一句话（已排除字节数、本机路径、飞书 media_key 这类机器话）
+    note: str
+    #: 抽正文的结果。**``None`` = 根本没有正文可抽**（图片 / 下载就没成）；
+    #: 非 ``None`` 但 ``.ok`` 为假 = 读不出字（扫描件 / 加密 / 格式不支持）。
+    #:
+    #: 这两种必须分得开：前者的下一步是查网络与权限，后者是另存格式 ——
+    #: 混成一个 ``None`` 会把网络问题说成格式问题。
+    doc: "Any | None" = None
+    #: 落盘位置。**只有真拿到字节才有** —— 识图要它（V1.227），下载失败时
+    #: 为 ``None``：那时盘上只有一份 ``.meta.json`` 引用，没有图可读。
+    path: Path | None = None
 
 
 #: 入站消息的**时效窗口**（秒）。晚到超过它的消息判为重投残件，直接忽略。
@@ -464,18 +517,53 @@ class FeishuBridge:
     #: 权威命令表，覆盖它等于用一个更差的版本换掉已经能用的东西。
     _MENU_COMMANDS = ("/menu", "/菜单", "/start-menu")
 
-    #: 打招呼 / 问「你能做什么」的说法。
+    #: 打招呼的**封闭说法集合**。
     #:
-    #: **匹配方式按语言分开**，这是实测踩出来的：
-    #: 中文没有词边界，所以「你好啊，今天有什么」该按**包含**匹配；
-    #: 但英文必须按**词边界**匹配 —— 用包含的话，``hi`` 会命中
-    #: ``chip``／``this``／``while``，于是「把 chip 寄存器改一下」这种
-    #: 正经任务会被当成人打招呼，弹一张菜单卡出来。
-    #: 一个把 chip 当成打招呼的助手，比没有菜单更糟。
-    _MENU_WORDS_CJK = (
-        "你好", "您好", "哈喽", "在吗", "在不在",
-        "帮助", "怎么用", "你能做什么", "能做什么", "菜单",
+    #: 真机 2026-12-08 连着踩了两次同一个坑：①「菜单」被当成招呼词做包含
+    #: 匹配，第 5 步的简报「左侧菜单中，模具寿命看板…」被吞；② 改成整句后
+    #: 又发现「你好，把 README 改一下」「在吗各位，周报的模板谁有」这类
+    #: 「招呼 + 正事」的句子仍被包含匹配吞掉。**一个把正经任务当打招呼的
+    #: 助手，比没有菜单更糟**。
+    #:
+    #: 所以这里对齐 Web 侧 V1.122 已定的契约（见 ``services/capability.py``
+    #: 的 ``_GREETING_PHRASES``）：**只认封闭招呼词 + 语气词/标点变体**，
+    #: 夹带正事的句子不在这里接 —— 那是 LLM 理解层的活。设计文档 V1.122
+    #: 原话：「夹带正事的句子（『你好，下周二交周报』）不在这里接，记事
+    #: 仍归写入口」。同一个契约，两条通道不许有两把尺子。
+    #:
+    #: 「菜单」「帮助」「怎么用」这类同时是常见名词的词另走
+    #: :attr:`_MENU_RE_NOUN`，与这里严格分开。
+    _MENU_WORDS_CJK = frozenset({
+        "你好", "您好", "哈喽", "嗨", "在吗", "在不在", "你好吗",
+    })
+
+    #: 招呼句允许尾随的语气词与标点。与 Web 侧 ``_GREETING_TRIM`` 同一组字符 ——
+    #: 多一个汉字就等于给「你好好检查一下」开了后门（「好」不在表里，
+    #: 那句话才落到派发）。
+    _GREETING_TRIM = " 　，。！？!?~～、,.啊啊呀呢哦吧嘛"
+
+    #: 「我有哪些角色」这类查询的**封闭说法**。原先是「句中含『角色』
+    #: 且有『什么/哪些』」的包含匹配，于是「帮我看下角色有什么权限」
+    #: 「这个角色有什么用」都被吞成角色选择卡。角色名属于用户数据，
+    #: 问的是**某个**角色的用途时不该弹一张「选你的角色」的卡。
+    _MENU_RE_ROLES = re.compile(
+        r"^(?:(?:你|我|咱|您)(?:的)?)?"
+        r"(?:有(?:哪些|什么|几个)|有哪些|有什么|都有(?:哪些|什么)?|列一下|看看)?"
+        r"角色(?:脉络)?"
+        r"(?:有(?:哪些|什么|几个)|有哪些|有什么)?"
+        r"(?:呢|吧|呀|啊|吗)?[？?！!。.~～]*$"
     )
+
+    #: 「菜单」「帮助」「怎么用」这类词同时是常见名词：只有**整句就是
+    #: 来要菜单／帮助**时才算菜单消息，绝不做包含匹配。
+    #: 允许前面加「请/给/看/要」等轻动词、后面加语气词与标点，
+    #: 但「左侧菜单中，模具寿命看板…」这种任务句必须落到派发。
+    _MENU_RE_NOUN = re.compile(
+        r"^(?:(?:请|麻烦|给|发|来|看|要|打开|显示|一下|我))*"
+        r"(?:你能做什么|能做什么|怎么用|菜单|帮助)"
+        r"(?:呢|吧|呀|啊|一下|吗)?[？?！!。.~～]*$"
+    )
+
     _MENU_WORDS_ASCII = ("hi", "hello")
 
     #: 英文词边界用的预编译式。正则里只出现上面那几个字面量，
@@ -487,21 +575,42 @@ class FeishuBridge:
 
     @classmethod
     def _is_greeting(cls, text: str) -> bool:
-        """这句话像不像在打招呼／问「你能做什么」。"""
-        if any(w in text for w in cls._MENU_WORDS_CJK):
+        """这句话是不是**纯粹**在打招呼／问「你能做什么」。
+
+        三种词三把尺子，都是封闭匹配，没有一处包含匹配：
+
+        - 中文招呼词：整句去掉语气词/标点后必须仍在封闭集合里；
+          「你好，把 README 改一下」去掉标点还剩一大截，不算招呼。
+        - 名词性的「菜单／帮助」：整句匹配（见 :attr:`_MENU_RE_NOUN`）。
+        - 英文：词边界，``hi`` 不许命中 ``chip``。
+
+        **夹带正事一律不接** —— 那句话交回 ``channel.handle`` 走 LLM 理解层。
+        规则层多认一句，就多一类「静默吞掉真任务」的坑；少认一句只是
+        多走一次正常理解，代价不对称。
+        """
+        stripped = text.strip().strip(cls._GREETING_TRIM)
+        if stripped.casefold() in cls._MENU_WORDS_CJK:
+            return True
+        if cls._MENU_RE_NOUN.match(text.strip()) is not None:
             return True
         # 纯中文消息里不该出现裸英文词，但混排是常态，所以仍然只按词边界判。
         return cls._MENU_RE_ASCII.search(text) is not None
 
     def _send_entry_menu(self, msg) -> None:
-        """把入口菜单卡发进聊天窗口。发卡失败只记日志，不抛。"""
+        """把入口菜单卡发进聊天窗口。发卡失败只记日志，不抛。
+
+        以人为本的第一屏（V1.230）：**主体是语言，按钮是可选捷径**。
+        标题直接告诉对方「直接用说话的就好」，卡片退到「也可以点这里」。
+        历史上这里叫「要做什么？」，把选择压到用户身上 —— 而用户明明
+        已经用一句话说清了要做什么，只是那句话被关键词误吞了（V1.228）。
+        """
         try:
             send_menu_card(
                 self.sender,
                 open_id=msg.sender_open_id,
-                subject="要做什么？",
+                subject="你想做什么，直接说就行",
                 items=_menu_entries(),
-                note="点一个就行；也可以直接把话说给我听。",
+                note="一句话说给我听就好；下面这些只是常用入口，不点也没关系。",
                 chat_id=msg.chat_id,
             )
             log.info("【菜单】已发入口卡：chat=%s", msg.chat_id)
@@ -521,13 +630,45 @@ class FeishuBridge:
         low = text.lower()
         if low in cls._MENU_COMMANDS:
             return "menu"
-        if "角色" in text and any(
-            k in text for k in ("有什么", "有哪些", "都有", "什么", "列表", "哪个")
-        ):
+        if cls._MENU_RE_ROLES.match(text.strip()) is not None:
             return "roles"
         if cls._is_greeting(low):
             return "menu"
         return None
+
+    def _focus_of(self, msg) -> FocusState:
+        """读出这个人此刻的会话焦点（只读，不写任何状态）。
+
+        两个前提分别取自两处既有状态，且**都在各自路由里会再查一次**——
+        这里重复读是故意的：焦点只用于「决定走哪条路由」，真正的状态消费
+        （填简报 / 写答案槽位）仍由那条路由自己做，避免两处都改状态而打架。
+
+        - 简报：:mod:`brief_pending` 的纯内存快照，直接 ``peek``；
+        - 提问：:class:`ApprovalStore.pending_question_for`，需要库连接。
+          没带库（测试替身 / 未装配）时不算有提问，交回 IDLE 走标准路径。
+
+        话题归属与 ``_route_answer`` 同一把尺子（``root_id`` 优先），否则
+        焦点会说「有提问」而路由说「没有」，两条路由对同一句话有分歧。
+        """
+        from .conversation import FocusState
+
+        who = msg.sender_open_id or ""
+        has_brief = brief_pending.peek(who) is not None
+
+        has_question = False
+        if _card_conn is not None:
+            try:
+                from ..services.approval import ApprovalStore
+
+                store = ApprovalStore(_card_conn, clock=_card_clock)
+                root = (getattr(msg, "root_id", "") or "").strip()
+                has_question = store.pending_question_for(
+                    who, thread_root=root or None,
+                ) is not None
+            except Exception:  # noqa: BLE001 - 判焦点失败就当没有，交回标准路径
+                log.debug("【焦点】查挂起提问失败，按无提问处理", exc_info=True)
+
+        return focus_of(who, has_brief=has_brief, has_question=has_question)
 
     def _route_menu(self, msg) -> str | None:
         """这句话是否应该在进派发逻辑**之前**被菜单接走。
@@ -763,6 +904,130 @@ class FeishuBridge:
         self._send_brief_confirm(msg, entry)
         return ""                            # 卡已说明一切，不必再回文字
 
+    def _route_intake(self, msg) -> str | None:
+        """这句话是不是在接「一句话起手」的追问。``None`` = 不拦。
+
+        用户点了「让它改代码（说一句就行）」后，:func:`intake.arm` 存了一份
+        会话。此后这个人说的下一句话**必然**是起手输入（首句或追问的回答），
+        不再过 ``channel.handle`` 的意图分类 —— 与 :meth:`_route_brief` 同一
+        把尺子：**流程状态优先于意图猜测**。
+
+        ## 为什么这里也调模型，却不违反「不在每句话自动识别」
+
+        只有 :func:`intake.arm` 之后才会走到这里，而 arm 的触发是**用户主动
+        点按钮**——他明确表达了「我要委派」。这与「每条普通对话白花一次
+        模型请求」是两回事：那是无差别拦截，这是显式邀请后的定向解析。
+        而且只有**首句**调模型；追问的回答按规则消费（见
+        :func:`services.delegate_intake.plan` 的 ``carry`` 分支），不重复计费。
+
+        ## 白名单与去重：插在前面，两道闸门自己补
+
+        与 :meth:`_route_brief` 完全同因，逐条照做。此外命令（``/`` 开头）
+        优先并清掉起手态 —— 用户改主意去打命令，会话就该作废。
+        """
+        if msg.unsupported_type:
+            return None
+        text = (msg.text or "").strip()
+        if not text:
+            return None
+        who = msg.sender_open_id or ""
+
+        if text.startswith("/"):
+            intake.discard(who)
+            return None                      # 命令优先，交回 channel.handle
+
+        session = intake.peek(who)
+        if session is None:
+            return None                      # 不在起手态：一个字都不记
+
+        # 闸门：白名单 + 去重（顺序不能反，见 _route_brief）。
+        if not self.channel.is_allowed(msg.sender_ids):
+            log.info("发送者不在白名单，起手不消费也不回话：%s",
+                     self.channel.allowlist_mismatch(msg.sender_ids))
+            return ""
+        key = msg.dedup_key
+        if key and self.channel.dedup.is_duplicate(key):
+            log.info("重复事件（%r），不重复消费起手输入", key)
+            return ""
+        if not key:
+            log.warning(
+                "这条起手消息既无 event_id 也无 message_id，**无法去重**；"
+                "若被飞书重投，会重复追问（event_id=%r message_id=%r）",
+                msg.event_id, msg.message_id,
+            )
+
+        # 已完成态（确认卡已发，等用户点）：上面的去重已挡掉重投；走到这里
+        # 说明是**新的一句** —— 用户没点确认、改说别的，discard 后放行给
+        # 正常理解，不把它当起手追问（否则「算了」也会被追问项目）。
+        if intake.is_done(session):
+            intake.discard(who)
+            return None
+
+        # 判定唯一真源：Web 与飞书共用 services.delegate_intake.plan。
+        from ..services import delegate_intake
+
+        app = self.channel.app
+        plan = delegate_intake.plan(
+            text,
+            getattr(app.chat, "capabilities", None),
+            getattr(app, "llm", None),
+            carry=session.carry,
+        )
+
+        # 还缺字段 / 追问没匹配上：写回 carry，回追问文案，保持会话等下一句。
+        # carry 的形状与 Web 端点一致（need/project/brief），不另造字段。
+        #
+        # **有 need 就走追问，哪怕 reason 非空**：「项目没认出来」在
+        # delegate_intake 里是 ``reason="unmatched_project"`` 且 ``need="project"``
+        # —— 它是追问的一环，不是失败。若按 reason 清态，用户答错一个项目名
+        # 就被踢出流程，得从头点按钮再来，而正确做法是再问一次。
+        if plan.need:
+            intake.advance(who, carry={
+                "need": plan.need, "project": plan.project, "brief": plan.brief,
+            })
+            return plan.question
+
+        # 没认出来 / 前提没齐（need 空但 reason 非空）：如实说原因，清掉会话，
+        # 不再追问 —— 不能留着会话让用户在死循环里打转。
+        if plan.reason and not plan.recognized:
+            intake.discard(who)
+            return plan.question or "没认出这句话，再试一次。"
+
+        # 认全了：**标记完成而非删除**，把识别到的项目/简报 arm 成待填简报
+        # 快照，走既有确认卡链路 —— 不造第二套委派实现。
+        #
+        # 标记完成（不删）是为了挡重投：飞书重连会重投这条消息，若此刻删了
+        # 会话，重投那句找不到会话就漏回 channel.handle，被意图分类当成一条
+        # 新事务。留 done 标记让重投在上面的去重闸门被静默挡掉。
+        intake.mark_done(who)
+        project = plan.directory or plan.project
+        try:
+            brief_pending.arm(
+                who, project=project,
+                model=self._oc_default("model"),
+                agent=self._oc_default("agent"),
+                variant=self._oc_default("variant"),
+                chat_id=msg.chat_id,
+            )
+        except ValueError:
+            return "没有身份标识，没法建委派。"
+        # 简报已在快照里，直接发确认卡（复用 _route_brief 的同一段）。
+        entry = brief_pending.fill_brief(who, plan.brief)
+        if entry is not None:
+            self._send_brief_confirm(msg, entry)
+        return ""
+
+    @staticmethod
+    def _oc_default(stage: str) -> str:
+        """当前选型里某一阶段的默认值（一句话起手没让人逐段挑时用）。
+
+        读不到 / 没选过就空串 —— 确认卡会如实显示，不会替用户编一个模型。
+        """
+        try:
+            return str(getattr(_oc_load_selection(), stage, "") or "")
+        except Exception:  # noqa: BLE001 - 默认值读不到不该让起手崩掉
+            return ""
+
     def _route_capture(self, msg) -> str | None:
         """这条是不是飞书长文本录入口（``/capture`` / ``/mail``）？``None`` = 不拦。
 
@@ -963,6 +1228,24 @@ class FeishuBridge:
                 "若被飞书重投，会重复处理（chat=%s，event_id=%r message_id=%r）",
                 msg.chat_id, msg.event_id, msg.message_id,
             )
+        # ── 统一会话焦点（V1.230）：一句话该按什么解释，由**状态**决定 ──
+        #
+        # 以前这里是五条各自为政的路由，每条消息都重新猜一遍意图；其中
+        # menu / action_hint 用关键词猜，是「正经任务被吞」的根因（V1.228/229
+        # 一直在给那两把尺子打补丁）。现在先算一次焦点（conversation.py），
+        # 让「用户此刻在哪一步」成为路由的第一判定来源：
+        #
+        # - ANSWER：有挂起的委派提问 → 这一句是答案（命令仍优先）；
+        # - BRIEF：四段选完 → 这一句**必然**是简报，哪怕含「菜单」「你好」；
+        # - IDLE：没有活动流程 → 才轮到菜单/动作提示/派发这些**猜测**路径。
+        #
+        # 焦点的两个前提取自既有状态（brief_pending / pending_question），
+        # 本处只读不写，不造第二份状态。命令（``/``）在两条路由内部都优先，
+        # 所以焦点不会劫持命令。
+        focus = self._focus_of(msg)
+        log.info("【焦点】判定为 %s（who=%s，原因=%s）",
+                 focus.focus.value, msg.sender_open_id, focus.reason)
+
         # 先问：这条是不是回答提问的文字。命令优先，非文字不答。
         answered = self._route_answer(msg)
         if answered is not None:
@@ -977,6 +1260,12 @@ class FeishuBridge:
         # 再问：这句话要不要走菜单。**必须在 channel.handle 之前** ——
         # 「你好」「你有什么角色」都不是派发；让派发 machinery 去处理，
         # 换来的就是一张用户从没申请过的表（详见 :meth:`_route_menu`）。
+        #
+        # 菜单**不受焦点影响**，这是刻意的（V1.230）：待填态下发「你好」
+        # 是打招呼、不是要建一条叫「你好」的委派，菜单必须先拦下（这条
+        # 行为有测试钉着）。焦点值在下面两处才生效 —— 它与菜单不是同一
+        # 个判断维度：菜单管「这句是不是在跟我寒暄/查能力」，焦点管
+        # 「这句要不要改事务状态」。两条各管各的，不能互斥。
         menu = self._route_menu(msg)
         if menu is not None:
             if menu:
@@ -984,6 +1273,19 @@ class FeishuBridge:
                     self.sender.send_text(msg.chat_id, menu)
                 except Exception:  # noqa: BLE001 - 回复失败不得拖垮处理
                     log.exception("回菜单提示失败（chat=%s）", msg.chat_id)
+            return
+
+        # 再问：这句话是不是在接「一句话起手」的追问（V1.231）。
+        # 用户点了「让它改代码（说一句就行）」后，下一句由 _route_intake
+        # 认项目 + brief，缺啥追问啥。**必须在 channel.handle 之前**：
+        # 那句话会被意图分类当成普通派发，而不是起手输入。
+        intake_reply = self._route_intake(msg)
+        if intake_reply is not None:
+            if intake_reply:
+                try:
+                    self.sender.send_text(msg.chat_id, intake_reply)
+                except Exception:  # noqa: BLE001 - 回复失败不得拖垮处理
+                    log.exception("回起手提示失败（chat=%s）", msg.chat_id)
             return
 
         # 再问：这句话是不是「待填简报」的正文（第 5 步）。
@@ -1022,7 +1324,10 @@ class FeishuBridge:
         # **必须在 channel.handle 之前**：那句话会被意图分类当成「新建一条
         # 事务」——于是库里多出一条叫「周报做完了」的待办，而用户以为它被
         # 标成完成了。这一层只做识别 + 摆按钮，点一下才改状态。
-        hint = self._route_action_hint(msg)
+        #
+        # 同样只在 IDLE 下猜（V1.230）：等简报时说「这个做完了」是在交简报，
+        # 不是要改某条事务的状态。焦点不清就摆动作卡，等于把简报又吞一次。
+        hint = None if focus.focus is not Focus.IDLE else self._route_action_hint(msg)
         if hint is not None:
             if hint:
                 try:
@@ -1031,9 +1336,82 @@ class FeishuBridge:
                     log.exception("回动作提示失败（chat=%s）", msg.chat_id)
             return
 
+        # ---- 附件**先收下**，再派发（V1.225 调序） ---------------------
+        #
+        # 用户真实用法是「把文件拖进输入框 → 打一句要干什么 → 一次发送」。
+        # 这句话的意思**依赖文件**：先派发再收附件，等于让人回答「总结这份
+        # 报告」时报告还没到 —— V1.224 就是这个顺序，代价是模型只能对着
+        # 文件名瞎答，或者干脆把「总结这份报告」记成一条待办。
+        #
+        # 两道闸门必须先过（与模块级纪律一致，顺序不能反）：
+        # - **白名单**：不能让陌生人靠发文件触发下载（那是让别人消耗你的
+        #   带宽与磁盘）；
+        # - **去重**：飞书重投一次就会在待处理队列里多一条，而用户只看到
+        #   「怎么有两份」。
+        #
+        # 这里记过去重之后，下面的 ``channel.handle`` **必须传
+        # ``event_id=None``** —— 否则它会再记一次、把当前这条判成重复，
+        # 症状是「文件收下了，但那句话一个字都没回」。
+        received: ReceivedAttachment | None = None
+        if msg.attachment is not None and self.channel.is_allowed(msg.sender_ids):
+            if key and self.channel.dedup.is_duplicate(key):
+                log.info(
+                    "重复事件（附件 %r），不重复收下（key=%s）",
+                    msg.attachment.name, key,
+                )
+                return
+            received = self._receive_attachment(msg, key)
+            # 图片走**视觉**能力，而不是抽正文（V1.227）：图没有文字层，
+            # 「抽不出字」不等于「看不懂」。白名单与去重已在上面过完。
+            if received is not None and self._answer_with_image(msg, received):
+                return
+
+        # 文件 + 一句话：**读得出来就直接答**（对齐「拖个文件进来说一句」）。
+        #
+        # 只在「附件是文件、有正文、用户那句话不是命令」时接管：
+        # - 图片已在上面交给视觉能力（没配视觉才落到这里「收下 + 回话」）；
+        # - 命令（``/pending`` 等）优先于读文件 —— 用户发文件时顺手敲个命令，
+        #   他想的是执行命令，不是让模型读文件。
+        attachment = msg.attachment
+        if (
+            received is not None
+            and attachment is not None
+            and attachment.type != "image"
+            and msg.text.strip()
+            and not msg.text.strip().startswith("/")
+        ):
+            if received.doc is not None and received.doc.ok:
+                self._answer_with_document(msg, received)
+                return
+            if received.doc is None:
+                # 下载就没成：``note`` 已经说清了原因（联网 / 权限），
+                # 不派发、也不再补一句「没读出文字」—— 那句话会把网络问题
+                # 说成格式问题，用户会去另存一遍文件，然后发现还是不行。
+                log.info(
+                    "附件没收下来（%s），不派发那句话：%s",
+                    attachment.name, msg.text[:40],
+                )
+                self.sender.send_text(msg.chat_id, received.note)
+                return
+            # 读不出字（扫描件 / 老式 .doc / 加密 / 不支持的格式）：
+            # **不派发**。派发的后果是「帮我总结这份合同」被记成一条待办，
+            # 而用户以为文件被读了 —— 那是最坏的失败形状：看着成功。
+            log.info(
+                "附件读不出文字（%s），不派发那句话：%s",
+                attachment.name, msg.text[:40],
+            )
+            self.sender.send_text(
+                msg.chat_id,
+                f"{received.note}\n\n"
+                "这份文件我没读成文字，所以不敢就它下结论。"
+                "把它另存成 Word(.docx) / Excel(.xlsx)，或把关键内容贴成文字发我。",
+            )
+            return
+
         reply = self.channel.handle(
             msg.chat_id, msg.sender_ids, msg.text,
-            event_id=key or None,
+            # 附件先收那条路已经记过去重，这里不能再记一次（见上面的说明）。
+            event_id=None if received is not None else (key or None),
         )
         if reply.denied:
             # **被拒时必须打出发送者的每一层标识 + 白名单内容。**
@@ -1110,6 +1488,16 @@ class FeishuBridge:
                 msg.chat_id, msg.sender_label, len(reply.text),
             )
 
+        # 图文一起发（post 带正文 + 附件）里的附件在**派发之前**已经收下
+        # （见上面的「附件先收下」）。说明拼在回复**前面**：先看到文件收下，
+        # 再看到指令结果，和豆包的呈现顺序一致。
+        if not reply.denied and received is not None:
+            reply = replace(reply, text=f"{received.note}\n\n{reply.text}")
+            log.info(
+                "附件收下说明已并入回复（chat=%s，发送者=%s）",
+                msg.chat_id, msg.sender_label,
+            )
+
         # **有只读选项时改发按钮卡**（设计文档 12.1.1 的 A 方案）。
         #
         # 只在 ``CLARIFY`` 时才有选项 —— 那是「我没把握，请选一个」的时刻，
@@ -1162,6 +1550,26 @@ class FeishuBridge:
             except Exception:  # noqa: BLE001 - 发卡失败不该让消息变没反应
                 log.warning("发事务动作卡失败，正文已说过 /start，不影响使用",
                             exc_info=True)
+        if reply.suggestions:
+            # **情境建议卡**（V1.235）：记完事务后附「拆步骤 / 出个骨架」
+            # 按钮 —— 那句话以前是回执里的一行命令教学，违背 V1.231
+            # 「主体是语言，选择是辅助」。按钮内部合成命令，用户永远
+            # 不见 ``/draft`` 长什么样。
+            #
+            # 排在动作卡之后、选项卡之前：同为「这条回复的附属卡」，
+            # 失败同口径 —— 正文照发，卡丢了只是少个捷径。
+            try:
+                send_suggestion_card(
+                    self.sender,
+                    open_id=msg.sender_open_id,
+                    note="下一步（点一下就行，也可以直接说）：",
+                    items=reply.suggestions,
+                    chat_id=msg.chat_id,
+                )
+                log.info("已发情境建议卡：chat=%s，%d 项",
+                         msg.chat_id, len(reply.suggestions))
+            except Exception:  # noqa: BLE001 - 发卡失败不该让消息变没反应
+                log.warning("发情境建议卡失败，正文照旧", exc_info=True)
         if reply.choices:
             from .sender import send_view_choice_card
 
@@ -1386,9 +1794,8 @@ class FeishuBridge:
                 msg.event_id,
             )
             return
-        att = msg.attachment
-        label = "图片" if (att is not None and att.type == "image") else "文件"
-        if att is None:
+        note = self._receive_attachment(msg, key)
+        if note is None:
             # 富文本等抽不出可下载附件：仍回提示，但**不丢**—— 没东西可收。
             log.info(
                 "收到 %r 消息（发送者 %s），无可下载附件，回提示而不丢",
@@ -1400,6 +1807,44 @@ class FeishuBridge:
                 "图片、文件请直接用文字说，或发原图/原文件我会收下。",
             )
             return
+        # **图片：先交给视觉能力**（V1.227）。这条路径就是「用户直接发一张图、
+        # 一个字都没打」的地方 —— 收下 ≠ 看不懂。没配视觉时返回 False，
+        # 落回原来那句「已收下」：那道承诺没变，只是从「只知道收到了」多走
+        # 一步「还知道图里有什么」。
+        if self._answer_with_image(msg, note):
+            return
+        self.sender.send_text(msg.chat_id, note.note)
+
+    def _receive_attachment(
+        self, msg: IncomingMessage, key: str
+    ) -> "ReceivedAttachment | None":
+        """收下一条消息里的附件，返回**说明 + 读到的正文**；无附件返回 ``None``。
+
+        抽成独立方法是为了让三条路共用一份实现（设计文档 12.1.3 的
+        「一份真源」）：① 纯附件消息（``_capture_unsupported``）；② 图文
+        一起发的消息（post 带正文，V1.224）；③ 文件+一句话要直接答
+        （V1.225，:meth:`_answer_with_document`）。
+
+        **只收下、不发送**：说明交给调用方，它才知道该单独发一条、还是
+        拼在派发回复前面。白名单与去重也由调用方先过 —— 在这里判就会
+        重复消费去重键。
+
+        返回 ``None`` 特指「这条消息没有可下载附件」，与「下载失败」不同：
+        后者仍返回一段说明（记了引用、不丢），别混成一类。
+
+        ## 说明里为什么不再报字节数 / 本机路径 / media_key
+
+        那三样是**机器话**：用户关心的是「你收到没、能不能用」，
+        而不是 ``1234 字节`` 和 ``C:\\Users\\…\\attachments\\xxx__报表.pdf``。
+        （V1.224 之前的回执就是那样，用户当场吐槽过。）路径与 key 进日志 ——
+        排查时一样看得到，而日志是给维护者看的，不是给用户看的。
+        """
+        att = msg.attachment
+        if att is None:
+            return None
+        is_image = att.type == "image"
+        # 图片说「这条图片」，文件直接点名 —— 「这条文件（报表.pdf）」是病句
+        label = "这条图片" if is_image else f"「{att.name}」"
         # 收下：下载字节落盘；失败则记引用，都不丢。
         home = self._home if self._home is not None else state_home(None)
         attach_dir = home / "attachments"
@@ -1407,58 +1852,51 @@ class FeishuBridge:
             attach_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:  # 目录都建不出就不该往下走
             log.exception("建附件目录失败（%s）", attach_dir)
-            self.sender.send_text(
-                msg.chat_id,
-                f"这条{label}（{att.name}）收不下：附件目录建不了（{exc}）。",
+            return ReceivedAttachment(
+                note=f"{label}收不下：附件目录建不了（{exc}）。"
             )
-            return
         stamp = key or msg.message_id or uuid.uuid4().hex
         safe = _safe_attachment_name(att.name) or att.type
         try:
-            data = self.sender.download_media(att.key, media_type=att.type)
-        except Exception:
-            # 下载失败（多半没联网 / 没权限）：记引用不丢，真机里仍能看到原文件。
+            data = self.sender.download_media(
+                att.key, media_type=att.type, message_id=msg.message_id,
+            )
+        except Exception as exc:
+            # 下载失败：记引用不丢，真机里仍能看到原文件。引用里带上
+            # ``message_id``（V1.233）—— 重试下载必须走消息资源端点，
+            # 没有它就只能落到会 400 的全局端点上，重试等于重错。
             meta = attach_dir / f"{stamp}__{safe}.meta.json"
             meta.write_text(
                 json.dumps(
                     {"key": att.key, "type": att.type, "name": att.name,
-                     "size": att.size},
+                     "size": att.size, "message_id": msg.message_id},
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
             log.exception("下载附件失败（key=%s），已记引用", att.key)
-            # 下载失败也入队：引用（media_key）就是重新下载的凭据，
-            # 用户 /pending 看到它，联网后照样能澄清 —— 「收下」不依赖
-            # 这一次下载成功，只依赖飞书还认这个 key。
+            # 回执说**真实原因**，不再猜「多半没联网或没权限」—— 真机那次
+            # 是端点用错（HTTP 400），猜的话用户会去查自家网络。
+            why = _download_fail_reason(exc)
             state = self._enqueue_capture(
                 source="feishu", kind=att.type, key=att.key,
                 name=att.name, size=att.size, path=str(meta),
             )
+            tail = "联网后在飞书里仍能看到原文件。要处理时告诉我。"
             if state == "queued":
-                self.sender.send_text(
-                    msg.chat_id,
-                    f"这条{label}（{att.name}）暂时下载不下来"
-                    "（多半没联网或没权限），已记下引用 "
-                    f"{att.key} 并放进待处理队列；联网后在飞书里仍能看到原文件。"
-                    "要处理时告诉我。",
+                return ReceivedAttachment(
+                    note=f"{label}暂时下载不下来（{why}），"
+                         f"已记下引用并放进待处理队列；{tail}"
                 )
-            elif state == "unwired":
-                self.sender.send_text(
-                    msg.chat_id,
-                    f"这条{label}（{att.name}）暂时下载不下来"
-                    f"（多半没联网或没权限），已记下引用 {att.key}；"
-                    "原件在飞书里仍看得到，要处理时告诉我。",
+            if state == "unwired":
+                return ReceivedAttachment(
+                    note=f"{label}暂时下载不下来（{why}），"
+                         f"已记下引用；{tail}"
                 )
-            else:
-                self.sender.send_text(
-                    msg.chat_id,
-                    f"这条{label}（{att.name}）暂时下载不下来"
-                    f"（多半没联网或没权限），已记下引用 {att.key}；"
-                    "但待处理队列没记上（详见日志）。原件在飞书里仍看得到，"
-                    "要处理时直接告诉我。",
-                )
-            return
+            return ReceivedAttachment(
+                note=f"{label}暂时下载不下来（{why}），"
+                     f"已记下引用；但待处理队列没记上（详见日志）。{tail}"
+            )
         dest = attach_dir / f"{stamp}__{safe}"
         dest.write_bytes(data)
         # 日志把「不建事务」钉在这里：排查时看得见收下了什么、以及为什么
@@ -1467,6 +1905,29 @@ class FeishuBridge:
             "收下 %r 附件（发送者 %s）：%s（%d 字节）—— 不建事务，等用户显式澄清",
             att.type, msg.sender_label, dest, len(data),
         )
+        # 读正文（V1.225）。**图片不读**：它没有文字层，那是视觉能力的活；
+        # 硬对图片调文本抽取只会得到「没找到文字」这种误导性的说明。
+        doc = None
+        if not is_image:
+            from ..services import doc_text
+
+            doc = doc_text.extract(dest)
+            if doc.ok:
+                log.info(
+                    "读出附件正文：%s（%s，%d 字%s）",
+                    att.name, doc.kind, doc.chars,
+                    "，已截断" if doc.truncated else "",
+                )
+            else:
+                log.info("附件没能读成文字：%s —— %s", att.name, doc.reason)
+        if doc is not None and doc.ok:
+            head = f"已收下{label}，读出 {doc.chars:,} 字"
+            if doc.truncated:
+                head += "（全文更长，这次只读了前面这些）"
+        elif doc is not None:
+            head = f"已收下{label}，但没读出文字：{doc.reason}"
+        else:
+            head = f"已收下{label}"
         # 入待处理队列（11.18）。落盘只是「收下」，入队才是「等着被澄清」——
         # 少了这一步，attachments/ 就是 write-only 的垃圾场：用户根本
         # 不知道那里躺着东西，而 GTD 的 capture → clarify 在中间断掉。
@@ -1475,30 +1936,172 @@ class FeishuBridge:
             name=att.name, size=len(data), path=str(dest),
         )
         if state == "queued":
-            self.sender.send_text(
-                msg.chat_id,
-                f"已收下这条{label}（{att.name}，{len(data)} 字节），"
-                "进了待处理队列。\n"
-                "在这里敲 /pending 就能看到它，"
-                "/pending <序号> 一键澄清成事务。\n"
-                f"原件存到 {dest}",
+            # 情境建议按钮（V1.235）：以前这句教人手打 ``/pending <序号>``，
+            # 现在说人话 + 一枚「看待处理」按钮（内部合成 /pending，用户
+            # 永远不见命令）。澄清本身仍靠说话 —— 按钮只负责免打字。
+            try:
+                send_suggestion_card(
+                    self.sender,
+                    open_id=msg.sender_open_id,
+                    note="接下来：",
+                    items=(("看待处理清单", "/pending", ""),),
+                    chat_id=msg.chat_id,
+                )
+            except Exception:  # noqa: BLE001 - 发卡失败不该让回执变没反应
+                log.warning("发「看待处理」按钮失败，正文照旧", exc_info=True)
+            return ReceivedAttachment(
+                note=f"{head}。\n已放进待处理清单 —— 直接说这条是干嘛的，"
+                     "我就把它记成事务；想先过一遍清单，点下面按钮。",
+                doc=doc, path=dest,
             )
-        elif state == "unwired":
+        if state == "unwired":
             # 没接队列：不提「待处理队列」四个字 —— 提了就是撒谎，
             # 用户会去 /pending 找个不存在的条目（_enqueue_capture 文档）。
-            self.sender.send_text(
-                msg.chat_id,
-                f"已收下这条{label}（{att.name}，{len(data)} 字节），"
-                f"存到 {dest}。\n要基于它建事务，直接跟我说一声。",
+            return ReceivedAttachment(
+                note=f"{head}。\n要基于它建事务，直接跟我说一声。",
+                doc=doc, path=dest,
             )
+        return ReceivedAttachment(
+            note=f"{head}。\n但待处理队列没记上（详见日志）—— "
+                 "要基于它建事务，直接跟我说一声。",
+            doc=doc, path=dest,
+        )
+
+    def _answer_with_document(
+        self, msg: IncomingMessage, received: "ReceivedAttachment"
+    ) -> None:
+        """文件 + 一句话：把读到的正文交给模型，**按那句话回答**（V1.225）。
+
+        ## 为什么要单开一条路，而不是把正文塞进 ``channel.handle``
+
+        派发入口（:meth:`Repl.handle` → ``_natural``）先做**意图分类**：
+        「帮我总结这份文件」会被判成「记一条事务」，于是库里多出一条叫
+        「帮我总结这份文件」的待办 —— 用户以为文件被读了，其实只记了一行字。
+        把两万字正文拼进那句话更糟：分类器会拿正文当主语，判出来的东西
+        完全不可预测。
+
+        所以这条路的语义是明确的：**有文件、有指令 → 对着文件办那件事**。
+        它与「发文件不建事务」不冲突 —— 这条路**也不建事务**，只回答。
+
+        ## 答不出来时说什么
+
+        没配模型 / 调用失败时 ``read_document`` 返回 ``None``。这时**不许**
+        回一句「好的，我看过了」：文件里有什么我们一个字都不知道。
+        如实说「读得出字、没法替你读」，并给下一步（配模型后重发）。
+        """
+        doc = received.doc
+        name = msg.attachment.name if msg.attachment is not None else "文件"
+        instruction = msg.text.strip()
+        llm = getattr(getattr(self.channel, "app", None), "llm", None)
+        # ``getattr`` 而非直接取属性：测试替身与旧实现没有这个方法，而
+        # 「替身缺一个方法」不该把整条消息带崩 —— 退化成「读得出字但没法
+        # 替你读」，与「没配模型」是同一句话，用户看到的行为一致。
+        reader = getattr(llm, "read_document", None)
+        answer = None
+        if reader is not None:
+            try:
+                answer = reader(name=name, text=doc.text, instruction=instruction)
+            except Exception:  # noqa: BLE001 - 模型调用失败不得把消息带崩
+                log.exception("按文件回答失败（%s）", name)
+        if not answer:
+            body = (
+                f"{received.note}\n\n"
+                "这台机器现在没有可用的模型，我读得出字、但没法替你读内容。"
+                "配好模型后把文件和那句话再发一次就行。"
+            )
+            log.info("文件读到了但没模型可答：%s（正文 %d 字）", name, doc.chars)
         else:
+            body = f"{received.note}\n\n{answer}"
+            log.info(
+                "已按文件回答：%s（正文 %d 字，回复 %d 字）",
+                name, doc.chars, len(answer),
+            )
+        self.sender.send_text(msg.chat_id, body)
+
+    def _answer_with_image(
+        self, msg: IncomingMessage, received: "ReceivedAttachment"
+    ) -> bool:
+        """图片：交给视觉能力读，**读成就直接答**（V1.227）。返回「是否已回话」。
+
+        ## 为什么要单开一条路
+
+        文件靠「抽正文」（:mod:`services.doc_text`），而图片**没有文字层**。
+        「抽不出字」和「看不懂」是两件事：一张对账单截图里全是字，只是它们
+        是像素。V1.225/226 把两者合在一条路上，结果是用户发截图问「这个月
+        对不对」，收到的回答是「已收下这条图片」—— 文件能读、图片不能，
+        是最别扭的缺口。
+
+        ## 什么时候**不**走这条路（返回 ``False``，交回原路）
+
+        - **没配视觉模型**（或替身没有 ``read_image``）：原路回「已收下」，
+          绝不假装看过；
+        - **这句话是命令**（``/pending`` 等）：命令优先，用户不是要你读图；
+        - **下载就没成**（``received.path is None``）：盘上没有字节，
+          ``note`` 已经说清是联网还是权限问题。
+
+        这三种「不读」必须各自说得出理由 —— 它们对用户的下一步完全不同
+        （配 Key / 不用配 / 重发一次）。
+        """
+        att = msg.attachment
+        if att is None or att.type != "image" or received.path is None:
+            return False
+        instruction = msg.text.strip()
+        if instruction.startswith("/"):
+            return False
+        reader = getattr(getattr(self.channel, "app", None), "vision", None)
+        read_image = getattr(reader, "read_image", None)
+        if read_image is None:
+            # **没配视觉 ≠ 图读不出。** 前者要配 Key，后者要重发一张更清楚的。
+            log.info("收到图片但没有视觉能力，按原路收下：%s", att.name)
+            return False
+        # 本文件第 N 处运行期 import services（与 ``doc_text`` 同款）：
+        # 图片校验（魔数 + 8 MB）的价值就在「只有一份」，抄一份进来才是
+        # 真的把边界弄坏了。
+        from ..services.vision import image_input
+
+        try:
+            image = image_input(received.path.read_bytes(), name=att.name)
+        except Exception as exc:  # noqa: BLE001 - 图坏了不该把消息带崩
+            log.info("图片读不了（%s）：%s", att.name, exc)
             self.sender.send_text(
                 msg.chat_id,
-                f"已收下这条{label}（{att.name}，{len(data)} 字节），"
-                f"存到 {dest}。\n"
-                "但待处理队列没记上（详见日志）—— 要基于它建事务，"
-                "直接跟我说一声。",
+                f"{received.note}\n\n这张图我读不了：{exc}",
             )
+            return True
+        try:
+            reading = read_image(image, instruction=instruction)
+        except Exception:  # noqa: BLE001 - 模型调用失败不得把消息带崩
+            log.exception("看图失败（%s）", att.name)
+            self.sender.send_text(
+                msg.chat_id,
+                f"{received.note}\n\n"
+                "这张图我看了但没读成（模型没返回结果）。"
+                "图已经收下 —— 你直接说想让我拿它做什么，我按文字办。",
+            )
+            return True
+        if not reading.ok:
+            log.info("图没读成（%s）：%s", att.name, reading.note)
+            self.sender.send_text(
+                msg.chat_id,
+                f"{received.note}\n\n"
+                f"这张图我没看明白：{reading.note or '模型没给出结果'}。"
+                "换一张更清楚的、或者把关键内容打成文字发我。",
+            )
+            return True
+        # 有指令：只回答案（用户问的是图，不是「收没收到」）；
+        # 只有图：答案 + 收下说明 —— 那种场景多半是「先拍下来待会儿处理」，
+        # 待处理队列对他有用，而答案本身已经证明了「收到了」。
+        body = (
+            f"{reading.answer}\n\n{received.note}"
+            if not instruction
+            else reading.answer
+        )
+        log.info(
+            "已按图回答：%s（指令 %r，回复 %d 字）",
+            att.name, instruction[:30], len(reading.answer),
+        )
+        self.sender.send_text(msg.chat_id, body)
+        return True
 
     # -- 身份恢复 ------------------------------------------------------------ #
     def start_identity_recovery(self, sender, home=None) -> None:
@@ -1566,20 +2169,34 @@ class FeishuBridge:
         while not self._stop.wait(self.config.reminder_poll):
             try:
                 batch = self.channel.due_reminders()
-                # 送达失败就不确认 —— 令牌不落库，下一轮还会提醒。
-                # 宁可重复提醒，也别静默吞掉一条（设计文档 9.2）。
+                # 占坑在 due_reminders 里已完成（V1.234）：送达成功补审计，
+                # 失败退坑，下一轮再占再推 —— 宁可晚推，不吞也不重。
                 if batch.text and self._notify_operators(batch.text):
                     self.channel.confirm_reminders(batch)
+                elif batch.text:
+                    self.channel.release_reminders(batch)
             except Exception:
                 log.exception("推送提醒时出错")
             # 每日「该看总览」（V1.60）：与到点提醒同一轮询，各推各的。
-            # 每天一次（day 令牌去重）、只在有事时推、安静窗口外。
+            # 每天一次（day 令牌先占坑，V1.233）、只在有事时推、安静窗口外。
+            # 占坑发生在 due_daily 返回之前：只要没送到一个人就退坑，下一轮
+            # 再占再推 —— 「宁可晚推，不吞也不重」。
+            daily = None
             try:
                 daily = self.channel.due_daily()
-                if daily.text and self._notify_operators(daily.text):
-                    self.channel.confirm_daily(daily)
             except Exception:
-                log.exception("推送每日总览时出错")
+                log.exception("取每日总览时出错")
+            if daily is not None and daily.text:
+                try:
+                    delivered = self._notify_operators(daily.text)
+                except Exception:
+                    log.exception("推送每日总览时出错")
+                    delivered = False
+                if not delivered:
+                    try:
+                        self.channel.release_daily(daily)
+                    except Exception:
+                        log.exception("退每日总览坑位时出错")
 
     def _notify_operators(self, text: str) -> bool:
         """推给每个白名单用户。**返回是否至少有一个送达。**
@@ -1595,12 +2212,33 @@ class FeishuBridge:
         以前这里把每个用户的发送异常各自吞掉、且不报结果，于是调用方
         无论如何都当成功 —— 全部失败时提醒被永久标记成已送达，用户从没收到。
         一个人收到了就算送达：提醒是私事，转告给白名单里另一个人也算到了。
+
+        ## 为什么发送前要按人去重（V1.233）
+        同一个人常在白名单里出现两次 —— ``open_id``（``ou_…``）和租户级
+        ``user_id``（``2d1b7bec``）各一条，飞书侧解析后是**同一个人**
+        （真机实测：两条都解析到范里 ``ou_f4f16…``）。不去重的话每一条
+        推送（总览、到点提醒）都是双份刷屏。发送前先
+        :meth:`FeishuSender.resolve_open_id` 归一，解析出同一个
+        ``open_id`` 的条目只发第一条；解析不动（无缓存也无权限）照发
+        原条目 —— 宁可万一多一份，不因解析失败吞掉推送。
         """
         text = (text or "").strip()
         if not text:
             return False
         delivered = False
+        sent_to: set[str] = set()
         for user in self.config.allowed_users:
+            try:
+                open_id = self.sender.resolve_open_id(user)
+            except Exception:
+                # 解析出错也不拦推送：白名单条目本身还是能发的。
+                log.exception("解析白名单条目 %s 失败，按原条目发送", user)
+                open_id = None
+            if open_id and open_id in sent_to:
+                log.info(
+                    "推送去重：%s 与已发条目是同一个人（%s），跳过", user, open_id
+                )
+                continue
             try:
                 # 按条目形状选 receive_id_type：白名单现在同时接受
                 # ou_ 开头的 open_id 和裸的租户级 user_id，写死成 open_id
@@ -1610,6 +2248,8 @@ class FeishuBridge:
                 log.exception("推送给 %s 失败", user)
             else:
                 delivered = True
+                if open_id:
+                    sent_to.add(open_id)
         return delivered
 
 
@@ -2286,6 +2926,21 @@ def _role_names() -> list[str]:
         return []
 
 
+def _intake_prompt() -> str:
+    """一句话起手的提示语。
+
+    把「项目」和「做什么」两部分用例子讲清楚 —— 用户第一次用，不知道该
+    说多少。例子里**项目名是可说出口的名字**（不是磁盘路径），与
+    ``delegate_intake`` 认的授权清单 label 同源。
+    """
+    return (
+        "用一句话说要改什么，例如：\n"
+        "「让它改 FreeAgent，把简报确认卡的按钮文案改清楚一点」。\n"
+        "说清是哪个项目、做什么就行；没说全我会问你。\n"
+        "想自己逐段挑模型和档位的话，点「我能做什么」→「手动选项目改代码」。"
+    )
+
+
 def _menu_entries() -> list[tuple[str, str]]:
     """入口菜单项。
 
@@ -2294,7 +2949,10 @@ def _menu_entries() -> list[tuple[str, str]]:
     「真的会有人点它吗」。
     """
     return [
-        ("让它改代码", "oc_select"),
+        # 一句话起手放在第一项（V1.231）：主体是语言 —— 说一句「让它改 X
+        # 做 Y」，项目/要做什么都从这句里认，缺了再追问。四段手选降级为
+        # 「我能做什么」卡里的后备入口，留给想逐段挑模型/档位的人。
+        ("让它改代码（说一句就行）", "intake_start"),
         ("我有哪些角色", "roles"),
         ("今天该做什么", "today"),
         ("我能做什么", "help"),
@@ -2315,7 +2973,9 @@ CAPABILITY_ITEMS: tuple[tuple[str, str], ...] = (
     ("该催的", "nudge"),
     ("本周回顾", "week"),
     ("我有哪些角色", "roles"),
-    ("让它改代码", "oc_select"),
+    # 手动四段仍在，但从入口卡第一项退到这里：默认走一句话起手，
+    # 只有想自己逐段挑「模型 / 工作模式 / 推理档位」的人才需要它。
+    ("手动选项目改代码", "oc_select"),
 )
 
 
@@ -2432,6 +3092,32 @@ def _run_menu(value: dict[str, Any], *, who: str) -> dict[str, Any]:
             _decided_card("已打开", "**这条的动作在下面**，点一个就行。",
                           granted=True),
             "success", "已打开",
+        )
+
+    if choice == "intake_start":
+        # 一句话起手（V1.231）：arm 一份追问会话，让用户用一句话说清
+        # 「改哪个项目 + 做什么」。下一句由 _route_intake 接走 —— 它读这份
+        # 会话，调 delegate_intake.plan 认字段，缺啥追问啥。
+        #
+        # arm 要在发提示**之前**：先建好状态再请人说话，否则用户立刻回一句
+        # 而状态还没建，那句就被当成普通派发吞掉。
+        try:
+            intake.arm(who, chat_id=chat_id)
+        except ValueError:
+            return _no_card_change("没有身份标识，无法起手")
+        prompt = _intake_prompt()
+        try:
+            _card_sender.send_text(chat_id, prompt)
+        except Exception:  # noqa: BLE001 - 发不出去要说，不能静默卡住用户
+            intake.discard(who)
+            log.warning("【起手】提示发不出去（who=%s）", who, exc_info=True)
+            return _card_action_response(
+                _decided_card("没发出去", f"**{prompt}**", granted=False),
+                "error", "没发出去",
+            )
+        return _card_action_response(
+            _decided_card("说话吧", "**用一句话说要改什么**，在下面。", granted=True),
+            "success", "说话吧",
         )
 
     if choice == "oc_select":
@@ -2621,6 +3307,11 @@ def _menu_dispatch(choice: str) -> dict[str, Any]:
         # 12.1.3 明确不做「角色少就发文本」的自适应——那会让「点角色」这个
         # 能力随数据量时有时无，而那次突变不会被任何测试撞到。
         return {"roles": True}
+    if choice == "intake_start":
+        # 一句话起手：与按钮路径同一真源（12.1.3）。具体的 arm + 提示由
+        # 两条路各自做（都要发消息、都依赖通道），但「这个 choice 是起手」
+        # 这一判定只在表里写一次。
+        return {"intake": True}
     if choice == "oc_select":
         return {"oc": True}
     return {}
@@ -2994,6 +3685,7 @@ def _run_delegate_confirm(value: dict[str, Any], *, who: str) -> dict[str, Any]:
     """
     from .sender import send_brief_prompt_card
 
+    auto_role_note = ""                  # 自动建默认脉络时，成功回执要说清归到哪条
     choice = str(value.get("choice") or "").strip().lower()
     chat_id = str(value.get("chat") or "").strip()
     if choice not in ("create", "retry", "cancel"):
@@ -3081,12 +3773,33 @@ def _run_delegate_confirm(value: dict[str, Any], *, who: str) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - 读角色失败不该让点击崩掉
         log.warning("【简报确认】读角色失败，按空脉络路由", exc_info=True)
     if not role:
-        # 没有脉络：命令会因角色为空而回用法，那对用户毫无意义。如实说清。
-        log.info("【简报确认】没有任何脉络，不建委派（who=%s）", who)
-        return _say_and_card(
-            chat_id, "没有脉络", "**还没有任何脉络**，先 /role-add 建一个。",
-            granted=False, toast="没有脉络，先建一个", toast_type="warning",
-        )
+        # 没有脉络：**自动建默认脉络**，不把人顶回命令行。
+        #
+        # 真机截图 2026-12-08：四段选完、简报也交了，最后回一句
+        # 「先 /role-add 建一个」—— 用户按这套交互走到最后一步，却被告知
+        # 要再去打一条命令。这与「项目/模型/档位都是选择、正文才是语言」
+        # 的交互分工正面冲突：脉络既没做成选择，也不该逼人打命令。
+        #
+        # 项目早有同一约定：``services/chat.py`` 的 ``_record`` 与
+        # ``cli/app.py`` 的自然语言委派，在没有脉络时都直接建
+        # ``DEFAULT_ROLE_NAME``（「说一件事我就给你建第一条」）。这里只是
+        # 把飞书这条弯路补齐 —— 同一个约定四条路径不许有第五条尺子。
+        from ..domain import DEFAULT_ROLE_NAME
+        try:
+            created = _card_channel.app.roles.create(DEFAULT_ROLE_NAME)
+            role = created.name
+        except Exception:  # noqa: BLE001 - 建不出来就如实说，不假装成功
+            log.warning("【简报确认】自动建默认脉络失败（who=%s）", who,
+                        exc_info=True)
+            return _say_and_card(
+                chat_id, "没能建脉络",
+                "**没能建脉络**，委派还没建。稍后再试，或先 /role-add 建一条。",
+                granted=False, toast="没能建脉络", toast_type="error",
+            )
+        log.info("【简报确认】自动建默认脉络（who=%s，role=%s）", who, role)
+        # 回执里说清归到哪条 —— 自动归类是**推断**，不是用户选的，
+        # 藏起来等于替用户背书；说清楚他才知道要不要改。
+        auto_role_note = f"（还没有脉络，已自动建「{role}」；要归位用 /role-add）"
 
     # 路由成命令。⚠️ 已知边界：``parse_delegate_args`` 会把裸 ``|`` 当分段符，
     # 所以简报里若含带空格的 ``|``（如表格），它会被吞掉、两侧拼成一个空格。
@@ -3162,9 +3875,9 @@ def _run_delegate_confirm(value: dict[str, Any], *, who: str) -> dict[str, Any]:
                         exc_info=True)
 
     return _say_and_card(
-        chat_id, "已建委派", f"**{reply.text}**",
+        chat_id, "已建委派", f"**{reply.text}**{auto_role_note}",
         granted=True, toast="已建委派", toast_type="success",
-        text=reply.text,
+        text=reply.text + auto_role_note,
     )
 
 
@@ -3195,13 +3908,20 @@ def _run_card_command(value: dict[str, Any], *, who: str) -> dict[str, Any]:
     cmd = str(value.get("cmd") or "").strip()
     task_id = str(value.get("id") or "").strip()
     chat_id = str(value.get("chat") or "").strip()
-    if not cmd or not task_id or not chat_id:
+    # 形状校验拆两步（V1.235）：先判「有命令」，再按命令是否需要对象
+    # 判 id —— ``/pending`` 天生无参，其余白名单命令缺 id 直接拒。
+    if not cmd or not chat_id:
         return _no_card_change("载荷不完整，未处理")
 
     # 窄白名单。**先判白名单再判别的** —— 一个不认识的动作不该先被追问细节。
     if cmd not in _CARD_COMMAND_ALLOWLIST:
         log.info("【动作卡】命令不在窄白名单内（cmd=%r who=%s）—— 丢弃", cmd, who)
         return _no_card_change(f"不接受这个操作：{cmd}")
+
+    # 需要对象的命令缺 id 直接拒（V1.235）：没有对象的 ``/done`` 是噪声；
+    # ``/pending`` 在 _CARD_IDLESS_COMMANDS 里，天生无参。
+    if cmd not in _CARD_IDLESS_COMMANDS and not task_id:
+        return _no_card_change("载荷不完整，未处理")
 
     if _card_channel is None or _card_sender is None:
         # 没有通道 = 没人能执行。**不猜**：绝不报「已做」。
@@ -3487,6 +4207,19 @@ def _log_handlers(args: argparse.Namespace) -> list[logging.Handler]:
     return handlers
 
 
+def _interrupt_on_break(signum: int, frame: object) -> None:
+    """把 SIGBREAK 变成 ``KeyboardInterrupt``（与 ``web/serve.py`` 同一修法）。
+
+    Windows 上 Ctrl+Break 触发的是 SIGBREAK，而 CPython 默认不给它装
+    handler —— 结果是 ``TerminateProcess``：``finally`` 不跑，
+    ``app.close()`` 不执行（它管着的 opencode 引擎子进程成孤儿），
+    ``lock.release()`` 也不走。开发监督进程 ``tools/dev_server.py`` 重启
+    桥接时发的正是 CTRL_BREAK，没有这一行，改一次 feishu/ 代码就孤儿
+    一批引擎进程 —— ``web/serve.py`` 在 V1.221 装了同一修法，这里补齐。
+    """
+    raise KeyboardInterrupt
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="freeagent-feishu",
@@ -3509,6 +4242,15 @@ def main(argv: list[str] | None = None) -> int:
         # 本函数是进程入口（CLI/被 supervisor 拉起），本就**该**由它决定日志。
         force=True,
     )
+
+    # 越早注册越好：后面任何一步卡住时 Ctrl+Break 都该能优雅停（见
+    # :func:`_interrupt_on_break` 的 docstring）。非主线程/受限环境装不上
+    # 就退回原行为——硬终止，只是孤儿进程的老代价。
+    if hasattr(signal, "SIGBREAK"):
+        try:
+            signal.signal(signal.SIGBREAK, _interrupt_on_break)
+        except (ValueError, OSError):
+            pass
 
     try:
         config = load_config()

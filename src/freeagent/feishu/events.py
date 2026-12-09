@@ -318,11 +318,37 @@ def parse_event(
 
     message_type = message.get("message_type")
     if message_type != "text":
+        raw = message.get("content")
         # 非文字**不回一句「只处理文字」就完事** —— 那是实现细节，用户不需要知道。
         # 交给桥接去发提示（见 ``IncomingMessage.unsupported_type``）：那条回复
         # 必须先过白名单再过门控，放在这里发就绕过了白名单。
         # 同时把可下载的附件引用抽出来，桥接会**收下而非丢弃**（捕获摩擦）。
-        attachment = _extract_attachment(message_type, message.get("content"))
+        attachment = _extract_attachment(message_type, raw)
+        # 「发个文件 + 说一句要干什么」在飞书里是 post（图文混排）：正文是
+        # 用户**明确打出来的指令**，不是附件的附属说明。丢掉它等于让用户白打
+        # 一行字、还逼他分两条发 —— 这是体验最差的一处。所以 post 有文字时
+        # 按文字消息派发、附件照旧收下；只有纯图/纯文件（抽不到文字）才走
+        # 「不支持类型」那条路。
+        post_text = _text_from_post(raw) if message_type == "post" else ""
+        if post_text:
+            post_text = _replace_mentions(post_text, mentions, bot_open_id)
+        if post_text:
+            return IncomingMessage(
+                event_id=str(header.get("event_id") or ""),
+                chat_id=chat_id,
+                sender_open_id=open_id,
+                sender_user_id=user_id,
+                sender_union_id=union_id,
+                text=post_text,
+                is_group=not is_p2p,
+                mentioned=mentioned,
+                mention_note=note,
+                message_id=message_id,
+                attachment=attachment,
+                create_time=str(message.get("create_time") or ""),
+                thread_id=str(message.get("thread_id") or ""),
+                root_id=str(message.get("root_id") or ""),
+            )
         return IncomingMessage(
             event_id=str(header.get("event_id") or ""),
             chat_id=chat_id,
@@ -620,6 +646,46 @@ def _extract_attachment(
     if message_type == "post":
         return _attachment_from_post(inner)
     return None
+
+
+def _text_from_post(raw_content: object) -> str:
+    """从 post（富文本）content 抽**正文文字**，没有返回空串。
+
+    与 :func:`_attachment_from_post` 对称：那种消息是「图片+文字一起发」，
+    文字段藏在同样的段落元素里（``{"tag": "text", "text": "..."}``）。
+    两种壳形都认（老事件多一层 ``post`` 壳）——与附件解析保持同一口径，
+    否则会出现「图收下了、字丢了」这种半截行为。
+
+    只拼接 ``text`` 段，跳过 ``img`` / ``file`` / ``a`` 等元素：这些是附件或
+    链接，不该混进正文。段落之间用换行，段内元素直接相接（飞书把一行文字
+    拆成多个 text 元素是常事，中间加空格会把词切开）。
+    """
+    if not isinstance(raw_content, str):
+        return ""
+    try:
+        inner = json.loads(raw_content)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(inner, dict):
+        return ""
+    body = inner.get("post") if isinstance(inner.get("post"), dict) else inner
+    content = body.get("content") if isinstance(body, dict) else None
+    if not isinstance(content, list):
+        return ""
+    lines: list[str] = []
+    for paragraph in content:
+        if not isinstance(paragraph, list):
+            continue
+        parts = [
+            str(element["text"])
+            for element in paragraph
+            if isinstance(element, dict)
+            and element.get("tag") == "text"
+            and isinstance(element.get("text"), str)
+        ]
+        if parts:
+            lines.append("".join(parts))
+    return "\n".join(lines).strip()
 
 
 def _attachment_from_post(post: "dict[str, Any]") -> "AttachmentRef | None":

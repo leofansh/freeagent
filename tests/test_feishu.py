@@ -697,6 +697,121 @@ class TestSender:
             assert isinstance(body["content"], str)
             assert json.loads(body["content"])["text"] in ("甲", "乙")
 
+    # -- 下载媒体（V1.233） ---------------------------------------------- #
+    @staticmethod
+    def _recording_downloader(seen):
+        def _dl(url, headers, timeout):
+            seen.append((url, dict(headers)))
+            return b"DATA"
+        return _dl
+
+    def test_download_media_with_message_id_uses_resource_endpoint(self, sender_cfg):
+        """**回归（V1.233）**：消息里的图片必须走消息资源端点。
+
+        全局图片端点对消息里的 ``img_v3_…`` key 回 HTTP 400（code=234001
+        Invalid request param），真机实测图片全部「下载不下来」；同一张图
+        换 ``/messages/{message_id}/resources/{key}`` 完整落地。
+        """
+        seen = []
+        s = FeishuSender(sender_cfg, transport=FakeTransport())
+        s.download_media(
+            "img_v3_x", media_type="image", message_id="om_1",
+            downloader=self._recording_downloader(seen),
+        )
+        assert "/im/v1/messages/om_1/resources/img_v3_x?type=image" in seen[0][0]
+        assert "/im/v1/images/" not in seen[0][0]
+
+    def test_download_media_without_message_id_falls_back(self, sender_cfg):
+        """没有 message_id（老引用重试等）退回原端点。"""
+        seen = []
+        s = FeishuSender(sender_cfg, transport=FakeTransport())
+        s.download_media(
+            "img_v3_x", media_type="image",
+            downloader=self._recording_downloader(seen),
+        )
+        assert "/im/v1/images/img_v3_x?download=1" in seen[0][0]
+
+    def test_download_media_file_without_message_id_uses_files_endpoint(self, sender_cfg):
+        seen = []
+        s = FeishuSender(sender_cfg, transport=FakeTransport())
+        s.download_media(
+            "file_v3_x", media_type="file",
+            downloader=self._recording_downloader(seen),
+        )
+        assert "/im/v1/files/file_v3_x" in seen[0][0]
+
+    def test_download_error_keeps_code_and_msg(self, sender_cfg, monkeypatch):
+        """**回归（V1.233）**：媒体下载的 HTTP 400 必须带出 code/msg。
+
+        以前只留状态码 —— 唯一有用的线索（端点用错，code=234001）躺在
+        被扔掉的响应体里，排查只能靠盲试别的端点。与 ``urllib_transport``
+        同一修法。
+        """
+        import io
+        import urllib.error
+        import urllib.request
+
+        def fake_urlopen(request, timeout=None):
+            raise urllib.error.HTTPError(
+                request.full_url, 400, "Bad Request", None,
+                io.BytesIO(
+                    json.dumps(
+                        {"code": 234001, "msg": "Invalid request param."}
+                    ).encode()
+                ),
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        s = FeishuSender(sender_cfg, transport=FakeTransport())
+        with pytest.raises(FeishuError, match="234001.*Invalid request param"):
+            s.download_media("img_v3_x", media_type="image", message_id="om_1")
+
+    # -- resolve_open_id（V1.233 推送去重的归一层） ------------------------ #
+    def test_resolve_open_id_passthrough_and_shape_rules(self, sender_cfg):
+        s = FeishuSender(sender_cfg, transport=FakeTransport())
+        assert s.resolve_open_id("ou_direct") == "ou_direct", "ou_ 原样返回"
+        assert s.resolve_open_id("oc_chat") is None, "会话 id 不是人"
+        assert s.resolve_open_id("") is None
+
+    def test_resolve_open_id_queries_contact_api_then_caches(self, sender_cfg):
+        """租户 user_id 现查通讯录 API，结果带 TTL 缓存 —— 推送每分钟一轮，
+        不能每轮都多打一次接口。"""
+        calls = []
+
+        def transport(url, payload, headers, timeout):
+            calls.append(url)
+            if "tenant_access_token" in url:
+                return json.dumps({
+                    "code": 0, "msg": "ok",
+                    "tenant_access_token": "t-1", "expire": 7200,
+                })
+            return json.dumps({
+                "code": 0, "msg": "ok",
+                "data": {"user": {"open_id": "ou_resolved"}},
+            })
+
+        s = FeishuSender(sender_cfg, transport=transport)
+        assert s.resolve_open_id("2d1b7bec") == "ou_resolved"
+        assert s.resolve_open_id("2d1b7bec") == "ou_resolved"
+        contact_calls = [u for u in calls if "contact/v3/users" in u]
+        assert len(contact_calls) == 1, "同一条目该走缓存，只查一次接口"
+        assert "user_id_type=user_id" in contact_calls[0]
+
+    def test_resolve_open_id_returns_none_on_api_failure(self, sender_cfg):
+        """查不动（没权限 / 接口挂）返回 None 而不抛 —— 调用方照发原条目，
+        宁可万一多一份，不因解析失败吞掉推送。"""
+
+        def transport(url, payload, headers, timeout):
+            if "tenant_access_token" in url:
+                return json.dumps({
+                    "code": 0, "msg": "ok",
+                    "tenant_access_token": "t-1", "expire": 7200,
+                })
+            return json.dumps({"code": 99991672, "msg": "forbidden"})
+
+        s = FeishuSender(sender_cfg, transport=transport)
+        assert s.resolve_open_id("2d1b7bec") is None
+
 
 # --------------------------------------------------------------------------- #
 # 桥接
@@ -709,15 +824,24 @@ class FakeSender:
         self.sent_to_user: list[tuple[str, str]] = []
         #: 白名单条目 → 用的 receive_id_type。用来验「按形状选类型」。
         self.entry_types: list[tuple[str, str]] = []
+        #: 白名单条目 → 归一出的 open_id（``None`` = 解析不动）。
+        #: 测试按需改这张表；默认按形状：ou_ 原样，其余 ``None``。
+        self.resolved: dict[str, "str | None"] = {}
 
     def send_text(self, chat_id, text):
         self.sent.append((chat_id, text))
 
-    def download_media(self, key, *, media_type, downloader=None):
+    def download_media(self, key, *, media_type, message_id=None, downloader=None):
         """V1.48 捕获路径用：给假字节，形状与真 sender / 另一份替身一致
         （``test_feishu_capture._FakeSender``）。缺这个方法时桥接走的是
         「下载失败」分支，测不到成功收下那条路。"""
         return b"img-bytes"
+
+    def resolve_open_id(self, entry):
+        """镜像真 sender 的契约：ou_ 原样；其余查 ``self.resolved``。"""
+        if entry.startswith("ou_"):
+            return entry
+        return self.resolved.get(entry)
 
     def send_to_user(self, open_id, text):
         self.sent_to_user.append((open_id, text))
@@ -1087,18 +1211,24 @@ class TestUnsupportedMessageType:
 
     # -- 该回的 ------------------------------------------------------------- #
     def test_private_image_gets_a_hint(self, bridge):
-        """私聊里发图片（白名单内）→ 回一句，说清**收下了**并带上实际类型。
+        """私聊里发图片（白名单内）→ 回一句，说清**收下了**并说清收到的是什么。
 
         V1.48 起契约从「只回一句我不处理文字」变成「收下而非丢弃」
         （11.9.10）—— 断言跟着契约走，「别让用户对着沉默猜」的初衷不变。
         「不建事务」由 test_hint_does_not_create_a_task 行为级守着。
+
+        V1.225：断言从 ``"image" in text`` 改成 ``"图片" in text``。原来
+        钉的是**飞书的枚举值**，而回执现在说的是人话（用户明确吐槽过
+        「回执在说机器的话」）。这条测试的**初衷**是「用户知道收到的是什么」，
+        中文「图片」同样满足它 —— 钉枚举值反而是把实现细节当契约。
         """
         bridge.on_message(self._image_event())
         self._drain(bridge)
         assert bridge.sender.sent, "私聊发图片该回一句，别让用户对着沉默猜"
         text = bridge.sender.sent[0][1]
-        assert "image" in text, f"提示语要带上实际类型，用户才知道收到的是什么：{text!r}"
+        assert "图片" in text, f"回执要说清收到的是图片：{text!r}"
         assert "收下" in text, f"新契约是「收下而非丢弃」，回复要说清收下了：{text!r}"
+        assert "字节" not in text, f"回执不该报机器口径的字节数：{text!r}"
 
     def test_hint_does_not_create_a_task(self, bridge):
         """**关键**：回提示只是告知，**不许建事务**。"""
@@ -1334,6 +1464,48 @@ class TestBridgeReminders:
         bridge._notify_operators("该交周报了")
         targets = {uid for uid, _ in bridge.sender.sent_to_user}
         assert targets == {ALICE, BOB}, "每个被授权的人都该收到"
+
+    def test_dedupes_same_person_under_two_ids(self, bridge):
+        """**回归（V1.233）**：同一人配两条白名单只该发一份。
+
+        真机踩过：白名单里 ``ou_f4f16…``（open_id）与 ``2d1b7bec``（租户
+        user_id）解析到**同一个人**，每条推送（总览、提醒）都双份刷屏。
+        发送前按解析出的 open_id 归一，第二条跳过。
+        """
+        import dataclasses
+
+        bridge.config = dataclasses.replace(
+            bridge.config, allowed_users=[ALICE, "2d1b7bec"]
+        )
+        bridge.sender.resolved["2d1b7bec"] = ALICE
+        bridge._notify_operators("该交周报了")
+        targets = [uid for uid, _ in bridge.sender.sent_to_user]
+        assert targets.count(ALICE) == 1, targets
+        assert "2d1b7bec" not in targets
+
+    def test_unresolved_entry_still_gets_sent(self, bridge):
+        """解析不动（没缓存也没权限）照发原条目 —— 宁可多一份，不吞推送。"""
+        import dataclasses
+
+        bridge.config = dataclasses.replace(
+            bridge.config, allowed_users=["2d1b7bec"]
+        )
+        assert bridge._notify_operators("该交周报了") is True
+        assert [uid for uid, _ in bridge.sender.sent_to_user] == ["2d1b7bec"]
+
+    def test_resolver_crash_still_sends(self, bridge):
+        """resolve_open_id 自己炸了也不拦推送，按原条目发。"""
+        import dataclasses
+
+        bridge.config = dataclasses.replace(
+            bridge.config, allowed_users=[ALICE]
+        )
+        bridge.sender.resolved[ALICE] = None
+        def _boom(entry):
+            raise RuntimeError("resolver exploded")
+        bridge.sender.resolve_open_id = _boom
+        assert bridge._notify_operators("该交周报了") is True
+        assert [uid for uid, _ in bridge.sender.sent_to_user] == [ALICE]
 
     def test_pushes_nothing_when_no_due(self, bridge):
         bridge._notify_operators("")
@@ -2262,6 +2434,85 @@ class TestPostAttachment:
         assert isinstance(got, IncomingMessage)
         assert got.attachment is None
 
+    def test_post_text_is_dispatched_and_attachment_kept(self):
+        """「发个文件 + 说一句要干什么」：正文进 text 可派发，附件照旧留着。"""
+        from freeagent.feishu.events import parse_event
+
+        got = parse_event(self._post_payload({
+            "content": [
+                [{"tag": "text", "text": "记一下周三交报表"}],
+                [{"tag": "file", "file_key": "file_v2_9",
+                  "file_name": "报表.xlsx", "file_size": 20}],
+            ],
+        }))
+        assert isinstance(got, IncomingMessage)
+        assert got.text == "记一下周三交报表", got.text
+        assert got.unsupported_type == "", "有正文就不是「不支持类型」"
+        assert got.attachment is not None and got.attachment.key == "file_v2_9"
+
+    def test_post_text_from_old_wrapper_is_dispatched_too(self):
+        """老事件格式（多一层 post 壳）的文字同样要派发，不能只认新壳。"""
+        from freeagent.feishu.events import parse_event
+
+        got = parse_event(self._post_payload({
+            "post": {"title": "", "content": [
+                [{"tag": "text", "text": "帮我看看这个"}],
+                [{"tag": "img", "image_key": "img_v2_old"}],
+            ]},
+        }))
+        assert isinstance(got, IncomingMessage)
+        assert got.text == "帮我看看这个"
+        assert got.unsupported_type == ""
+
+    def test_post_without_text_stays_unsupported(self):
+        """纯图（没打字）仍走「不支持类型」收下那条路，不能被误判成可派发。"""
+        from freeagent.feishu.events import parse_event
+
+        got = parse_event(self._post_payload({
+            "content": [[{"tag": "img", "image_key": "img_v2_only"}]],
+        }))
+        assert isinstance(got, IncomingMessage)
+        assert got.text == ""
+        assert got.unsupported_type == "post"
+        assert got.attachment is not None and got.attachment.key == "img_v2_only"
+
+    def test_post_image_plus_text_dispatches_and_captures(self, tmp_path, clock):
+        """端到端：图文一条发 → 正文派发 + 附件收下 + 说明并入回复。"""
+        app = build_app(tmp_path / "a.db", clock=clock)
+        cfg = load_config({
+            ENV_APP_ID: "cli_x", ENV_APP_SECRET: "secret",
+            ENV_ALLOWED: f"{ALICE},{BOB}",
+        })
+        channel = ChannelService(app, allowed_senders=cfg.allowed_users)
+        sender = FakeSender()
+        b = FeishuBridge(channel, sender, cfg, bot_open_id=BOT, home=tmp_path)
+        try:
+            ev = _sdk_event(text="/roles", event_id="ev-post-img")
+            ev.event.message.message_type = "post"
+            ev.event.message.content = json.dumps({
+                "content": [
+                    [{"tag": "text", "text": "/roles"}],
+                    [{"tag": "img", "image_key": "img_v2_combo"}],
+                ],
+            }, ensure_ascii=False)
+            from freeagent.feishu.events import from_sdk_event
+            parsed = from_sdk_event(ev, bot_open_id=BOT)
+            assert isinstance(parsed, IncomingMessage)
+            assert parsed.text == "/roles" and parsed.attachment is not None
+            b._process(parsed)
+            joined = "\n".join(t for _, t in sender.sent)
+            assert "已收下这条图片" in joined, (
+                f"附件收下说明该并入回复：{sender.sent!r}"
+            )
+            assert "我只处理文字" not in joined, (
+                f"有正文就不该再回「只处理文字」：{sender.sent!r}"
+            )
+            files = list((tmp_path / "attachments").glob("*"))
+            assert files and files[0].read_bytes() == b"img-bytes", files
+        finally:
+            b.stop()
+            app.close()
+
 
 class TestThreadRefs:
     """V1.90：话题里的消息带 ``root_id`` / ``thread_id``。
@@ -2288,3 +2539,71 @@ class TestThreadRefs:
         got = parse_event(_payload())
         assert isinstance(got, IncomingMessage)
         assert (got.thread_id, got.root_id) == ("", "")
+
+
+# --------------------------------------------------------------------------- #
+# 情境建议卡（V1.235）：记完事务发按钮，不教命令
+# --------------------------------------------------------------------------- #
+
+class TestSuggestionCard:
+    """以前记完事务的回执尾巴是 ``/draft xxx 出个骨架`` —— 把能力入口
+    写成了命令拼写课。V1.235 改成按钮卡：正文说人话，按钮内部合成
+    命令，用户永远不见 ``/draft`` 长什么样（V1.231：主体是语言，选择
+    是辅助）。
+    """
+
+    CREATE_TEXT = "记一下买牛奶"
+
+    def _create(self, bridge):
+        ev = _sdk_event(text=self.CREATE_TEXT)
+        bridge.on_message(ev)
+        bridge._process(bridge._queue.get_nowait())
+
+    def test_create_receipt_does_not_teach_commands(self, bridge):
+        self._create(bridge)
+        texts = [t for _, t in bridge.sender.sent]
+        assert any("已记下" in t for t in texts), texts
+        assert not any("/draft" in t or "/steps" in t for t in texts), (
+            f"回执里不该再出现命令教学：{texts}"
+        )
+
+    def test_create_sends_suggestion_card_with_task_id(self, bridge, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            bridge_mod, "send_suggestion_card",
+            lambda *a, **k: calls.append(k) or "m1",
+        )
+        self._create(bridge)
+        assert calls, "记完事务该发建议卡"
+        kwargs = calls[0]
+        labels = [it[0] for it in kwargs["items"]]
+        cmds = [it[1] for it in kwargs["items"]]
+        assert labels == ["拆步骤", "出个骨架"], labels
+        assert cmds == ["/steps", "/draft"], cmds
+        # id 必须是刚建的那条事务 —— 按钮对着空气拆步骤比没有按钮更糟。
+        ids = {it[2] for it in kwargs["items"]}
+        assert len(ids) == 1 and ids.pop()
+        assert kwargs["chat_id"] == "oc_1"
+
+    def test_card_send_failure_keeps_text_reply(self, bridge, monkeypatch):
+        """发卡失败只是少个捷径 —— 正文必须照发，不许整条消息没反应。"""
+        def boom(*a, **k):
+            raise RuntimeError("card transport down")
+        monkeypatch.setattr(bridge_mod, "send_suggestion_card", boom)
+        self._create(bridge)
+        texts = [t for _, t in bridge.sender.sent]
+        assert any("已记下" in t for t in texts), texts
+
+    def test_suggestions_do_not_stick_to_next_message(self, bridge, monkeypatch):
+        """建议属于「那一条回复」—— 下一句无关的话不该再冒出按钮。"""
+        calls = []
+        monkeypatch.setattr(
+            bridge_mod, "send_suggestion_card",
+            lambda *a, **k: calls.append(k) or "m1",
+        )
+        self._create(bridge)
+        assert calls
+        calls.clear()
+        bridge.on_message(_sdk_event(text="/today"))
+        bridge._process(bridge._queue.get_nowait())
+        assert calls == [], "建议不该粘到下一条消息"

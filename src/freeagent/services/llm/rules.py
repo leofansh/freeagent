@@ -365,3 +365,15 @@ class RuleBasedProvider:
         规则模板，而不是在规则层另写一套会漂移的话术。
         """
         return None
+
+    def read_document(
+        self, *, name: str, text: str, instruction: str
+    ) -> str | None:
+        """规则实现**读不了文件**，恒返回 ``None``。
+
+        这不是偷懒：读文件要的是「理解并归纳」，规则层给不出。
+        硬写一个「前 200 字 + 共 N 字」的假总结更糟 —— 用户会把它当成
+        真的读懂了。返回 ``None`` 让上层如实说「读得出字，但不能替你读」，
+        并指出下一步（配模型 / 自己看）。
+        """
+        return None

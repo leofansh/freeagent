@@ -270,24 +270,51 @@ def test_reminder_fires_when_due(app: App, roles, clock):
     assert "修窗户" in digest.text()
 
 
-def test_due_is_pure_query_and_acknowledge_consumes(app: App, roles, clock):
-    """``due()`` 只查不落库，``acknowledge()`` 才落去重令牌。
+def test_due_claims_and_release_returns_it(app: App, roles, clock):
+    """``due()`` **原子占坑**（V1.234），``release()`` 退坑，``acknowledge()`` 确认。
 
-    这条是设计文档 9.2 的规范性条款：令牌是对「已送达」的记账，不是对
-    「已检查」的记账。两者合一的时候，令牌在推送之前就落库，于是「进程死在
-    检查与推送之间」或「推送失败」时提醒会被永久标记成已送达，而用户从没收到。
+    V1.233 真机事故（同一天总览连推四条）的根因是「先查后写」跨进程竞态；
+    那一版只铲了每日总览，这一条把同一类问题的最后一个实例（提醒）也钉住：
+    占坑必须发生在摘要返回之前 —— 两个进程谁占到谁推，另一个空手而回。
+
+    价函数不变（9.2）：发送失败退坑重推，绝不静默吞掉。
     """
     app.tasks.create("修窗户", [roles["work"].id], kind=TaskKind.REMINDER,
                      reminder_time=datetime(2026, 9, 26, 15, 0))
     clock.set(datetime(2026, 9, 26, 15, 5))
     first = app.reminders.due()
     assert first.count == 1
-    # 纯查询：连续查两次都还在，因为没落过令牌
-    assert app.reminders.due().count == 1, "due() 是纯查询，不该消费"
-    assert app.reminders.due().count == 1, "due() 重复调用不该改变任何东西"
-    # 确认送达之后才消失
-    app.reminders.acknowledge(first)
+    # 占坑式：第二次取是空的 —— 坑已被第一次占住，另一个进程不该再推。
+    assert app.reminders.due().is_empty, "坑已被占，第二个调用者不该再拿到"
+    # 发送失败退坑：坑还回去，下一轮原样再来 —— 不吞。
+    app.reminders.release(first)
+    assert app.reminders.due().count == 1, "退坑后下一轮还能取到"
+    # 确认送达（补审计）之后才永久消失
+    second = app.reminders.due()
+    app.reminders.acknowledge(second)
     assert app.reminders.due().is_empty, "确认送达后同一提醒不再出现"
+
+
+def test_two_engines_share_one_claim_same_db(app: App, roles, clock):
+    """跨进程等价场景：两个引擎实例、同一张库 —— 恰有一个拿到提醒。
+
+    这是 V1.234 契约的规范钉子：单进程内 ``due()`` 第二次为空可能被误读成
+    「引擎内存里有状态」；用两个独立引擎实例（各自持有连接）证明占坑
+    是库级的、原子的，谁先 ``due()`` 谁推，另一个必须空手而回。
+    """
+    from freeagent.services.reminders import ReminderEngine
+    from freeagent.storage.repos import ReminderSendsRepo
+
+    app.tasks.create("修窗户", [roles["work"].id], kind=TaskKind.REMINDER,
+                     reminder_time=datetime(2026, 9, 26, 15, 0))
+    clock.set(datetime(2026, 9, 26, 15, 5))
+    # 「第二个进程」：同一连接上的新引擎 + 新令牌仓储，等于重启出来的另一个实例。
+    other = ReminderEngine(
+        app.task_repo, app.record_repo, clock, sends=ReminderSendsRepo(app.conn),
+    )
+    first = app.reminders.due()
+    assert first.count == 1, "第一个引擎占到坑，正常拿到"
+    assert other.due().is_empty, "第二个引擎必须空手而回 —— 不许重复推"
 
 
 def test_acknowledge_of_empty_digest_is_noop(app: App, roles, clock):

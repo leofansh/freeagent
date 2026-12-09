@@ -294,7 +294,7 @@ class _FakeSender:
     def send_text(self, chat_id, text):
         self.sent.append((chat_id, text))
 
-    def download_media(self, key, *, media_type, downloader=None):
+    def download_media(self, key, *, media_type, message_id=None, downloader=None):
         if self.fail:
             raise RuntimeError("no network")
         return b"IMGDATA-bytes"

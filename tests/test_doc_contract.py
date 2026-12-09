@@ -691,6 +691,12 @@ def test_dependencies_are_stdlib_plus_pytest():
     )
     assert "dependencies = []" in content
     assert "pytest" in content
+    # 第三方依赖**只能进 optional-dependencies**（按需装，装不装都不影响
+    # ``freeagent`` 本身）。上面那句 ``dependencies = []`` 就是这条规矩的
+    # 机器可读形式；这两行钉住「已有的 extra 没被悄悄挪进核心依赖」。
+    extras = content.split("[project.optional-dependencies]")[1].split("[project.scripts]")[0]
+    assert "feishu = [" in extras
+    assert "docs = [" in extras
 
 
 # --------------------------------------------------------------------- V1 边界

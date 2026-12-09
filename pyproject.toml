@@ -21,6 +21,17 @@ dev = ["pytest>=8"]
 # ``freeagent`` 本身，README 里的「无需安装依赖即可运行」继续成立。
 # 版本下界取 lark-oapi 首个提供稳定 ws 客户端的版本线。
 feishu = ["lark-oapi>=1.2.0"]
+# 读文档（Word / Excel / PDF）。和 feishu 同一个道理：**装不装都不影响
+# freeagent 本身**，没装就如实说「读不了」，不假装读过。
+#
+# 为什么不自带手写解析（V1.225 第一版试过、被实测否掉）：中文 PDF 用
+# Identity-H 字体，真值在 /ToUnicode 的 CMap 里，标准库解不出来；xlsx 的
+# 日期（45000）和百分比（0.075）拿到的是原始存储值，模型会照着总结出一份
+# 看着对的错答案。pypdf / openpyxl 是纯 Python；python-docx 依赖 lxml，
+# 主流平台都有现成 wheel（不需要编译器），装不上才要查这个。
+# pypdf 4.x 起 API 稳定（3.x 的 decrypt 返回值还不同）；python-docx 1.1
+# 起有 iter_inner_content()，能按文档顺序吐段落和表格。
+docs = ["pypdf>=4.0", "openpyxl>=3.1", "python-docx>=1.1"]
 
 [project.scripts]
 # 新名字（V1.140）。装过包的人敲 `steward` 就起。

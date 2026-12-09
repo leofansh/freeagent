@@ -234,27 +234,33 @@ class TestRemindersAreNotSwallowed:
         self._due_task(app)
         first = channel.due_reminders()
         assert first.text, "第一次应推出去"
-        # 取而不确认 = 还没送达，提醒必须还在。这正是设计文档 9.2 要的：
-        # 令牌只对「已送达」记账。
-        assert channel.due_reminders().text, "未确认前不该消失"
-        channel.confirm_reminders(first)
+        # 占坑式（V1.234）：坑在 due 里就被占住，第二个调用者空手而回 ——
+        # 两个桥接进程同时轮询也只推一份（与 due_daily 同一条语义）。
+        assert channel.due_reminders().text == "", "坑已被占，不该重复推"
+        channel.release_reminders(first)
+        assert channel.due_reminders().text, "退坑后下一轮还能取到"
+        second = channel.due_reminders()
+        channel.confirm_reminders(second)
         assert channel.due_reminders().text == "", "确认送达后不该重复推"
 
     def test_unconfirmed_batch_is_retried_next_poll(self, app, channel):
-        """推送失败（不调 confirm）时提醒必须留下来等下一轮。
+        """推送失败（退坑）时提醒必须留下来等下一轮。
 
         这是本次改动的核心：以前 ``due_reminders()`` 取走即消费，于是
         飞书推送失败时那条提醒被永久标记成已送达，用户从没收到过。
+        V1.234 起失败路径是显式 ``release_reminders`` 退坑 —— 审计不造假，
+        去重状态可撤销。
         """
         self._due_task(app)
         first = channel.due_reminders()
         assert "该交周报了" in first.text
-        # 模拟传输层送达失败：拿到文字，但没调 confirm_reminders
+        # 模拟传输层送达失败：拿到文字，但没调 confirm，而是退坑
+        channel.release_reminders(first)
         assert "该交周报了" in channel.due_reminders().text, (
             "送达失败后必须还会再提醒一次"
         )
         # 这一轮送达了 —— 确认之后才真的不再提醒
-        channel.confirm_reminders(first)
+        channel.confirm_reminders(channel.due_reminders())
         assert channel.due_reminders().text == ""
 
     def test_confirming_empty_batch_is_safe(self, app, channel):

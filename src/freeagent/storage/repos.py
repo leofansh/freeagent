@@ -1453,13 +1453,82 @@ class DailyDigestRepo(_RepoBase):
         ).fetchone()
         return row is not None
 
-    def mark_sent(self, day: str, ts: datetime) -> None:
-        """记下这天已推。``INSERT OR IGNORE``：重复确认也只有一个令牌。"""
+    def claim(self, day: str, ts: datetime) -> bool:
+        """占坑式落令牌（V1.233）：当天还没人占才落，落上了返回 ``True``。
+
+        ``INSERT OR IGNORE`` 一条语句完成「查 + 落」，**跨进程原子** ——
+        这是它和 ``already_sent`` + ``mark_sent`` 两步走的本质区别：两步
+        走在两个桥接进程同时轮询时都会过了检查、都没落令牌，同一天推两遍
+        （真机 2026-12-09 09:03 实测四条）。谁先 ``claim`` 谁推，另一个
+        拿到 ``False`` 直接空手而回。
+        """
         with self._tx():
-            self._conn.execute(
+            cur = self._conn.execute(
                 "INSERT OR IGNORE INTO daily_digests (day, pushed_at)"
                 " VALUES (?, ?)",
                 (day, ts.isoformat()),
+            )
+            return cur.rowcount > 0
+
+    def release(self, day: str) -> None:
+        """退坑（V1.233）：推送没送达时删掉当天的令牌，下一轮还能再推。
+
+        占坑语义的另一半。只删一行；当天本来就没人占时是空操作。
+        """
+        with self._tx():
+            self._conn.execute("DELETE FROM daily_digests WHERE day = ?", (day,))
+
+
+class ReminderSendsRepo(_RepoBase):
+    """到点提醒的去重令牌（V1.234，表 ``reminder_sends``）。
+
+    与 :class:`DailyDigestRepo` 同一个道理，比它早存在了六个月的坑：
+    事务级提醒的去重令牌一直挂在 ``task_records`` 里，而那条路是
+    **先查（``_already_sent`` 扫记录）后写（``acknowledge`` 补记录）**
+    —— 两个桥接进程同时轮询时都会过了检查、都没落令牌，同一条提醒推两遍。
+    V1.233 已经给每日总览铲了这坑（``claim`` 占坑式），这一版把同一类
+    问题的最后一个实例一起铲掉。
+
+    分工：这张表**只回答「送没送过」**（且可退坑）；审计留痕仍在
+    ``task_records``（append-only，由 ``acknowledge`` 写）—— 历史不因
+    发送失败而造假，去重状态不因审计而不可撤销。
+    """
+
+    def sent(self, task_id: str, token: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM reminder_sends WHERE task_id = ? AND token = ?",
+            (task_id, token),
+        ).fetchone()
+        return row is not None
+
+    def sent_at(self, task_id: str, token: str) -> datetime | None:
+        """占坑时刻；没占过返回 ``None``。供超时退坑（陈旧占坑重占）判断。"""
+        row = self._conn.execute(
+            "SELECT sent_at FROM reminder_sends WHERE task_id = ? AND token = ?",
+            (task_id, token),
+        ).fetchone()
+        return None if row is None else _dt_in(row[0])
+
+    def claim(self, task_id: str, token: str, ts: datetime) -> bool:
+        """占坑式落令牌：还没人占才落，落上了返回 ``True``。
+
+        ``INSERT OR IGNORE`` + 主键 ``(task_id, token)`` —— 一条语句完成
+        「查 + 落」，跨进程原子。谁先占谁推；没占上的进程当这条不存在。
+        """
+        with self._tx():
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO reminder_sends (task_id, token, sent_at)"
+                " VALUES (?, ?, ?)",
+                (task_id, token, ts.isoformat()),
+            )
+            return cur.rowcount > 0
+
+    def release(self, task_id: str, token: str) -> None:
+        """退坑：推送没送达时删掉令牌，下一轮还能再推。审计记录不碰。"""
+        with self._tx():
+            self._conn.execute(
+                "DELETE FROM reminder_sends WHERE task_id = ? AND token = ?",
+                (task_id, token),
             )
 
 

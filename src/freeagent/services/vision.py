@@ -36,6 +36,7 @@ __all__ = [
     "VisionResult",
     "identify",
     "decode_upload",
+    "image_input",
     "search_links",
     "SHOPPING_TARGETS",
 ]
@@ -85,6 +86,26 @@ class VisionResult:
         return self.identification.ok
 
 
+def image_input(raw: bytes, *, name: str | None = None) -> ImageInput:
+    """把**原始字节**包成 :class:`ImageInput`，顺带做安全校验（体积 + 魔数）。
+
+    与 :func:`decode_upload` 是同一把尺子，区别只在**输入形状**：那条吃浏览器
+    传来的 data URL，这条吃已经拿到的字节（飞书通道下载下来的就是这种）。
+
+    校验只留一份实现 —— 「看魔数、卡 8 MB」写两遍，迟早有一处忘了改，而漏掉
+    的那处一定是最少走的那条路。
+    """
+    if not raw:
+        raise FreeAgentError("图片是空的")
+    if len(raw) > MAX_IMAGE_BYTES:
+        mb = len(raw) / (1024 * 1024)
+        raise FreeAgentError(f"图片太大了（{mb:.1f} MB，上限 8 MB）")
+    actual = _sniff(raw)
+    if actual is None:
+        raise FreeAgentError("这不是 JPEG / PNG / GIF / WebP 图片")
+    return ImageInput(data=raw, media_type=actual, name=name)
+
+
 def decode_upload(data_url: str) -> ImageInput:
     """把浏览器传来的 data URL 解成 :class:`ImageInput`，**顺带做安全校验**。
 
@@ -101,20 +122,11 @@ def decode_upload(data_url: str) -> ImageInput:
         raw = base64.b64decode(match.group("data"), validate=True)
     except (binascii.Error, ValueError) as exc:
         raise FreeAgentError("图片编码坏了，重新选一次") from exc
-    if not raw:
-        raise FreeAgentError("图片是空的")
-    if len(raw) > MAX_IMAGE_BYTES:
-        mb = len(raw) / (1024 * 1024)
-        raise FreeAgentError(f"图片太大了（{mb:.1f} MB，上限 8 MB）")
-
-    actual = _sniff(raw)
-    if actual is None:
-        raise FreeAgentError("这不是 JPEG / PNG / GIF / WebP 图片")
     declared = match.group("media").lower()
     # 声明与实际不一致时不报错，用实际的 —— 但仍要确保它在白名单里
     if declared not in ALLOWED_MEDIA_TYPES:
         raise FreeAgentError(f"不支持的图片类型：{declared}")
-    return ImageInput(data=raw, media_type=actual, name=None)
+    return image_input(raw)
 
 
 def search_links(query: str) -> tuple[tuple[str, str], ...]:

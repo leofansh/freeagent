@@ -409,6 +409,10 @@ class Repl:
         #: 所以每条消息都要清（见 ``ChannelService._run``）——
         #: 粘住的后果是「下一句无关的话也长出一张动作卡」。
         self._last_task_action: tuple[str, str] | None = None
+        #: 情境建议按钮（V1.235）：本轮回复附带的 ``(文案, 命令, 任务id)``。
+        #: 与 ``_last_task_action`` 同归属 —— 属于「那一条回复」的卡，
+        #: channel 每条消息清空（见 services/channel.py 的重置点）。
+        self._last_suggestions: tuple[tuple[str, str, str], ...] = ()
         #: 远程来源。**刻意做成构造参数而不是全局** —— 这样「谁发起的」
         #: 是显式传入的，不会因为某个 handler 忘了传递就静默变成「来自终端」。
         self.channel_ctx = channel_ctx
@@ -450,14 +454,28 @@ class Repl:
             digest = self.app.reminders.due()
             digest_text = render.render_digest(digest)
             if digest_text:
-                self._say(f"[提醒] {digest_text}")
-                # 说出去才记账。_say 抛异常（管道断裂、编码失败）时令牌不落库，
-                # 下一轮还会提醒 —— 宁可重复也不静默丢弃（设计文档 9.2）。
+                try:
+                    self._say(f"[提醒] {digest_text}")
+                except Exception:
+                    # 说失败 = 没送达：退坑，下一轮还会提醒 —— 宁可重复
+                    # 也不静默丢弃（设计文档 9.2；V1.234 占坑式契约）。
+                    self.app.reminders.release(digest)
+                    raise
+                # 说出去才记账。占坑在 due() 里已完成，这里补审计。
                 self.app.reminders.acknowledge(digest)
             # 安静窗口内 due() 返回空摘要但带 quiet_until —— 这里**也说出来**：
             # 否则终端每轮都「什么都没发生」，用户无从知道窗口把它压后了（9.8）。
             elif digest.is_quiet:
                 self._say(f"[提醒] {digest.quiet_note()}")
+        # 每条消息先清上一轮的卡：选项卡、动作卡、建议按钮（V1.235）都属于
+        # 「那一条回复」—— 粘住的后果是「下一句无关的话也长出上一句的
+        # 按钮」。channel 层在复用 Repl 前也清一遍（双保险），但生命周期的
+        # 正主在这里：直接驱动 Repl 的测试与 CLI 循环同样不该被粘住。
+        # ``_last_plan_confirm`` 刻意不清 —— 那是「待确认」的状态，必须活到
+        # 用户点了确认或取消为止（见 services/channel.py 同名注释）。
+        self._last_choices = ()
+        self._last_task_action = None
+        self._last_suggestions = ()
         if line in ("/quit", "/exit", "/q"):
             self._say("再见。")
             return False
@@ -1218,7 +1236,22 @@ class Repl:
             self._say(f"  提到 {contact.name}，可挂关系账（/contact {contact.name}）")
         self._say(f"  id={task.id}")
         self._say()
-        self._say(f"  /draft {task.id[:8]} 出个骨架，/steps {task.id[:8]} 拆步骤。")
+        # 情境建议按钮（V1.235）：远程通道**不再教命令** —— 那行
+        # ``/draft xxx 出个骨架`` 在飞书里就是要用户手打的指令，与
+        # 「主体是语言，选择是辅助」（V1.231）相抵触。改成把
+        # ``(按钮文案, 命令, 任务id)`` 挂到 ``_last_suggestions``，
+        # 由桥接渲染成按钮卡 —— 用户点一下就执行，永远不见命令。
+        # 终端没有卡片可发，命令提示是那里唯一的选择，照旧打印。
+        suggestions = (
+            ("拆步骤", "/steps", task.id),
+            ("出个骨架", "/draft", task.id),
+        )
+        if self.channel_ctx is not None and self.channel_ctx.channel in PUSH_CHANNELS:
+            self._last_suggestions = suggestions
+        else:
+            self._say(
+                f"  /draft {task.id[:8]} 出个骨架，/steps {task.id[:8]} 拆步骤。"
+            )
 
     def _guess_intent(self, text: str) -> str | None:
         for marker in ("先理一版", "先出个初稿", "先整一版"):
@@ -2517,9 +2550,14 @@ class Repl:
             note = digest.quiet_note()
             self._say(note if note else "没有到点的提醒")
             return
-        self._say(text)
-        # 确认放在 _say 之后 —— 先说再认领。反过来会先改状态后播报，
-        # 播报失败就「状态改了但用户什么都没看到」（8.2 的同一条纪律）。
+        try:
+            self._say(text)
+        except Exception:
+            # 先说再认领（8.2）：说失败 = 没送达，退坑下一轮立刻再推 ——
+            # 不退的话坑会卡到超时重占（V1.234 占坑契约）。
+            self.app.reminders.release(digest)
+            raise
+        # 确认放在 _say 之后。占坑在 due() 里已完成，这里补审计。
         self.app.reminders.acknowledge(digest)
 
     # ---- 恢复出厂 ---------------------------------------------------- #

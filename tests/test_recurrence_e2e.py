@@ -96,7 +96,13 @@ class TestRecurringEndToEnd:
         assert app.reminders.due().is_empty, "一次性提醒不该再响"
 
     def test_unconfirmed_recurring_keeps_firing(self, app, roles, clock):
-        """**不确认**就不推进 —— 允许重复是刻意的（宁可重发不可静默丢弃）。"""
+        """不确认就不推进 —— 允许重复仍是刻意的（宁可重发不可静默丢弃）。
+
+        V1.234 占坑契约下的形状：未确认时坑被占着，第二个轮询者**不该**
+        立刻重推（那是 V1.233 真机四连推的老路）；但发送失败退坑（``release``）
+        或坑超时被重占（10 分钟）后，这条提醒照样再响。推进仍只发生在
+        ``acknowledge`` —— 审计是「已送达」的记账，占坑不是。
+        """
         clock.set(datetime(2026, 9, 30, 2, 0, tzinfo=SHANGHAI))
         t = app.tasks.create(
             "每天交周报", [roles["work"].id], kind=TaskKind.REMINDER
@@ -106,8 +112,11 @@ class TestRecurringEndToEnd:
 
         first = app.reminders.due()
         assert first.count == 1
-        # 不 acknowledge（模拟推送失败）
-        assert app.reminders.due().count == 1, "没确认就该还在"
+        # 不 acknowledge（模拟推送失败）：坑被占，第二个轮询者空手而回
+        assert app.reminders.due().is_empty, "坑被占着，不该立刻重推"
+        # 退坑后下一轮照样再响 —— 宁可重发不可静默丢弃
+        app.reminders.release(first)
+        assert app.reminders.due().count == 1, "退坑后必须还会再响"
         assert app.tasks.get(t.id).reminder_time.astimezone(SHANGHAI).strftime(
             "%H:%M"
         ) == "08:00", "没确认就不该推进"

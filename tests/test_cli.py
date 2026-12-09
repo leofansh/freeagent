@@ -1030,3 +1030,59 @@ class TestOnlineLegCli:
         r.app.memory.add("回复先给结论", kind="约定")
         out = _run(r, buf, "/memory stats 30")
         assert "配置有问题" in out
+
+
+# --------------------------------------------------------------------------- #
+# 情境建议按钮（V1.235）：远程通道不再教命令
+# --------------------------------------------------------------------------- #
+
+class TestSuggestionButtons:
+    """记完事务后的「下一步加工」。
+
+    以前回执尾巴教人手打 ``/draft xxx 出个骨架``。远程通道改为把
+    ``(文案, 命令, 任务id)`` 挂到 ``_last_suggestions``（桥接渲染按钮卡）；
+    终端没有卡可发，命令提示照旧 —— 终端用户只能敲命令，删掉提示
+    等于把能力藏起来。
+    """
+
+    CREATE_TEXT = "下周二要交的销售周报初稿，先理一版"
+
+    def test_terminal_create_keeps_command_hint(self, app, roles):
+        buf = io.StringIO()
+        r = Repl(app, out=buf)
+        r.handle(self.CREATE_TEXT)
+        assert "/draft" in buf.getvalue(), "终端只能敲命令，提示必须还在"
+        assert r._last_suggestions == (), "终端没有按钮可发，不该挂建议"
+
+    def test_remote_create_hangs_suggestions_and_drops_command_hint(self, app, roles):
+        from freeagent.cli.app import CHANNEL_FEISHU, _ChannelCtx
+
+        buf = io.StringIO()
+        r = Repl(app, out=buf, channel_ctx=_ChannelCtx(
+            chat_id="oc_x", channel=CHANNEL_FEISHU))
+        r.handle(self.CREATE_TEXT)
+        out = buf.getvalue()
+        assert "/draft" not in out and "/steps" not in out, (
+            f"飞书用户不该被教命令：{out!r}"
+        )
+        assert r._last_suggestions, "远程通道该挂上建议按钮"
+        labels = [s[0] for s in r._last_suggestions]
+        cmds = [s[1] for s in r._last_suggestions]
+        assert labels == ["拆步骤", "出个骨架"], labels
+        assert cmds == ["/steps", "/draft"], cmds
+        task_id = r.app.task_repo.list_all()[0].id
+        assert all(s[2] == task_id for s in r._last_suggestions), (
+            "按钮必须指向刚建的那条事务"
+        )
+
+    def test_suggestions_do_not_stick_to_next_message(self, app, roles):
+        """与 ``_last_choices`` 同归属：属于「那一条回复」，粘住就是错的。"""
+        from freeagent.cli.app import CHANNEL_FEISHU, _ChannelCtx
+
+        buf = io.StringIO()
+        r = Repl(app, out=buf, channel_ctx=_ChannelCtx(
+            chat_id="oc_x", channel=CHANNEL_FEISHU))
+        r.handle(self.CREATE_TEXT)
+        assert r._last_suggestions
+        r.handle("/today")
+        assert r._last_suggestions == (), "建议不该粘到下一条消息"

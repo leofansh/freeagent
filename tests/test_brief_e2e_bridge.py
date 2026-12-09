@@ -240,6 +240,28 @@ def test_full_chain_through_card_action_and_process(wired):
     assert "/start" in sender.last, f"回话没告诉用户 /start：{sender.last!r}"
 
 
+def test_brief_with_menu_word_is_not_hijacked_by_menu(wired):
+    """真机回归（2026-12-08）：简报里提到 UI 菜单，不能被当成来要菜单。
+
+    旧代码把「菜单」按包含匹配当打招呼，``_route_menu`` 排在
+    ``_route_brief`` 前面就先拦下，回一张「要做什么？」入口卡；
+    用户以为交了简报，快照里 ``brief`` 却是空的。这里走**真** ``_process``
+    钉住完整顺序：那句话必须进快照并发出确认卡。
+    """
+    _app, _channel, sender, bridge, values = wired
+    _click_four_stages(sender, values)
+    before = len(sender.cards)
+
+    said = "左侧菜单中，模具寿命看板，放到分析报表菜单下"
+    bridge._process(_msg(said))
+
+    filled = brief_pending.peek(WHO)
+    assert filled is not None and filled.brief == said, "简报没进快照"
+    assert len(sender.cards) == before + 1, "多发了一张卡（多半是入口菜单卡）"
+    title = sender.cards[-1]["header"]["title"]["content"]
+    assert title == "确认建这条委派？", f"收到的是 {title!r}，不是简报确认卡"
+
+
 def test_clicking_four_stages_arms_without_touching_real_selection(wired):
     """四段点完 arm 的是**这一份**快照，且没有写真盘。
 
@@ -286,6 +308,60 @@ def test_replayed_brief_message_creates_only_one(wired):
     assert len(app.tasks.list_all()) == 1, (
         "重投建出了第二条 —— 简报路径的去重没生效"
     )
+
+
+# --------------------------------------------------------------------------- #
+# 一句话起手（V1.231）：真链路
+# --------------------------------------------------------------------------- #
+def test_one_sentence_intake_end_to_end(wired, monkeypatch):
+    """点「让它改代码（说一句就行）」→ 说一句 → 缺 brief 追问 → 补全 →
+    确认卡 → 点建 → 真建出一条委派。
+
+    这证明一句话起手**接上了既有链路**，不是另一套孤岛：确认卡走的还是
+    ``BRIEF_CONFIRM_ACTION`` → ``/delegate`` → 真 sqlite。
+    """
+    from freeagent.services.llm.provider import DelegationIntent
+
+    app, _channel, sender, bridge, _values = wired
+    project_label = _values["project"]      # 授权清单里项目的 label（路径回退）
+
+    class _LLM:
+        calls = 0
+
+        def parse_delegation(self, text, known_projects):
+            self.calls += 1
+            return DelegationIntent(project_label, "", True)  # 认出项目，brief 缺
+
+    fake = _LLM()
+    monkeypatch.setattr(app, "llm", fake, raising=False)
+
+    # 1. 点入口第一项：arm 会话 + 发提示
+    B._card_action(_click_payload({
+        "action": B.MENU_ACTION, "choice": "intake_start", "chat": CHAT,
+    }))
+    from freeagent.feishu import intake as st
+    assert st.peek(WHO) is not None, "点起手没建会话"
+
+    # 2. 说一句：只给了项目，没给 brief → 追问
+    bridge._process(_msg("让它改工作项目A", event_id="ev_intake_1"))
+    assert fake.calls == 1
+    assert st.peek(WHO).carry.get("need") == "brief"
+    assert len(app.tasks.list_all()) == 0
+
+    # 3. 追问的回答：原样当 brief，**不再调模型**
+    fake.parse_delegation = lambda text, projects: (_ for _ in ()).throw(
+        AssertionError("追问的回答不该再调模型"))
+    bridge._process(_msg(BRIEF, event_id="ev_intake_2"))
+    assert fake.calls == 1
+    armed = brief_pending.peek(WHO)
+    assert armed is not None and armed.brief == BRIEF
+
+    # 4. 点「建这条委派」→ 真建出来
+    B._card_action(_click_payload({
+        "action": BRIEF_CONFIRM_ACTION, "choice": "create", "chat": CHAT,
+    }))
+    tasks = app.tasks.list_all()
+    assert len(tasks) == 1, f"一句话起手没建成委派：{len(tasks)}"
 
 
 # --------------------------------------------------------------------------- #

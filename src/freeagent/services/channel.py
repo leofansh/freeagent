@@ -190,6 +190,18 @@ class ChannelReply:
     #: 文案 —— 委派卡是「待办（执行器不会碰它）」，today 卡是事务实际状态。
     task_action: tuple[str, str, str] | None = None
 
+    #: **情境建议按钮**（V1.235）：``(按钮文案, 命令, 任务id)`` 元组。
+    #: 空 = 本轮不发。记完事务后附「拆步骤 / 出个骨架」—— 那句话以前
+    #: 是回执里的一行 ``/draft xxx`` 命令教学，与「主体是语言，选择是
+    #: 辅助」（V1.231）相抵触；现在由桥接渲染成按钮卡，用户点一下就执行，
+    #: 永远不见命令。
+    #:
+    #: 与 :attr:`task_action` 分开而不合并：动作卡改的是**这条事务的状态**
+    #: （写、需窄白名单），建议按钮做的是**下一步加工**（/steps、/draft），
+    #: 两族的按钮语义、允许集、出现时机都不同 —— 合并就得让一个字段
+    #: 同时装两种契约。
+    suggestions: tuple[tuple[str, str, str], ...] = ()
+
 
 @dataclass(frozen=True, slots=True)
 class ReminderBatch:
@@ -214,9 +226,10 @@ class ReminderBatch:
 class DailyBatch:
     """每日「该看总览」推送的两半（V1.60）：要发的话 + 去重日。
 
-    与 :class:`ReminderBatch` 同一模式 —— 取与确认分开，纯数据不自落库。
-    去重令牌是 ``day``（``YYYY-MM-DD``），确认走
-    :meth:`ChannelService.confirm_daily`。
+    与 :class:`ReminderBatch` 同一模式 —— 取与发送分开，纯数据不自落库。
+    V1.233 起 ``day`` 非空即表示**令牌已占下**（``due_daily`` 返回前就落了
+    ``daily_digests``）：发送成功无须再确认，失败调
+    :meth:`ChannelService.release_daily` 退坑。
     """
 
     #: 总览正文；空串表示今天无需推送（没事 / 已推过 / 窗口内）。
@@ -290,6 +303,9 @@ class ChannelService:
         #: 本轮要发的**事务动作卡**（``(task_id, title)``）。``None`` = 不发。
         #: 只有 ``/delegate`` 建好委派那一轮会非空（设计文档 11.9.8）。
         self._last_task_action: tuple[str, str] | None = None
+        #: 情境建议按钮（V1.235）。与 ``_last_choices`` 同归属 —— 属于
+        #: 「那一条回复」的卡，每条消息清空（见下方重置点）。
+        self._last_suggestions: tuple[tuple[str, str, str], ...] = ()
 
     # -- 白名单 ------------------------------------------------------------- #
     def is_allowed(self, sender_ids: str | Iterable[str]) -> bool:
@@ -390,6 +406,7 @@ class ChannelService:
             choices=self._last_choices,
             plan_confirm=self._last_plan_confirm,
             task_action=self._last_task_action,
+            suggestions=self._last_suggestions,
         )
 
     @staticmethod
@@ -457,6 +474,10 @@ class ChannelService:
         # 所以同样每条消息清空 —— 粘住的后果是「下一句无关的话也长出一张
         # 动作卡」，而那张卡上的按钮会真的去改状态。
         repl._last_task_action = None
+        # 情境建议按钮（V1.235）与 ``_last_choices`` **同归属**：「那一条
+        # 回复」附带的下一步加工按钮 —— 粘住的后果是「下一句无关的话
+        # 也长出『拆步骤』按钮」，而那个 id 早已不属于当前话题。
+        repl._last_suggestions = ()
         # ⚠️ **刻意不重置** ``_last_plan_confirm``（与 ``_last_choices`` 相反）。
         #
         # 我第一版把它和 ``_last_choices`` 一样每条消息清掉，**结果是确认永远
@@ -499,6 +520,12 @@ class ChannelService:
             )
         else:
             self._last_task_action = None
+        # 情境建议按钮（V1.235）：getattr 兜底与上面两项同一写法 ——
+        # 旧 Repl 或替身缺这个属性时退化成「本轮不发卡」，而不是
+        # AttributeError 把整条消息带崩。
+        self._last_suggestions = tuple(
+            getattr(repl, "_last_suggestions", ()) or ()
+        )
         return buffer.getvalue().strip()
 
     @staticmethod
@@ -510,13 +537,16 @@ class ChannelService:
 
     # -- 提醒推送 ----------------------------------------------------------- #
     def due_reminders(self) -> ReminderBatch:
-        """取出当前所有到期提醒，**不落去重令牌**。
+        """取出当前所有到期提醒（引擎内部**先占坑**，V1.234）。
 
-        **由传输层按节奏调用**（比如每分钟一次）。送达成功后必须调
-        :meth:`confirm_reminders` —— 失败不调，那条提醒下一轮还会来。
+        **由传输层按节奏调用**（比如每分钟一次）。送达成功后调
+        :meth:`confirm_reminders` 补审计；失败调 :meth:`release_reminders`
+        退坑，下一轮还会来。
 
-        以前这里是「取走即消费」，于是通道必须自己保证调用频率，
-        否则提醒会丢（那句警告还写在 docstring 里）。现在取与确认分开了。
+        V1.233 之前这里是「纯查询、送达后确认」两步走 —— 与每日总览同款
+        的跨进程竞态：两个桥接进程同时轮询时都会过了检查、都没落令牌，
+        同一条提醒推两遍。V1.234 起占坑移进引擎（``due()`` 内原子
+        ``INSERT OR IGNORE``），与 :meth:`due_daily` 同一条占坑语义。
         """
         from ..cli import render
 
@@ -525,33 +555,45 @@ class ChannelService:
             text = render.render_digest(digest)
             if digest.is_quiet:
                 # 安静窗口（9.8）：把「已压后」说出来，但**不**把 digest 交出去
-                # 确认 —— 窗口内不落令牌，窗口过后这条提醒必须原样再来。
+                # 确认 —— 窗口内不占坑，窗口过后这条提醒必须原样再来。
                 note = digest.quiet_note()
                 return ReminderBatch(text=note, digest=None)
         return ReminderBatch(text=text, digest=digest if text else None)
 
     def confirm_reminders(self, batch: ReminderBatch) -> None:
-        """确认这批提醒已送达，落去重令牌。**送达成功之后才调。**"""
+        """确认这批提醒已送达，补审计记录。**送达成功之后才调。**"""
         if batch.digest is None:
             return
         with self.app.lock:
             self.app.reminders.acknowledge(batch.digest)
 
+    def release_reminders(self, batch: ReminderBatch) -> None:
+        """这批提醒没送达，退坑（V1.234）。下一轮自然再推 —— 不吞也不重。"""
+        if batch.digest is None:
+            return
+        with self.app.lock:
+            self.app.reminders.release(batch.digest)
+
     # -- 每日「该看总览」 ----------------------------------------------------- #
     def due_daily(self) -> DailyBatch:
-        """每天一次的「该看总览」（V1.60），**不落去重令牌**。
+        """每天一次的「该看总览」（V1.60；V1.233 改**占坑式**）。
 
-        由传输层按节奏调用（与 ``due_reminders`` 同一轮询）。送达后必须调
-        :meth:`confirm_daily` —— 失败不调，下次再来。
+        由传输层按节奏调用（与 ``due_reminders`` 同一轮询）。**返回非空正文
+        就意味着今天的令牌已被本进程占下**，发送成功后什么都不用再做；
+        发送失败必须调 :meth:`release_daily` 退坑 —— 失败退坑，下一轮自然
+        再推，宁可晚推也不吞。
 
-        三条纪律（设计文档 11.21 / V1.60）：
+        三条纪律（设计文档 11.21 / V1.60 / V1.233）：
 
         * **只在有事时推**：今天有排期 / 待处理 >0 / 该催 >0 / 承诺逾期 >0
           至少其一才推；全空返回空串 —— 不推「今天没事」的噪音。
-        * **每天一次**：以 ``day``（``YYYY-MM-DD``）为去重令牌，表
-          ``daily_digests`` 记已推。今天推过就不再推，明天自动再来。
-        * **quiet_hours**：窗口内返回说明、**不落令牌** —— 窗口过后
-          自然再推（复用 9.8 的「压后」语义）。
+        * **每天一次，坑先占**：以 ``day``（``YYYY-MM-DD``）为去重令牌，
+          表 ``daily_digests`` 记已推。V1.233 起**先 ``claim`` 落令牌再返回
+          正文** —— 「先检查、送达后再确认」的两步写在两个桥接进程同时
+          轮询时会双双过检查、同一天推两遍（真机 2026-12-09 实测四条同文）。
+          ``INSERT OR IGNORE`` 一条语句查 + 落，跨进程原子。
+        * **quiet_hours**：窗口内返回说明、**不占坑** —— 窗口过后自然再推
+          （复用 9.8 的「压后」语义）。
         * **只摆事实**：报数 + 关键标题，不替用户决定先做哪个。
         """
         from ..cli import render
@@ -559,9 +601,7 @@ class ChannelService:
         now = self.app.clock.now()
         day = now.date().isoformat()
         with self.app.lock:
-            if self.app.daily_digests.already_sent(day):
-                return DailyBatch(text="", day=None)
-            # 窗口内压后：不落令牌，说明里带 quiet_until。
+            # 窗口内压后：不占坑，说明里带 quiet_until。
             if self.app.quiet_hours is not None and self.app.quiet_hours.contains(now):
                 note = self.app.quiet_hours.quiet_note(now)
                 return DailyBatch(text=note, day=None)
@@ -585,6 +625,9 @@ class ChannelService:
                 and not care_due
             ):
                 return DailyBatch(text="", day=None)
+            # 有事 → 先占坑再出正文。占不上 = 别的进程已占（今天推过了）。
+            if not self.app.daily_digests.claim(day, now):
+                return DailyBatch(text="", day=None)
             text = render.render_daily_digest(
                 day,
                 today_items=today.items,
@@ -596,12 +639,15 @@ class ChannelService:
             )
         return DailyBatch(text=text, day=day)
 
-    def confirm_daily(self, batch: DailyBatch) -> None:
-        """确认今日总览已送达，落 ``day`` 去重令牌。**送达成功之后才调。**"""
+    def release_daily(self, batch: DailyBatch) -> None:
+        """总览没送达，退掉今天占的坑（V1.233）。下一轮 :meth:`due_daily`
+        会再占再推。**只在确认一个收件人都没送到时调** —— 送达即成功，
+        令牌该留着。
+        """
         if batch.day is None:
             return
         with self.app.lock:
-            self.app.daily_digests.mark_sent(batch.day, self.app.clock.now())
+            self.app.daily_digests.release(batch.day)
 
     # -- 事件去重 ----------------------------------------------------------- #
     def _is_duplicate(self, event_id: str) -> bool:

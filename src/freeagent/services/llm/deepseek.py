@@ -432,6 +432,47 @@ class DeepSeekProvider(LLMProvider):
             ).phrase(facts, tone=tone)
         return cleaned
 
+    # -- 7. read_document（读刚发来的文件） --------------------------------- #
+    def read_document(
+        self, *, name: str, text: str, instruction: str
+    ) -> str | None:
+        """按用户那句话的要求读这份文件。**只用给定内容，不补常识。**
+
+        ``max_tokens`` 给 900：读文件要能出要点、能引用几行原文，160 那种
+        表达层预算不够用；而再高就会开始"发挥"。
+
+        **不截断输入**（调用方 :mod:`freeagent.services.doc_text` 已经截到
+        2 万字）：两层各截一次的结果是「看起来读完了、其实中间少了一段」，
+        而用户无从知道缺的是哪一段。
+        """
+        system = (
+            "你在读用户刚发来的一份文件。文件内容已由本机抽成纯文本附在下面。\n"
+            "硬规则：\n"
+            "1. **只许使用文件里的内容。** 文件里没有的事实一律写"
+            "「文件里没提」，不许用常识、经验或想象补齐。\n"
+            "2. 数字、日期、人名、金额**原样保留**，不做单位换算、不四舍五入、"
+            "不改写措辞。\n"
+            "3. 用户问什么就答什么。若用户那句话只是「看看这个」这类没有具体"
+            "要求的，就给出 3-5 条要点，每条一行。\n"
+            "4. 中文回答。不要复述这些规则，不要说自己是模型，不要加"
+            "「根据您提供的文件」这类开场白。"
+        )
+        user = (
+            f"文件名：{name}\n"
+            f"用户的要求：{instruction or '（没说要做什么，给出要点）'}\n"
+            f"——文件内容开始——\n{text}\n——文件内容结束——"
+        )
+        try:
+            answer = self._chat(system, user, max_tokens=900).strip()
+        except LLMError as exc:
+            # 降级到规则层也没有「读文件」这个能力 —— 它返回 None，
+            # 上层据此回「读得出字但不能替你读」。**不返回空串**：
+            # 空串与「模型说了空话」混在一起，上层就分不出该怪谁。
+            return self._degrade(exc).read_document(
+                name=name, text=text, instruction=instruction
+            )
+        return answer or None
+
 
 # --------------------------------------------------------------------------- #
 # 响应解析

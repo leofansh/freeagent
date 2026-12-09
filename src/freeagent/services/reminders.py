@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
 from ..domain import NotFoundError, RecordType, Task
-from ..storage.repos import RecordRepo, TaskRepo
+from ..storage.repos import RecordRepo, ReminderSendsRepo, TaskRepo
 from .clock import Clock
 from .recurrence import RecurrenceError, parse_rule
 
@@ -52,6 +52,12 @@ __all__ = [
 
 #: 超过这个时长算「已错过」。
 MISSED_AFTER = timedelta(hours=6)
+
+#: 占坑算陈旧的时限（V1.234）。占坑进程死在推送之前时，令牌留在
+#: ``reminder_sends`` 里，超过这个时限的其他进程退坑重占 —— 不让一条
+#: 真提醒因为一次崩溃被永久吞掉。轮询周期是分钟级，10 分钟足够宽：
+#: 正常一轮「占坑 → 推送 → 确认」几秒内完成，活着的进程不会踩到彼此。
+_STALE_AFTER = timedelta(minutes=10)
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,10 +198,16 @@ class ReminderEngine:
         clock: Clock,
         *,
         quiet_hours: QuietHours | None = None,
+        sends: ReminderSendsRepo | None = None,
     ) -> None:
         self._tasks = tasks
         self._records = records
         self._clock = clock
+        #: 去重令牌仓储（V1.234，表 ``reminder_sends``）。``None`` = 旧装配
+        #: （手工 new 的测试替身），此时退回只查 ``task_records`` —— 审计
+        #: 令牌仍是唯一凭据。build_app 恒传；那个回退只给老测试兜底，
+        #: 不许新代码依赖它（跨进程原子性只在 sends 存在时成立）。
+        self._sends = sends
         #: 安静窗口（9.8）。``None`` = 不启用（默认朝关）。
         #:
         #: 刻意放在引擎里而不是调用方：三条通道（终端 / 飞书 / Web）共用
@@ -218,26 +230,42 @@ class ReminderEngine:
         return f"at:{reminder_time.isoformat()}"
 
     def _already_sent(self, task_id: str, token: str) -> bool:
+        """审计记录里有没有这个令牌 = 这条**确认送达过**没有。
+
+        只看审计，不看占坑表：占了坑但还没送达的不算「已发」——它的
+        新鲜/陈旧判断在 :meth:`_claim` 里（超时退坑重占）。两件事两个
+        判据，混在一起就会把「正在推」误判成「推过了」。
+        """
         return any(
             r.type is RecordType.REMINDER_FIRED and r.content == token
             for r in self._records.list_for_task(task_id)
         )
 
     def due(self) -> ReminderDigest:
-        """**纯查询**：到期且尚未确认送达的提醒。**不写库。**
+        """取到期且尚未确认送达的提醒，**顺手原子占坑**（V1.234）。
 
-        为什么必须与 :meth:`acknowledge` 分开：去重令牌是对「已送达」的
-        记账，不是对「已检查」的记账。两者合一的时候，令牌在推送之前就落了库，
-        于是「进程死在检查与推送之间」或「推送失败」这两种情况里，提醒都会被
-        永久标记成已送达 —— 而用户从没收到，且 9.3 的「已错过」分支也不会再
-        触发它。这条约束见设计文档 9.2。
+        占坑改变了这条方法的性质：不再是「纯查询」，而是「查询 + 原子占坑」
+        —— 每条被选中的提醒先 ``INSERT OR IGNORE`` 占住 ``(task_id, token)``
+        令牌再进摘要。这是 V1.233 给每日总览立的规矩（跨进程去重必须原子
+        占坑，先查后写在两个进程下必然竞态）推广到它最后一个实例：真机
+        2026-12-09 的四条连推里，总览与提醒是同一类竞态的两个受害面。
+
+        ## 为什么不是回退到「先查后写」
+
+        V1.233 之前的两阶段（纯查询 due / 送达后 acknowledge）允许重复：
+        「宁可重复不吞掉」。但重复只在**两个进程同时轮询**时发生 —— 而那
+        本身就是异常态。占坑式在这之上把两类失败都收进同一套语义：
+
+        * **发送失败**：调用方 :meth:`release` 退坑，下一轮再推（不吞）；
+        * **进程死在占坑与推送之间**：令牌留在坑里，:data:`_STALE_AFTER`
+          后视为陈旧占坑，其他进程退坑重占（不永久丢）。9.2 的价函数
+          「丢一条真提醒比重发一遍代价大」保持成立。
 
         ## 安静窗口（9.8）
 
         若现在落在安静窗口内，返回**空摘要 + ``quiet_until``** ——
-        「有提醒、但现在不推」与「真没有提醒」必须能分开，所以不能简单
-        返回空摘要。窗口内**不 acknowledge**（令牌不落库），窗口一过
-        下一轮自然推出：压后，不丢弃。
+        「有提醒、但现在不推」与「真没有提醒」必须能分开。窗口内**不占坑**
+        （令牌不落库），窗口一过下一轮自然推：压后，不丢弃。
         """
         now = self._clock.now()
         if self._quiet is not None and self._quiet.contains(now):
@@ -253,6 +281,8 @@ class ReminderEngine:
             token = self._token(reminder_time)
             if self._already_sent(task.id, token):
                 continue
+            if self._sends is not None and not self._claim(task.id, token, now):
+                continue
             entry = ReminderEntry(
                 task_id=task.id,
                 title=task.title,
@@ -263,14 +293,42 @@ class ReminderEngine:
 
         return ReminderDigest(fired=tuple(fired), missed=tuple(missed))
 
+    def _claim(self, task_id: str, token: str, now: datetime) -> bool:
+        """占一条令牌的坑；坑被别人新鲜地占着就返回 ``False``。
+
+        陈旧占坑（占坑进程死在推送之前）退坑重占 —— ``sent_at`` 超过
+        :data:`_STALE_AFTER` 且没有审计记录（``_already_sent`` 已排除已确认
+        的），说明那个进程没能走到 :meth:`acknowledge`。宁可重发，不永久丢。
+        """
+        sent_at = self._sends.sent_at(task_id, token)
+        if sent_at is not None:
+            if now - sent_at < _STALE_AFTER:
+                return False  # 别人占着且新鲜：它在推或刚推完。
+            self._sends.release(task_id, token)
+        return self._sends.claim(task_id, token, now)
+
+    def release(self, digest: ReminderDigest) -> None:
+        """退坑：这批提醒没送达，把占掉的令牌退回去，下一轮再推。
+
+        只退 ``reminder_sends`` 的坑；审计记录（本来就没写）不碰。与
+        :class:`DailyDigestRepo.release` 同一条占坑语义的另一半。
+        """
+        if self._sends is None or digest.is_empty:
+            return
+        for entry in digest.entries:
+            self._sends.release(entry.task_id, self._token(entry.due_at))
+
     def acknowledge(self, digest: ReminderDigest) -> None:
-        """确认送达，落去重令牌，并**推进重复提醒到下一次**。
+        """确认送达：写审计记录，并**推进重复提醒到下一次**。
 
-        送达失败时就**不要**调用 —— 令牌不落库，那条提醒下一轮还会出现。
+        V1.234 起占坑在 :meth:`due` 里就完成了，这里只补审计与推进 ——
+        令牌的「已发」状态由审计记录（append-only）承担；占坑表那行留着
+        不碍事（``_already_sent`` 只认审计）。送达失败时调 :meth:`release`
+        退坑，**不要**调本方法。
 
-        刻意**不承诺恰好一次**：这个设计允许同一条提醒被送达两次。
-        个人事务助手的代价函数里，重复提醒的代价远小于静默吞掉一条提醒，
-        所以宁可重复也不静默丢弃（设计文档 9.2）。
+        刻意**不承诺恰好一次**：跨进程的原子性由占坑保证，单进程内
+        「占坑后崩溃」由超时重占兜底 —— 语义是「最多一次 + 超时重占」，
+        比旧的纯 at-least-once 少刷屏，比占坑无退路少丢提醒。
 
         ## 重复提醒怎么推进
 

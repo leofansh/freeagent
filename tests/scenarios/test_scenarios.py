@@ -391,10 +391,12 @@ class TestS6Reminders:
         clock.set(datetime(2026, 9, 26, 15, 5))
         first = app.reminders.due()
         assert first.count == 1 and "修一下窗户螺丝" in first.text()
-        # due() 是纯查询，取两次都在；确认送达之后才不再出现。
-        # 契约见设计文档 9.2：令牌是对「已送达」的记账，不是对「已检查」的。
-        assert app.reminders.due().count == 1, "due() 不该消费"
-        app.reminders.acknowledge(first)
+        # 占坑式（V1.234）：取第二次是空的 —— 坑已被占，不该重复推。
+        # 契约见设计文档 9.2：跨进程去重必须原子占坑；审计才记「已送达」。
+        assert app.reminders.due().is_empty, "坑已被占，不该重复推"
+        app.reminders.release(first)
+        assert app.reminders.due().count == 1, "退坑后下一轮还能取到"
+        app.reminders.acknowledge(app.reminders.due())
         assert app.reminders.due().is_empty, "同一次提醒不应重复推送"
 
     def test_missed_reminder_is_labelled_not_shown_as_urgent(self, app: App, roles, clock):

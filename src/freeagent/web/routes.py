@@ -88,7 +88,8 @@ def _reminders(app: App, _q: dict[str, list[str]]) -> dict[str, Any]:
     * **并发双加载互相吞** —— 第一个请求消费掉，第二个拿到空；
     * **失败在构造之前就落库** —— handler 或序列化一抛，提醒永久丢失。
 
-    现在分两步：先查（纯查询），构造出 payload，成功之后再落令牌。
+    现在的顺序（V1.234 占坑契约）：``due()`` 内已原子占坑 → 构造 payload
+    → 成功后补审计。构造一抛就退坑重投 —— 不退的话坑会卡到超时重占。
     剩下的极限是「响应构造成功但客户端没渲染」—— HTTP 单向确认测不到
     这一段，这是协议本身的限制，不是这里能补的。
 
@@ -96,7 +97,11 @@ def _reminders(app: App, _q: dict[str, list[str]]) -> dict[str, Any]:
     不会被另一个请求插进来。
     """
     digest = app.reminders.due()
-    payload = serialize_api.reminder_payload(digest)
+    try:
+        payload = serialize_api.reminder_payload(digest)
+    except Exception:
+        app.reminders.release(digest)
+        raise
     app.reminders.acknowledge(digest)
     return payload
 
