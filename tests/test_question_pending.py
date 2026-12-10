@@ -147,7 +147,7 @@ class TestMigration:
         # v41（conversation_bindings + sent_roots，V1.241）：外部键变成一条
         # 可改的绑定（`/new` 只改指向），守卫「我们发过的根消息」；
         # 去掉 v40 的唯一索引并回填老会话绑定（走 _DOMAIN_STEPS）。
-        assert SCHEMA_VERSION == 41
+        assert SCHEMA_VERSION == 42
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}

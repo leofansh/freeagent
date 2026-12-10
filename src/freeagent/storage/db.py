@@ -92,7 +92,7 @@ __all__ = [
 #:      必须**去掉** —— 留着它，一个键永远只可能有一条会话，`/new` 就无处
 #:      落脚。同时补历史数据：已有会话各自认领一个绑定，否则升级后第一次
 #:      `open()` 会给每条老会话再造一条新的（症状是「流水看起来丢了」）。
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -1284,6 +1284,46 @@ _DOMAIN_STEPS: tuple[tuple[int, str], ...] = (
             (channel, external_key, conversation_id, updated_at)
             SELECT channel, external_key, id, updated_at FROM conversations
             ORDER BY updated_at DESC;
+        """,
+    ),
+    # 42 → repl_state（**一句话的待答状态**，V1.246 / §〇.10.10）。
+    #
+    # ## 存的不是「Repl 对象」，是「一个还没答的问题 + 它指的那几条」
+    #
+    # v40 的注释写着「不存 Repl 的指代状态，那是视图状态」—— 那句话对一半。
+    # `_last_choices` / `_last_task_action` / `_last_suggestions` 确实属于
+    # 「那一条回复」，见过就过期，存它们只会把库变成一轮轮快照；但
+    # `_pending`（问过「这句归哪条脉络？」还没答）与 `_last_items`（「第二个」
+    # 指的是谁）**跨消息存在**，它们不是快照，而是「这个会话现在在等什么」。
+    #
+    # 落差在两个地方显形，而且**都不报错**：
+    #
+    # * 桥接重启：用户答了那句「工作」，被当成一条新事务记下来；
+    # * Web 切到飞书那条线（V1.244 拒绝的唯一理由就是它）。
+    #
+    # ## 为什么键是 `chat_id` 而不是 `conversation_id`
+    #
+    # 与 v24 的 `plan_sessions` 同一条口径：这是**这个位置上**的状态。
+    # 换会话（`/session new`）时 `forget_references()` 会连这行一起清掉 ——
+    # 新线不该继承旧线「在等谁回答」。用 `conversation_id` 作键则要在
+    # 每次绑定变化时搬行，而搬行是第二个写入口。
+    #
+    # ## 为什么只存三列
+    #
+    # `pending_text` / `pending_kind` / `last_items` 三样足够重建「这句话
+    # 是什么意思」。`role_guesses` 不存：它只用于**生成那句追问的选项**，
+    # 追问已经问出去了，答案靠 `_match_role` 现查（存下来反而会给出一个
+    # 已改名的旧选项）。
+    (
+        42,
+        """
+        CREATE TABLE IF NOT EXISTS repl_state (
+            chat_id      TEXT PRIMARY KEY NOT NULL,
+            pending_text TEXT NOT NULL DEFAULT '',
+            pending_kind TEXT NOT NULL DEFAULT '',
+            last_items   TEXT NOT NULL DEFAULT '[]',
+            updated_at   TEXT NOT NULL
+        );
         """,
     ),
 )

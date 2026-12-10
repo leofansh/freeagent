@@ -181,4 +181,4 @@ class TestMigration:
         # v41（conversation_bindings + sent_roots，V1.241）：会话绑定可变、
         # 守卫「我们发过的根消息」；**去掉** v40 的唯一索引（一个键要能有多条
         # 历史会话，只有一条被绑定），并回填老会话的绑定（走 _DOMAIN_STEPS）。
-        assert SCHEMA_VERSION == 41
+        assert SCHEMA_VERSION == 42

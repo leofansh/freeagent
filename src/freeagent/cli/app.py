@@ -459,6 +459,11 @@ class Repl:
         #: 而 Repl 是常驻进程、自己有地方放 —— 不存的话终端和飞书里
         #: 多轮就接不上（「今天该做什么」→「第二个为什么」会掉回兜底）。
         self._last_items: list[str] = []
+        #: 盘上的待答状态**读过了吗**（V1.246 / §〇.10.10）。
+        #:
+        #: 只在第一次 `handle` 时读，且**只在内存为空时覆盖** —— 一个常驻的
+        #: Repl 手里已经有更新的事实，回读会把用户刚说的话冲掉。
+        self._state_loaded = False
         #: 上一条回复附带的**只读视图选项**，供通道层（飞书）渲染按钮卡。
         #: 终端不读它 —— 终端本来就能直接敲命令，给它加按钮没有意义。
         self._last_choices: tuple[str, ...] = ()
@@ -550,7 +555,13 @@ class Repl:
         # 放这里而不是 handle 开头：/quit 不该附带这句话 —— 用户都要走了，
         # 告诉他「上次的规划还在」只是噪声。
         self._flush_resume_notice()
-        return self._dispatch(line)
+        self.restore_state()
+        try:
+            return self._dispatch(line)
+        finally:
+            # 每条消息之后写一次：**下一次**进来的那个 Repl（可能是同一个，
+            # 也可能是重启后新建的）读到的就是「现在在等什么」。
+            self._persist_state()
 
     # -- 降级告知 ----------------------------------------------------------- #
     def _report_degradation(self) -> None:
@@ -649,7 +660,13 @@ class Repl:
         if not chat_id:
             return  # 终端会话：没有 chat_id，无处可存
         try:
-            self._plan_store().save(chat_id, self._mode, tuple(self._plan))
+            # **写盘必须持进程级锁**（V1.246 加压实测）：sqlite 连接是所有
+            # 线程共用的，而自由文本那条路只持「按会话」的锁 —— 两个 chat
+            # 的 commit 交错时，一个线程会把另一个线程还没写完的事务提交掉，
+            # 或者撞上 `cannot commit - no transaction is active`。理由与
+            # `ChannelService._note` 完全相同，别改回锁外。
+            with self.app.lock:
+                self._plan_store().save(chat_id, self._mode, tuple(self._plan))
         except Exception:  # noqa: BLE001
             pass
 
@@ -665,7 +682,8 @@ class Repl:
         if not chat_id:
             return
         try:
-            self._plan_store().drop(chat_id)
+            with self.app.lock:  # 同上：drop 也要 commit
+                self._plan_store().drop(chat_id)
         except Exception:  # noqa: BLE001
             pass
 
@@ -2952,6 +2970,83 @@ class Repl:
         self._plan = []
         self._last_plan_confirm = ()
         self._mode = MODE_BUILD
+        # 盘上那份也要清：否则「新线第一句」之前若重启，读回来的还是旧线的
+        # 「在等谁回答」—— 内存清干净了、库里没清，等于只清了一半。
+        self._drop_state()
+
+    # -- 待答状态的落盘（V1.246 / §〇.10.10）--------------------------------- #
+    def _state_store(self):
+        """待答状态存储。**每次现取**，理由同 :meth:`_plan_store`。"""
+        from ..services.repl_state import ReplStateStore
+
+        return ReplStateStore(self.app.conn)
+
+    def _state_key(self) -> str:
+        return self.channel_ctx.chat_id if self.channel_ctx else ""
+
+    def restore_state(self) -> bool:
+        """从盘上读回「这个位置在等什么」。**只读一次**，有得恢复返回 True。
+
+        三条纪律：
+
+        1. **终端不存不读**（没有 `chat_id`）—— 终端进程活着就是会话活着，
+           退出即结束，没有「重启后接着答」这件事可说；
+        2. **内存里已有的不覆盖**：常驻 Repl 手里是更新的事实，回读只会把
+           用户刚说的话冲掉；
+        3. **读不到、读坏了都当没有**，不抛 —— 「没在等什么」是正常状态。
+        """
+        if self._state_loaded:
+            return False
+        self._state_loaded = True
+        key = self._state_key()
+        if not key:
+            return False
+        try:
+            saved = self._state_store().load(key)
+        except Exception:  # noqa: BLE001 - 读不回状态不该拦住说话
+            return False
+        if saved is None:
+            return False
+        restored = False
+        if saved.pending_text and self._pending is None:
+            # `role_guesses` 刻意留空：它只用于**生成那句追问的选项**，
+            # 而追问已经问出去了；答案靠 `_match_role` 现查（存下来反而
+            # 会给出一个已改名的旧选项）。
+            self._pending = _Pending(saved.pending_text, saved.pending_kind, ())
+            restored = True
+        if saved.last_items and not self._last_items:
+            self._last_items = list(saved.last_items)
+            restored = True
+        return restored
+
+    def _persist_state(self) -> None:
+        """把待答状态写盘。**静默失败**，理由同 :meth:`_persist_plan`。"""
+        key = self._state_key()
+        if not key:
+            return
+        pending = self._pending
+        try:
+            # **持进程级锁**（理由见 :meth:`_persist_plan`）：这一句在每条
+            # 消息之后都会跑，正是最容易与别人交错的那个 commit。
+            with self.app.lock:
+                self._state_store().save(
+                    key,
+                    pending_text=pending.text if pending is not None else "",
+                    pending_kind=pending.kind if pending is not None else "",
+                    last_items=tuple(self._last_items),
+                )
+        except Exception:  # noqa: BLE001 - 存不上退化成「本进程内有效」
+            pass
+
+    def _drop_state(self) -> None:
+        key = self._state_key()
+        if not key:
+            return
+        try:
+            with self.app.lock:
+                self._state_store().drop(key)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _cmd_new(self, args: list[str]) -> None:
         if len(args) < 2:
