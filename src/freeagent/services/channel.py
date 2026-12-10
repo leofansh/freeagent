@@ -394,12 +394,20 @@ class ChannelService:
         return chat_id
 
     def remember_card_root(self, message_id: str, chat_id: str) -> None:
-        """记下「这张卡是我们发的」，发卡之后调（V1.241）。
+        """记下「这张卡是我们发的」，发卡之后调（V1.241 / 钩子在 V1.245）。
 
         登记在**发出去之后**：`message_id` 是响应里回来的。漏登记的后果
         不是报错，而是「用户在卡下面回一句，那句话掉进一条新会话」——
-        所以它必须和发卡写在一起，见 `FeishuSender.on_sent`。
+        所以它挂在 `FeishuSender.on_sent` 上由发送器统一回调，而不是每个
+        发卡点各写一行（漏一处不会报错，只会在某天突然指代全断）。
+
+        **不知道 chat 就不登记**：私聊发到 `open_id` 的那几条卡（授权 /
+        提问 / 进度）拿不到 `chat_id`，登记了会把根记到一条空键的会话上。
+        那几条继续走 `conversation_key` 第 ③ 条（问一句根消息的发送者），
+        行为对、多一次接口 —— 这是已知且写明的代价。
         """
+        if not (chat_id or "").strip():
+            return
         log = getattr(self.app, "conversations", None)
         if log is None or not (message_id or "").strip():
             return

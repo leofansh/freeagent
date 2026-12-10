@@ -262,6 +262,94 @@ class TestGuardAndKeys:
         assert set(channel._repls) == {"oc_1", "om_user_msg"}
 
 
+class TestSentRootHook:
+    """发卡即登记（V1.245）：登记不是每个发卡点自己写一行。
+
+    漏一处的症状不是报错，而是「用户恰好在那张卡下面回了一句」时掉进一条
+    新会话 —— 指代全断、没有任何提示。所以把钩子挂在发送器上，用一条
+    用例钉住「发卡函数真的会调它」，再用一条钉住「调不通不许把消息带崩」。
+    """
+
+    def _sender(self, msg_id: str = "om_card_1"):
+        from freeagent.feishu.config import FeishuConfig, SecretStr
+        from freeagent.feishu.sender import FeishuSender
+
+        def transport(url, payload, headers, timeout):
+            import json as _json
+
+            if "tenant_access_token" in url:
+                return _json.dumps(
+                    {"code": 0, "msg": "ok", "tenant_access_token": "t", "expire": 7200}
+                )
+            return _json.dumps(
+                {"code": 0, "msg": "ok", "data": {"message_id": msg_id}}
+            )
+
+        return FeishuSender(
+            FeishuConfig(
+                app_id="cli_x",
+                app_secret=SecretStr("s", label="FEISHU_APP_SECRET"),
+                allowed_users=frozenset({"ou_me"}),
+                domain="feishu",
+                reminder_poll=60.0,
+            ),
+            transport=transport,
+        )
+
+    def test_menu_card_registers_itself(self) -> None:
+        from freeagent.feishu.sender import send_menu_card
+
+        seen: list[tuple[str, str]] = []
+        sender = self._sender("om_card_9")
+        sender.on_sent = lambda mid, chat: seen.append((mid, chat))
+
+        send_menu_card(
+            sender, open_id="ou_me", subject="随便说", items=[("今天", "/today")],
+            chat_id="oc_1",
+        )
+        assert seen == [("om_card_9", "oc_1")], (
+            "发出去就得登记 —— 用户在这张卡下面回一句是最常见的动作"
+        )
+
+    def test_hook_failure_does_not_break_sending(self) -> None:
+        from freeagent.feishu.sender import send_menu_card
+
+        sender = self._sender("om_card_2")
+
+        def boom(mid, chat):
+            raise RuntimeError("登记挂了")
+
+        sender.on_sent = boom
+        mid = send_menu_card(
+            sender, open_id="ou_me", subject="随便说", items=[("今天", "/today")],
+            chat_id="oc_1",
+        )
+        assert mid == "om_card_2", "登记是账，消息已经发出去了 —— 不能反过来报错"
+
+    def test_unknown_chat_is_not_registered(self, app: App) -> None:
+        """私聊发到 open_id 的那几条卡拿不到 chat —— 宁可不登记，也不能记到空键上。"""
+        channel = ChannelService(
+            app, allowed_senders=frozenset({"ou_me"}), channel="feishu"
+        )
+        channel.remember_card_root("om_card_x", "")
+        assert app.conversations.owner_of_root("om_card_x") is None
+
+    def test_bridge_wires_the_hook(self, app: App) -> None:
+        """钩子必须真的挂上：挂在 ChannelService 上而没接到发送器，等于没做。"""
+        from freeagent.feishu.bridge import FeishuBridge
+
+        sender = self._sender()
+        assert sender.on_sent is None
+        bridge = FeishuBridge(  # noqa: F841 - 只为构造期接线
+            channel=ChannelService(
+                app, allowed_senders=frozenset({"ou_me"}), channel="feishu"
+            ),
+            sender=sender,
+            config=None,
+        )
+        assert sender.on_sent is not None
+
+
 class TestSurvivesRestart:
     def test_reopen_the_same_db_still_sees_the_talk(
         self, tmp_path: Path, clock: FrozenClock

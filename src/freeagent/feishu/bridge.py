@@ -287,6 +287,17 @@ class FeishuBridge:
         """
         self.channel = channel
         self.sender = sender
+        # 每发出一条**新消息**就登记它是话题根（V1.245）。挂在发送器上而不是
+        # 逐个发卡点手写：漏一处不会报错，只会在「用户在那张卡下面回一句」时
+        # 掉进新会话 —— 那种错看着像分桶坏了，其实是一行登记没写。
+        #
+        # 取 `getattr` 是因为测试替身里有几个 channel 只管白名单与派发，
+        # **不做会话分桶**；它们没有这个方法，也就没有「登记」这件事可说。
+        # 生产路径上的 `ChannelService` 一定有它（`test_bridge_wires_the_hook`
+        # 钉住「接上了」）。
+        hook = getattr(channel, "remember_card_root", None)
+        if sender is not None and hook is not None:
+            sender.on_sent = hook
         self.config = config
         self.bot_open_id = bot_open_id or None
         self.reporter = reporter
@@ -605,7 +616,7 @@ class FeishuBridge:
         已经用一句话说清了要做什么，只是那句话被关键词误吞了（V1.228）。
         """
         try:
-            card_id = send_menu_card(
+            send_menu_card(
                 self.sender,
                 open_id=msg.sender_open_id,
                 subject="你想做什么，直接说就行",
@@ -613,11 +624,9 @@ class FeishuBridge:
                 note="一句话说给我听就好；下面这些只是常用入口，不点也没关系。",
                 chat_id=msg.chat_id,
             )
-            # V1.241：**登记这张卡是话题根**。用户最常做的事就是在这张
-            # 卡下面点「回复」接着说一句 —— 不登记，那句话的 `root_id`
-            # 就是一个我们不认识的消息，只能退回「查根消息发送者」那条
-            # 慢路（且一旦查不动就归主线，等于分桶失效）。
-            self.channel.remember_card_root(card_id, msg.chat_id)
+            # 登记由 `FeishuSender.on_sent` 统一做（V1.245）—— 这张卡是
+            # 用户最常「在下面回一句」的那一张，但不再需要在这里手写一次：
+            # 发卡点各写一行，漏一处就掉一条线，而漏了不会报错。
             log.info("【菜单】已发入口卡：chat=%s", msg.chat_id)
         except Exception:
             log.warning("【菜单】发入口卡失败", exc_info=True)
