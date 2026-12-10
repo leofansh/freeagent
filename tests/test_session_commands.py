@@ -441,7 +441,10 @@ class TestArchive:
         # 存在的理由：看不见的东西没法恢复）。
         assert "放回来" not in _run(repl, "/session")
         out = _run(repl, "/session list all")
-        assert "（已归档）" in out, "归档行要标出来，否则与普通行分不清"
+        assert "（已归档 2026-" in out, (
+            "归档行要标出来，还得带上「什么时候收的」—— 只写「已归档」回答不了"
+            "「这条是不是早该删了」，而那是用户看这一屏的真实问题"
+        )
         # 序号从屏上读，不猜 —— 归档那条现在是第几条，由列表自己说。
         idx = next(
             line.split(".")[0].strip()
@@ -612,3 +615,33 @@ class TestPurge:
             "SELECT COUNT(*) FROM repl_state WHERE session_key = ?", (cid,)
         ).fetchone()[0]
         assert left == 0
+
+class TestDeleteInChat:
+    """「删掉这条会话」在聊天里问起来 → 只给去处（V1.251）。
+
+    删除是这条线唯一撤不回来的动作，只有 Web 入口、要两次点头（V1.249）。
+    但它**没有命令**，于是这句话此前会走 `_natural` 被记成一条事务 ——
+    用户会以为自己已经删了。这组钉两件：认出来时指到网页、且**一句不建**；
+    只是「提了一句」的句子不许被这条规则截走（V1.229 的老坑）。
+    """
+
+    def test_asking_to_delete_points_at_the_web_and_creates_nothing(
+        self, app: App
+    ) -> None:
+        repl = _repl(app)
+        out = _run(repl, "删掉这条会话")
+        assert "网页" in out and "回顾" in out, "要说清去哪儿删"
+        assert app.tasks.list_all() == [], "不许把这句话记成一件正事"
+
+    def test_punctuation_and_case_do_not_defeat_it(self, app: App) -> None:
+        repl = _repl(app)
+        assert "网页" in _run(repl, "删掉会话。")
+        assert "网页" in _run(repl, "Delete this session")
+
+    def test_a_sentence_that_merely_mentions_it_is_still_a_task(
+        self, app: App
+    ) -> None:
+        """整句封闭集，不是包含匹配 —— 多一个字就该走记事那条路。"""
+        repl = _repl(app)
+        out = _run(repl, "删掉会话之前的草稿先看一眼")
+        assert "回顾" not in out, "这不是一个删除请求，别截走"

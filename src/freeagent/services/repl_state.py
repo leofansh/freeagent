@@ -146,13 +146,10 @@ class ReplStateStore:
             row["updated_at"],
         )
 
-    def drop(self, session_key: str) -> None:
-        """清掉这条会话的状态。
-
-        **谁会调它**：现在没有调用者 —— 切会话不该删别人的状态（那是位置
-        口径留下的动作）。留给「这条线彻底不要了」的将来动作，也就是说
-        它的无人调用本身就是一句诚实的提示：删除会话还没做（〇.10.7）。
-        """
-        self._conn.execute(
-            "DELETE FROM repl_state WHERE session_key = ?", (session_key,))
-        self._conn.commit()
+    # V1.251 删掉了 `drop(session_key)`：它从 v42 起就没有调用者（docstring
+    # 自己写着「留给『这条线彻底不要了』的将来动作」），而那个将来动作
+    # V1.249 已经落地 —— `ConversationLog.purge()` 用一条 DELETE 把
+    # repl_state / plan_sessions / conversations 一起清掉。
+    # 留着它等于留第二个写入口：哪天有人顺手调它，盘上那条线的状态会**先**
+    # 消失而会话还在，症状是「切回来接不上」。一条没有调用者的方法不是资产，
+    # 是一句会被人读成「这里该这么删」的谎言。

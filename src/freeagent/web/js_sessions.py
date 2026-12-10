@@ -93,7 +93,8 @@ function cardFor(c, when, who) {
     card.appendChild(el("div", "note", "这条还没说过话。"));
   }
   // 位置只说在最后一行：它是「这句话从哪儿来」的注脚，不是标题的一部分。
-  card.appendChild(el("div", "note", esc(c.key) + " · 共 " + c.turn_count + " 句"));
+  card.appendChild(el("div", "note", esc(c.key) + " · 共 " + c.turn_count + " 句"
+    + (c.archived_at ? " · 收于 " + when(c.archived_at) : "")));
   card.appendChild(actionsFor(c));
   return card;
 }

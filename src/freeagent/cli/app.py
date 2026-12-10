@@ -75,9 +75,27 @@ KIND_ALIASES: dict[str, TaskKind] = {
     "提醒": TaskKind.REMINDER,
 }
 
+#: 「把这条会话删掉」这类请求的**整句**封闭集（V1.251）。
+#:
+#: 为什么是整句、不是包含匹配：V1.229 的教训 —— 规则层多认一句，就多一类
+#: **静默吞掉正事**的坑（「左侧菜单中，模具寿命看板，放到分析报表菜单下」
+#: 曾因含「菜单」被当成来要菜单）。会话删除同理：「删会话之前的草稿先看看」
+#: 是一件事，「删掉会话」是一个请求，包含匹配分不出这两者。
+#:
+#: 认出来也只是**给去处**，不执行任何东西 —— 删除不可撤销（〇.9.3），
+#: 只在网页上做，这条线压根不提供入口。
+_SESSION_DELETE_WHOLE = frozenset({
+    "删掉这条会话", "删掉会话", "删除会话", "删会话", "删除这条会话",
+    "把这条会话删掉", "删了这条会话", "这条会话删掉", "删掉当前会话",
+    "delete session", "delete this session",
+})
+
+#: 整句比较前裁掉的标点与空白（与招呼那套同一组思路：裁语气、不裁字）。
+_SESSION_DELETE_TRIM = "，。！？!?.,~～、 　\t\r\n"
+
 _USAGE: dict[str, str] = {
     "/session": "/session    最近 8 条会话（新→旧，标出「现在」这条）\n"
-    "           /session list all  连已归档的一起看\n"
+    "           /session list all  连已归档的一起看（归档行带收起来的时间）\n"
     "           /session new [标题] 开一条新线（旧线不删，切得回去）\n"
     "           /session use <序号> 切回第几条（序号取自上一屏）\n"
     "           /session rename <标题> 给当前这条改名\n"
@@ -611,6 +629,11 @@ class Repl:
                 return self._handle_pending(line)
             if line.startswith("/"):
                 return self._command(line)
+            if self._session_delete_asked(line):
+                # 删除会话**没有命令入口**（V1.249 / 〇.9.3），于是「删掉这条会话」
+                # 这句话此前会当成一件正事被记下来 —— 比不答更糟：用户以为删了。
+                # 这里只回它该去哪，一句话也不建。
+                return True
             if self._mode == MODE_PLAN:
                 # Plan 模式下**自由文本一律不落库**（设计文档 12.7.2）。
                 # 刻意在这里拦、而不是在 _natural 里判：_natural 是「记事」的正路，
@@ -623,6 +646,29 @@ class Repl:
             return True
         finally:
             self._report_degradation()
+
+    # -- 「删掉这条会话」：给去处，不动手 ------------------------------------ #
+    def _session_delete_asked(self, line: str) -> bool:
+        """用户在聊天里要求删掉当前会话 —— 指到网页，**一句也不建**（V1.251）。
+
+        删除是这条线上唯一撤不回来的动作（〇.9.3），所以它只有 Web 入口、
+        而且要两次点头（V1.249）。可那也意味着：终端与飞书里说这句话，此前
+        会走 :meth:`_natural` 被当成一件正事**记成一条事务** —— 用户会以为
+        会话已经删了。**沉默地做错事，比明确说一句「去网页做」糟得多。**
+
+        判据是整句封闭集（见 ``_SESSION_DELETE_WHOLE``），不是包含匹配：
+        「删会话之前的草稿先看一眼」是一件事，不该被这里截走。
+        """
+        if line.strip(_SESSION_DELETE_TRIM).lower() not in _SESSION_DELETE_WHOLE:
+            return False
+        self._say(
+            "会话删除只在网页上做 —— 这里没有这个入口（撤不回来的动作，"
+            "不放最容易被误触的地方）。\n"
+            "到电脑上打开值守的网页 →「回顾」页 → 找到那条 →「删除」："
+            "它会先告诉你这条一共几句，再让你确认一次。\n"
+            "还接着当前位置的会话删不掉 —— 先切到别的会话（或开一条新线）再回来删。"
+        )
+        return True
 
     # -- Plan 模式（设计文档 12.7.2）------------------------------------ #
     def _plan_say(self, text: str) -> bool:
@@ -2928,7 +2974,8 @@ class Repl:
             out = [f"{head} {len(rows)} 条，新→旧）："]
             for i, conv in enumerate(rows, 1):
                 mark = " ←现在" if cur is not None and conv.id == cur.id else ""
-                arch = "（已归档）" if conv.archived_at else ""
+                arch = ("（已归档 " + conv.archived_at[:16].replace("T", " ") + "）"
+                        if conv.archived_at else "")
                 out.append(
                     f"  {i}. [{CHANNEL_LABELS.get(conv.channel, conv.channel)}]"
                     f" {conv.title or '(未命名)'}{arch}"
