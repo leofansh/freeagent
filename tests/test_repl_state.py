@@ -10,6 +10,9 @@
 
 其余（选项卡 / 动作卡 / 建议按钮）属于「那一条回复」，见过就该过期，
 所以这里也钉住「它们不被存」。
+
+v43 起键是**会话 id**（不是位置），于是还多守两条：换会话**不删**上一条线
+的状态（切回来接得上），以及**同一个位置的两次进入读的是同一行**。
 """
 
 from __future__ import annotations
@@ -33,6 +36,11 @@ def _make(app, chat_id: str = "oc_1") -> Repl:
 
 def _pending(text: str = "把季度报表发给张总") -> _Pending:
     return _Pending(text, "action", ())
+
+
+def _key(app, chat_id: str = "oc_1") -> str:
+    """这个位置当前指着的**会话 id** —— v43 起落盘的键就是它。"""
+    return app.conversations.open(CHANNEL_FEISHU, chat_id).id
 
 
 class TestPendingSurvivesRestart:
@@ -77,7 +85,7 @@ class TestPendingSurvivesRestart:
 
     def test_restore_does_not_clobber_live_state(self, app) -> None:
         """常驻 Repl 手里是更新的事实 —— 回读不许把它冲掉。"""
-        ReplStateStore(app.conn).save("oc_1", pending_text="盘上的旧问题")
+        ReplStateStore(app.conn).save(_key(app), pending_text="盘上的旧问题")
 
         live = _make(app)
         live._pending = _pending("刚刚才问的那句")
@@ -102,7 +110,7 @@ class TestWhatIsNotStored:
         )
 
     def test_terminal_keeps_nothing_on_disk(self, app) -> None:
-        """终端没有 chat_id：进程活着就是会话活着，没有「重启接着答」。"""
+        """终端没有会话位置：进程活着就是会话活着，没有「重启接着答」。"""
         repl = Repl(app, out=io.StringIO())
         repl._pending = _pending("随便一句")
         repl._persist_state()
@@ -110,9 +118,14 @@ class TestWhatIsNotStored:
         assert rows == 0
 
 
-class TestSwitchingLinesClearsIt:
-    def test_forget_references_drops_the_row(self, app) -> None:
-        """换会话之后，盘上不许还留着旧线「在等谁回答」。"""
+class TestSwitchingLines:
+    def test_forget_references_keeps_the_line_state_on_disk(self, app) -> None:
+        """清内存的指代，**不删**那条线上盘的状态（v43 改掉了旧行为）。
+
+        旧口径（位置）删行是对的：位置换了，那行就该没了。会话口径下删行
+        等于「切走就把这条线等你回答的那句话扔掉」—— 切回来接不上，跨端
+        续聊也就无从谈起。
+        """
         repl = _make(app)
         repl._pending = _pending("旧线的问题")
         repl._last_items = ["t-1"]
@@ -120,10 +133,30 @@ class TestSwitchingLinesClearsIt:
 
         repl.forget_references()
         rows = app.conn.execute("SELECT count(*) FROM repl_state").fetchone()[0]
-        assert rows == 0
+        assert rows == 1, "线还在，它的状态就该还在"
 
-        fresh = _make(app)
-        assert fresh.restore_state() is False
+        # 同一个位置再进来（= 切回来的那条线）：状态接得上。
+        again = _make(app)
+        assert again.restore_state() is True
+        assert again._pending.text == "旧线的问题"
+
+    def test_switching_away_and_back_restores_the_waiting_question(self, app) -> None:
+        """`switch_conversation()` 先清后读：接回来的是**这条线**在等的。"""
+        line_a = _make(app)
+        line_a._pending = _pending("A 线在等回答")
+        line_a._persist_state()
+
+        # 开新线：位置换了，A 线的状态留在盘上。
+        app.conversations.reopen(CHANNEL_FEISHU, "oc_1", title="B")
+        line_b = _make(app)
+        assert line_b.switch_conversation() == ""
+        assert line_b._pending is None, "新线不该继承旧线的追问"
+
+        # 切回 A：清掉刚才的，接上 A 自己的。
+        a = app.conversations.list_recent(limit=10)
+        back = [c for c in a if c.title != "B"][0]
+        app.conversations.bind(CHANNEL_FEISHU, "oc_1", back.id)
+        assert line_b.switch_conversation() == "A 线在等回答"
 
 
 class TestExpiry:
@@ -131,8 +164,54 @@ class TestExpiry:
         """半天前没答的追问，几乎肯定对应另一件事 —— 拿它接今天这句更糟。"""
         store = ReplStateStore(app.conn)
         old = datetime.datetime.now() - datetime.timedelta(hours=30)
-        store.save("oc_1", pending_text="上周那句话", now=old)
-        assert store.load("oc_1") is None
+        store.save(_key(app), pending_text="上周那句话", now=old)
+        assert store.load(_key(app)) is None
 
         repl = _make(app)
         assert repl.restore_state() is False
+
+
+class TestSchemaKeyIsTheSession:
+    """v43：两张表的键叫 ``session_key``，而且这次改名**必须能重放**。"""
+
+    def test_both_tables_name_the_key_after_the_line(self, app) -> None:
+        for table in ("repl_state", "plan_sessions"):
+            cols = {r[1] for r in app.conn.execute(f"PRAGMA table_info({table})")}
+            assert "session_key" in cols, f"{table} 的键还叫「位置」"
+            assert "chat_id" not in cols, f"{table} 里还留着 chat_id"
+
+    def test_old_rows_survive_the_rename(self, tmp_path) -> None:
+        """v42 的库升上来：行还在，只是键那一列换了名字（**不搬迁、不丢弃**）。"""
+        from freeagent.storage.db import connect, migrate
+
+        conn = connect(tmp_path / "v42.db")
+        try:
+            migrate(conn, 42)
+            conn.execute(
+                "INSERT INTO repl_state (chat_id, pending_text, pending_kind,"
+                " last_items, updated_at) VALUES"
+                " ('chat:oc_1', '老问题', 'action', '[]', '2026-12-01T00:00:00')")
+            conn.commit()
+            migrate(conn)
+            row = conn.execute(
+                "SELECT session_key, pending_text FROM repl_state").fetchone()
+            assert (row[0], row[1]) == ("chat:oc_1", "老问题")
+        finally:
+            conn.close()
+
+    def test_rewound_version_number_does_not_explode(self, tmp_path) -> None:
+        """版本号被手工退回后重放 —— ``RENAME COLUMN`` 没有 ``IF NOT EXISTS``，
+
+        靠 :data:`_PY_STEPS` 里那一步自己判。这条钉的是「改列名不是一次性动作」。
+        """
+        from freeagent.storage.db import SCHEMA_VERSION, connect, migrate
+
+        conn = connect(tmp_path / "rewound.db")
+        try:
+            migrate(conn)
+            conn.execute("PRAGMA user_version = 42")
+            conn.commit()
+            migrate(conn)  # 不得抛 no such column: chat_id
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        finally:
+            conn.close()

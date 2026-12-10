@@ -41,7 +41,13 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
     from .clock import Clock
 
-__all__ = ["Conversation", "Turn", "ConversationLog", "ROLE_USER", "ROLE_BOT"]
+__all__ = ["Conversation", "Turn", "ConversationLog", "ROLE_USER", "ROLE_BOT",
+           "CHANNEL_LABELS"]
+
+#: 通道的中文名。**只此一份**：`/session list`（飞书/终端）与 Web 的
+#: 「我们聊过什么」两处都要写「飞书 / 网页 / 终端」，各写一份就会有一天
+#: 一处叫「网页」一处叫「Web」—— 而那不是风格差异，是同一个东西两个名字。
+CHANNEL_LABELS = {"feishu": "飞书", "web": "网页", "terminal": "终端"}
 
 #: 谁说的。两个值，**不设第三个** —— 「系统提示」在这个账本里没有位置：
 #: 它属于呈现层，每句话都可能带，存下来只会让流水变得没法读。

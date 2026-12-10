@@ -41,20 +41,20 @@ PLAN_TTL_SECONDS = 24 * 3600
 
 
 class PlanSession:
-    """一个会话的 Plan 状态快照。不可变。"""
+    """一条会话的 Plan 状态快照。不可变。"""
 
-    __slots__ = ("chat_id", "mode", "lines", "updated_at")
+    __slots__ = ("session_key", "mode", "lines", "updated_at")
 
-    def __init__(self, chat_id: str, mode: str, lines: tuple[str, ...],
+    def __init__(self, session_key: str, mode: str, lines: tuple[str, ...],
                  updated_at: str) -> None:
-        self.chat_id = chat_id
+        self.session_key = session_key
         self.mode = mode
         self.lines = lines
         self.updated_at = updated_at
 
     def __repr__(self) -> str:  # pragma: no cover - 调试用
-        return (f"PlanSession(chat_id={self.chat_id!r}, mode={self.mode!r}, "
-                f"lines={len(self.lines)})")
+        return (f"PlanSession(session_key={self.session_key!r}, "
+                f"mode={self.mode!r}, lines={len(self.lines)})")
 
 
 class PlanStore:
@@ -67,22 +67,26 @@ class PlanStore:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    def save(self, chat_id: str, mode: str,
+    def save(self, session_key: str, mode: str,
              lines: tuple[str, ...],
                  now: datetime.datetime | None = None) -> None:
-        """写当前状态。**同 chat 覆盖**（一个会话只有一份 Plan）。"""
+        """写当前状态。**同一条会话覆盖**（一条线只有一份 Plan）。
+
+        ``session_key`` 是**会话 id**（v43 起改的口径，见 :mod:`db` 的 43
+        那一步）：键不再是「哪个位置」，所以切会话不清状态、切回来还能接。
+        """
         stamp = (now or datetime.datetime.now()).isoformat(timespec="seconds")
         self._conn.execute(
-            "INSERT INTO plan_sessions (chat_id, mode, lines, updated_at) "
+            "INSERT INTO plan_sessions (session_key, mode, lines, updated_at) "
             "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET "
+            "ON CONFLICT(session_key) DO UPDATE SET "
             "mode=excluded.mode, lines=excluded.lines, "
             "updated_at=excluded.updated_at",
-            (chat_id, mode, json.dumps(list(lines), ensure_ascii=False), stamp),
+            (session_key, mode, json.dumps(list(lines), ensure_ascii=False), stamp),
         )
         self._conn.commit()
 
-    def load(self, chat_id: str,
+    def load(self, session_key: str,
              now: datetime.datetime | None = None) -> PlanSession | None:
         """读回状态。**没有或已过期都返回 None**，不抛异常。
 
@@ -91,8 +95,8 @@ class PlanStore:
         那份 Plan 描述的很可能是上周那件事。
         """
         row = self._conn.execute(
-            "SELECT chat_id, mode, lines, updated_at FROM plan_sessions "
-            "WHERE chat_id = ?", (chat_id,),
+            "SELECT session_key, mode, lines, updated_at FROM plan_sessions "
+            "WHERE session_key = ?", (session_key,),
         ).fetchone()
         if row is None:
             return None
@@ -110,11 +114,11 @@ class PlanStore:
             return None
         if not isinstance(raw, list):
             return None
-        return PlanSession(row["chat_id"], row["mode"],
+        return PlanSession(row["session_key"], row["mode"],
                            tuple(str(x) for x in raw), row["updated_at"])
 
-    def drop(self, chat_id: str) -> None:
-        """清掉这个会话的 Plan 状态（退出规划、或已执行完）。"""
+    def drop(self, session_key: str) -> None:
+        """清掉这条会话的 Plan 状态（退出规划、或已执行完）。"""
         self._conn.execute(
-            "DELETE FROM plan_sessions WHERE chat_id = ?", (chat_id,))
+            "DELETE FROM plan_sessions WHERE session_key = ?", (session_key,))
         self._conn.commit()

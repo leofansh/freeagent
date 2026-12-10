@@ -33,6 +33,7 @@ from ..domain import (
 )
 from ..help_text import render_help
 from ..services.chat import ChatReplyKind
+from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
@@ -401,6 +402,17 @@ class _ChannelCtx:
     #: 终端不推送，于是漏判的后果是「少推一次」，而不是「推错地方」。
     channel: str = CHANNEL_TERMINAL
 
+    #: 「这句话属于哪条会话」的**位置键**（V1.247）。飞书里是 `oc_…`（主聊天流）
+    #: 或 `om_…`（话题根消息）；Web 是常量 `"web"`；终端没有。
+    #:
+    #: 为什么与 ``chat_id`` 分开：``chat_id`` 回答**往哪儿回**（投递地址），
+    #: 这个回答**现在看的是哪条线**（会话桶）。话题里两者不同 —— 一句话回在
+    #: 群里，但它属于那条话题。V1.243 的 `/session` 一族把它当成 ``chat_id``，
+    #: 于是在话题里敲命令改的是**主线**的绑定：不报错，只是改错了地方。
+    #:
+    #: 空串 = 退回 ``chat_id``（老调用方与「一个 chat 只有一条线」等价）。
+    conversation_key: str = ""
+
 
 class Repl:
     def __init__(
@@ -656,9 +668,9 @@ class Repl:
         为存状态而报错，会让用户以为自己的话被弄丢了。存不上退化成
         「这次会话内仍然有效」，那本来就是本功能的上限。
         """
-        chat_id = self.channel_ctx.chat_id if self.channel_ctx else ""
-        if not chat_id:
-            return  # 终端会话：没有 chat_id，无处可存
+        key = self._state_key(create=True)
+        if not key:
+            return  # 终端会话 / 没有会话账本：无处可存
         try:
             # **写盘必须持进程级锁**（V1.246 加压实测）：sqlite 连接是所有
             # 线程共用的，而自由文本那条路只持「按会话」的锁 —— 两个 chat
@@ -666,7 +678,7 @@ class Repl:
             # 或者撞上 `cannot commit - no transaction is active`。理由与
             # `ChannelService._note` 完全相同，别改回锁外。
             with self.app.lock:
-                self._plan_store().save(chat_id, self._mode, tuple(self._plan))
+                self._plan_store().save(key, self._mode, tuple(self._plan))
         except Exception:  # noqa: BLE001
             pass
 
@@ -678,12 +690,12 @@ class Repl:
         只 drop 不写的后果是「丢弃/确认之后一重启，计划又回来了」—— 那等于
         系统没照做他要求的动作，却什么也没说。
         """
-        chat_id = self.channel_ctx.chat_id if self.channel_ctx else ""
-        if not chat_id:
+        key = self._state_key()
+        if not key:
             return
         try:
             with self.app.lock:  # 同上：drop 也要 commit
-                self._plan_store().drop(chat_id)
+                self._plan_store().drop(key)
         except Exception:  # noqa: BLE001
             pass
 
@@ -698,11 +710,11 @@ class Repl:
         直接输出 —— 此刻的 ``out`` 还没绑到本条消息（见 ``_resume_notice``
         的注释）。真正说出来由 :meth:`handle` 在下一句回复前完成。
         """
-        chat_id = self.channel_ctx.chat_id if self.channel_ctx else ""
-        if not chat_id:
+        key = self._state_key()
+        if not key:
             return False
         try:
-            saved = self._plan_store().load(chat_id)
+            saved = self._plan_store().load(key)
         except Exception:  # noqa: BLE001
             return False
         if saved is None:
@@ -2840,27 +2852,30 @@ class Repl:
     # ---- 建事务 ---- #
     # ---- 会话（设计文档 §〇.10.6 / V1.243）---- #
     def _session_where(self) -> tuple[str, str]:
-        """当前这句话落在**哪个位置**（通道 + 外部键）。
+        """当前这句话落在**哪个位置**（通道 + 位置键）。
 
-        它只是位置，不是会话 ——「这个位置现在指着哪条会话」由绑定表回答。
+        位置键是**话题/主线**，不是投递地址（见 :class:`_ChannelCtx`）。
+        「这个位置现在指着哪条会话」由绑定表回答。
         终端没有 ``channel_ctx``，用 ``("terminal", "terminal:local")``：
         与 V1.238 起落库的形状一致，改格式会让老流水对不上号。
         """
         ctx = self.channel_ctx
         if ctx is None:
             return CHANNEL_TERMINAL, "terminal:local"
-        return ctx.channel, ctx.chat_id
+        return ctx.channel, (ctx.conversation_key or ctx.chat_id)
 
     def _session_rows(self, log) -> list:
-        """这个位置上最近看得到的几条会话（新→旧，最多 :data:`SESSION_LIST`）。
+        """最近看得到的几条会话（新→旧，最多 :data:`SESSION_LIST`）。
 
         **列表与 ``use`` 用同一份计算**：序号是「这一刻这一屏的第几条」，
         不是持久 id。两者各算一次就会出现「照着序号敲过去却是另一条」——
         那种错不报异常，只会答非所问。
+
+        **不按通道过滤**（V1.247）：会话是**对象**，位置只是「现在看着哪一条」。
+        按通道筛掉别人的行，会出现「切过去之后它从列表里消失」—— 于是切错了
+        也回不来。代价是列表里多了通道标签，这一点如实换来「切得回来」。
         """
-        channel, _ = self._session_where()
-        rows = [c for c in log.list_recent(limit=200) if c.channel == channel]
-        return rows[:SESSION_LIST]
+        return log.list_recent(limit=200)[:SESSION_LIST]
 
     def _cmd_session(self, args: list[str]) -> None:
         """会话：看、开新的、切回去、改名（§〇.10.6）。
@@ -2886,11 +2901,12 @@ class Repl:
         if sub in ("", "list", "ls"):
             rows = self._session_rows(log)
             cur = log.by_key(channel, key)
-            out = [f"会话（{channel}，最近 {len(rows)} 条，新→旧）："]
+            out = [f"会话（最近 {len(rows)} 条，新→旧）："]
             for i, conv in enumerate(rows, 1):
                 mark = " ←现在" if cur is not None and conv.id == cur.id else ""
                 out.append(
-                    f"  {i}. {conv.title or '(未命名)'}"
+                    f"  {i}. [{CHANNEL_LABELS.get(conv.channel, conv.channel)}]"
+                    f" {conv.title or '(未命名)'}"
                     f" · {conv.updated_at[:16].replace('T', ' ')}{mark}"
                 )
             if not rows:
@@ -2905,7 +2921,8 @@ class Repl:
             # 新线不该继承旧线的指代：`_last_items` / `_pending` / `_plan`
             # 都是「刚才那句话」的状态。清在这里、由通道层回收 Repl
             # （见 `ChannelService._run` 对 `_session_reset` 的处理）。
-            self.forget_references()
+            # **盘上那条线的状态不动**（v43）：它属于线，不属于位置。
+            self.switch_conversation()
             self._session_reset = True
             self._say(
                 f"已开新会话「{conv.title or '(未命名)'}」。"
@@ -2927,9 +2944,16 @@ class Repl:
                 return
             conv = rows[idx - 1]
             log.bind(channel, key, conv.id)
-            self.forget_references()
+            # 接上**这条线**的状态，而不是把它清空：盘上那行就是它自己
+            # 上次留下的「在等什么」。不接的话，下一句进来会把空状态写回
+            # 去，等于把这条线等你回答的那句话抹掉。
+            waiting = self.switch_conversation()
             self._session_reset = True
-            out = [f"切到「{conv.title or '(未命名)'}」· {conv.external_key}"]
+            out = [f"切到「{conv.title or '(未命名)'}」"
+                   f"· [{CHANNEL_LABELS.get(conv.channel, conv.channel)}]"
+                   f" {conv.external_key}"]
+            if waiting:
+                out.append(f"  这条还有一句在等你答：{waiting}")
             # 摆出这条线最后几句**原文**，不替它总结：流水是账本，
             # 让用户自己认「是不是这条」比任何摘要都准。
             for turn in log.recent(conv.id, limit=4):
@@ -2970,9 +2994,30 @@ class Repl:
         self._plan = []
         self._last_plan_confirm = ()
         self._mode = MODE_BUILD
-        # 盘上那份也要清：否则「新线第一句」之前若重启，读回来的还是旧线的
-        # 「在等谁回答」—— 内存清干净了、库里没清，等于只清了一半。
-        self._drop_state()
+        # **盘上那条线的状态不动**（v43）：状态属于**会话**，不属于位置。
+        # 从前这里还 `_drop_state()` —— 那是位置口径留下的动作，后果是
+        # 「切走再切回来，等你回答的那句话已经没了」，而这恰恰是跨端
+        # 续聊要的东西。丢掉的是**内存里**「刚才那句」的指代，仅此而已。
+        #
+        # `_state_loaded` 复位：下一个位置（或下一次进入）要重新读盘，
+        # 否则刚切到的那条线读的是上一条线的「已读过」状态。
+        self._state_loaded = False
+
+    def switch_conversation(self) -> str:
+        """换到「这个位置现在指着的那条线」：清本地的指代，接上它的状态。
+
+        返回那条线**正在等回答的那句话**（没有就空串）—— 调用方把它说出来，
+        用户才知道「这条线刚才停在半路」。
+
+        为什么必须是「清 + 接」一步：只清，等于把切换当成放弃（切回来接不上）；
+        只接，会把上一条线的「等谁回答」带到新线上（**静默错答**，V1.243 记的
+        那个坑）。所以顺序是先清、再从盘上读。
+        """
+        self.forget_references()
+        self.restore_state()
+        self.restore_plan()
+        pending = self._pending
+        return pending.text if pending is not None else ""
 
     # -- 待答状态的落盘（V1.246 / §〇.10.10）--------------------------------- #
     def _state_store(self):
@@ -2981,15 +3026,45 @@ class Repl:
 
         return ReplStateStore(self.app.conn)
 
-    def _state_key(self) -> str:
-        return self.channel_ctx.chat_id if self.channel_ctx else ""
+    def _state_key(self, *, create: bool = False) -> str:
+        """这条消息属于哪条**会话**（会话 id，v43 起作键）。
+
+        三步：位置（通道 + 位置键）→ 绑定表 → 会话 id。
+
+        ``create`` 决定「位置还没有绑定时要不要顺手建一条」：
+
+        * 读（`restore_state`）与「清空状态」都**不建** —— 不建就不会出现
+          「刚打开就有一条（未命名）会话」这种脏行：说一句话才会真有会话，
+          那是 `_note` 的活；
+        * 只有在**有东西要记**（在等的追问 / 指代）时才建，因为第一句话就
+          可能以一句追问收尾 —— 那条状态必须当场落盘，否则重启即丢。
+
+        四种情况返回空串 = **不存不读**：终端（没有 ``channel_ctx``，进程
+        活着就是会话活着）、没有会话账本的 App（老测试）、位置还没绑定、
+        解析失败 —— 最后一种的失败方向是「不写」，因为写错行比不写更贵。
+        """
+        ctx = self.channel_ctx
+        if ctx is None or ctx.channel == CHANNEL_TERMINAL:
+            return ""
+        log = getattr(self.app, "conversations", None)
+        if log is None:
+            return ""
+        channel, key = self._session_where()
+        try:
+            with self.app.lock:
+                if create:
+                    return log.open(channel, key).id
+                bound = log.by_key(channel, key)
+                return bound.id if bound is not None else ""
+        except Exception:  # noqa: BLE001 - 解析不出会话就不落盘
+            return ""
 
     def restore_state(self) -> bool:
-        """从盘上读回「这个位置在等什么」。**只读一次**，有得恢复返回 True。
+        """从盘上读回「这条线在等什么」。**只读一次**，有得恢复返回 True。
 
         三条纪律：
 
-        1. **终端不存不读**（没有 `chat_id`）—— 终端进程活着就是会话活着，
+        1. **终端不存不读**（没有会话账本位置）—— 终端进程活着就是会话活着，
            退出即结束，没有「重启后接着答」这件事可说；
         2. **内存里已有的不覆盖**：常驻 Repl 手里是更新的事实，回读只会把
            用户刚说的话冲掉；
@@ -3020,11 +3095,18 @@ class Repl:
         return restored
 
     def _persist_state(self) -> None:
-        """把待答状态写盘。**静默失败**，理由同 :meth:`_persist_plan`。"""
-        key = self._state_key()
+        """把待答状态写盘。**静默失败**，理由同 :meth:`_persist_plan`。
+
+        不是每次都建会话（见 :meth:`_state_key` 的 ``create``）：有东西要记
+        才建；空状态只在**这条线已经存在**时才写 —— 那一笔是在清旧值
+        （刚答完那句追问，盘上不该还留着它），而不是在造一条空会话。
+        """
+        pending = self._pending
+        key = self._state_key(
+            create=pending is not None or bool(self._last_items)
+        )
         if not key:
             return
-        pending = self._pending
         try:
             # **持进程级锁**（理由见 :meth:`_persist_plan`）：这一句在每条
             # 消息之后都会跑，正是最容易与别人交错的那个 commit。
@@ -3036,16 +3118,6 @@ class Repl:
                     last_items=tuple(self._last_items),
                 )
         except Exception:  # noqa: BLE001 - 存不上退化成「本进程内有效」
-            pass
-
-    def _drop_state(self) -> None:
-        key = self._state_key()
-        if not key:
-            return
-        try:
-            with self.app.lock:
-                self._state_store().drop(key)
-        except Exception:  # noqa: BLE001
             pass
 
     def _cmd_new(self, args: list[str]) -> None:

@@ -31,6 +31,7 @@ from freeagent.cli.app import (
     CHANNEL_WEB,
     Repl,
     _ChannelCtx,
+    _Pending,
 )
 from freeagent.services.channel import ChannelService
 
@@ -105,18 +106,18 @@ class TestUse:
     def test_number_is_the_one_printed_by_list(self, app: App) -> None:
         """``use`` 与 ``list`` 必须用同一份计算。
 
-        各算一次（比如一边按 channel 过滤、一边不过滤）就会「照着序号敲过去
-        却是另一条」—— 那种错不抛异常，只答非所问。
+        各算一次（比如一边按通道过滤、一边不过滤）就会「照着序号敲过去
+        却是另一条」—— 那种错不抛异常，只答非所问。V1.247 取消通道过滤后，
+        列表里会出现别的通道的行，这条就更要紧：序号必须来自**同一屏**。
         """
         log = app.conversations
-        # 先垫一条别的通道，逼出「过滤没过滤」的差别
         log.open(CHANNEL_TERMINAL, "terminal:local", title="终端那条")
         repl = _repl(app)
         _run(repl, "/session new 甲")
         _run(repl, "/session new 乙")
 
         out = _run(repl, "/session use 2")
-        assert "甲" in out, "第 2 条应当是「甲」，终端那条不该占位"
+        assert "甲" in out, "第 2 条应当是「甲」"
         assert log.by_key(CHANNEL_FEISHU, "oc_main").title == "甲"
 
     def test_out_of_range_says_how_many_there_are(self, app: App) -> None:
@@ -221,18 +222,18 @@ class TestWebWritePort:
         w.session_use(app, old.id)
         assert log.by_key(CHANNEL_WEB, w.KEY).id == old.id
 
-    def test_use_refuses_a_conversation_from_another_channel(self, app: App) -> None:
-        """跨通道切换会让流水合并而指代不合并 —— 断在半截还不说原因。
+    def test_use_may_reach_a_conversation_from_another_channel(self, app: App) -> None:
+        """跨通道可切（V1.247 改了 V1.244 的规矩）。
 
-        所以这里**明确拒绝**并指出原通道：那是一条能走的路，不是死胡同。
+        V1.244 拒的理由是「流水合并了、指代不合并」——那时状态按位置存。
+        v43 起状态键是会话 id，切过去读到的是**那条线自己的**待答状态，
+        拒绝的理由随之消失。留下这条钉子，免得有人凭旧注释把限制加回来。
         """
-        from freeagent.domain import FreeAgentError
         from freeagent.web import endpoints_sessions_write as w
 
-        feishu = app.conversations.open("feishu", "oc_1", title="飞书那条")
-        with pytest.raises(FreeAgentError) as caught:
-            w.session_use(app, feishu.id)
-        assert "feishu" in str(caught.value)
+        feishu = app.conversations.open(CHANNEL_FEISHU, "oc_1", title="飞书那条")
+        w.session_use(app, feishu.id)
+        assert app.conversations.by_key(CHANNEL_WEB, w.KEY).id == feishu.id
 
     def test_rename_rejects_an_empty_title(self, app: App) -> None:
         from freeagent.domain import FreeAgentError
@@ -242,13 +243,14 @@ class TestWebWritePort:
         with pytest.raises(FreeAgentError):
             w.session_rename(app, conv.id, {"title": "   "})
 
-    def test_switch_forgets_web_repl_references(self, app: App) -> None:
+    def test_switch_carries_the_target_line_state(self, app: App) -> None:
+        """切过线要接上**新线**的状态，不是清空了事（v43 起两者不同）。"""
         from freeagent.web import endpoints_sessions_write as w
 
         app.web_repl = _repl(app, chat_id="web")
         app.web_repl._last_items = ["task-1"]
         w.session_new(app, {})
-        assert app.web_repl._last_items == []
+        assert app.web_repl._last_items == [], "上一条线的指代不能跟过来"
 
     def test_write_paths_are_not_on_the_read_table(self) -> None:
         from freeagent.web import routes
@@ -298,3 +300,91 @@ class TestReferencesDoNotFollow:
         assert service._repls["oc_main"]._last_items == [] or (
             "task-1" not in service._repls["oc_main"]._last_items
         )
+
+
+class TestHandoff:
+    """跨端续聊（V1.247）：状态属于**线**，不属于位置。
+
+    这一刀之前「切过去上下文就断了」是真的：状态按 `chat_id` 存，Web 的位置
+    是 `"web"`、飞书是 `oc_…`，切过去读的是一行空的。现在键是会话 id，
+    两个位置看同一条线时读到**同一行**，于是「在飞书问一半、到电脑上接着
+    答」成立 —— 而且没有同步协议，就是同一行。
+    """
+
+    def _feishu_repl(self, app: App) -> Repl:
+        return _repl(app, chat_id="oc_handoff")
+
+    def test_web_sees_the_waiting_question_of_a_feishu_line(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+        from freeagent.web.commands import _web_repl
+
+        # 飞书这边问出去了一句「这句归哪条脉络」，还没答。
+        feishu = self._feishu_repl(app)
+        feishu._pending = _Pending("把季度报表发给张总", "action", ())
+        feishu._persist_state()
+        conv = app.conversations.by_key(CHANNEL_FEISHU, "oc_handoff")
+
+        # 到电脑上切到这条线：它应该看见「还有一句在等你答」。
+        app.web_repl = _web_repl(app)
+        w.session_use(app, conv.id)
+        assert app.web_repl._pending is not None
+        assert app.web_repl._pending.text == "把季度报表发给张总"
+
+    def test_answering_in_web_lands_on_the_line(self, app: App) -> None:
+        """接上之后在 Web 里答一句 —— 落到那条线上，不被当成新事务。"""
+        from freeagent.web import endpoints_sessions_write as w
+        from freeagent.web.commands import _web_repl
+
+        role = app.roles.create("工作")
+        feishu = self._feishu_repl(app)
+        feishu._pending = _Pending("把季度报表发给张总", "action", ())
+        feishu._persist_state()
+        conv = app.conversations.by_key(CHANNEL_FEISHU, "oc_handoff")
+
+        app.web_repl = _web_repl(app)
+        w.session_use(app, conv.id)
+        app.web_repl.handle(role.name, check_reminders=False)
+
+        titles = [t.title for t in app.tasks.list_all()]
+        assert any("季度报表" in t for t in titles), "回答该落到原来那句话上"
+        assert role.name not in titles, "角色名被记成事务 = 追问白问了"
+
+    def test_plan_mode_follows_the_line(self, app: App) -> None:
+        """规划是**这条线**的状态：切过去要让 `is_planning` 跟着真。"""
+        from freeagent.web import endpoints_sessions_write as w
+        from freeagent.web.commands import _web_repl, is_planning
+        from freeagent.cli.app import MODE_PLAN
+
+        feishu = self._feishu_repl(app)
+        feishu._mode = MODE_PLAN
+        feishu._plan = ["先看报价单"]
+        feishu._persist_plan()
+        conv = app.conversations.by_key(CHANNEL_FEISHU, "oc_handoff")
+
+        app.web_repl = _web_repl(app)
+        w.session_use(app, conv.id)
+        assert is_planning(app) is True, "切过去还在规划中，不能悄悄退回 build"
+
+    def test_the_other_line_keeps_its_own_state(self, app: App) -> None:
+        """切走**不删**上一条线的状态：切回来接得上（位置口径的旧行为是删）。"""
+        repl = self._feishu_repl(app)
+        repl._pending = _Pending("A 线在等回答", "action", ())
+        repl._persist_state()
+        first = app.conversations.by_key(CHANNEL_FEISHU, "oc_handoff")
+
+        _run(repl, "/session new B 线")
+        assert app.conversations.by_key(CHANNEL_FEISHU, "oc_handoff").id != first.id
+
+        # 切回 A：`/session use` 的序号来自同一屏，A 是第 2 条。
+        out = _run(repl, "/session use 2")
+        assert app.conversations.by_key(CHANNEL_FEISHU, "oc_handoff").id == first.id
+        assert "A 线在等回答" in out, (
+            "切回来要提醒「这条还有一句在等你答」—— 否则用户不知道刚才答到哪"
+        )
+
+    def test_list_shows_other_channels_with_a_label(self, app: App) -> None:
+        """列表不按通道过滤（否则切走的那条会从屏上消失，切错了也回不来）。"""
+        app.conversations.open(CHANNEL_TERMINAL, "terminal:local", title="终端那条")
+        out = _run(_repl(app), "/session")
+        assert "终端那条" in out
+        assert "[终端]" in out, "多通道同屏时必须标出处，否则认不出哪条是哪条"

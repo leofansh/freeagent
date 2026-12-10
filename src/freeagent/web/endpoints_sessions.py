@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..app import App
+from ..services.conversation_log import CHANNEL_LABELS
 
 __all__ = ["sessions"]
 
@@ -34,7 +35,10 @@ MAX_ITEMS = 50
 #: 每条附上最后几句话。三句足够认出「是不是这条」，再多就变成读全文。
 TAIL_TURNS = 3
 
-_CHANNEL_LABEL = {"feishu": "飞书", "web": "网页", "terminal": "终端"}
+#: 通道中文名与 `/session list` 共用一份（:data:`~freeagent.services.
+#: conversation_log.CHANNEL_LABELS`）—— 两处各写一份就有一天一处叫
+#: 「网页」、一处叫「Web」。这里只留一个别名，不再自建字典。
+_CHANNEL_LABEL = CHANNEL_LABELS
 
 
 def sessions(app: App, query: dict[str, list[str]]) -> dict[str, Any]:

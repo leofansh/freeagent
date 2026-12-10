@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -92,14 +92,24 @@ __all__ = [
 #:      必须**去掉** —— 留着它，一个键永远只可能有一条会话，`/new` 就无处
 #:      落脚。同时补历史数据：已有会话各自认领一个绑定，否则升级后第一次
 #:      `open()` 会给每条老会话再造一条新的（症状是「流水看起来丢了」）。
-SCHEMA_VERSION = 42
+#: 42 → repl_state（一句话的待答状态，V1.246 / 〇.10.10）。
+#:      只存「这个会话在等什么」（pending 追问 + last_items 指代），
+#:      不存选项卡/动作卡/建议按钮 —— 那是「那一条回复」，见过即过期。
+#: 43 → 两张状态表的键改名 `chat_id` → `session_key`（V1.247 / 〇.10.11）。
+#:      **键从「位置」换成「会话 id」**：位置（`chat_id` / 话题根）只是
+#:      「现在看向哪条线」，而状态属于线本身 —— 换会话不再清状态，切回来
+#:      还能接着答；Web 与飞书看同一条线时读到的是同一行。只改列名，不动
+#:      类型：老行里的旧位置键再也不会被匹配到，靠 12h/24h 的 TTL 自然退场
+#:      （状态本来就是易失的，不做数据搬迁 —— 搬行是第二个写入口）。
+SCHEMA_VERSION = 43
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
 #: 所以写在这里的 DDL 同时决定了新库与旧库 —— 不存在「两处都要改」。
 #:
 #: 每一步都必须能在已有库上原地跑；单语句走这里，多语句/虚拟表走
-#: :data:`_DOMAIN_STEPS`。
+#: :data:`_DOMAIN_STEPS`，**写不出幂等 SQL 的形态变更**（如改列名）走
+#: :data:`_PY_STEPS`。
 _MIGRATIONS: tuple[tuple[str, str], ...] = (
     (
         "1 → 2：tasks 加 project_path（委派用）",
@@ -1308,6 +1318,12 @@ _DOMAIN_STEPS: tuple[tuple[int, str], ...] = (
     # 新线不该继承旧线「在等谁回答」。用 `conversation_id` 作键则要在
     # 每次绑定变化时搬行，而搬行是第二个写入口。
     #
+    # ⚠️ 上面这段在 v43 已被**推翻**：键改成 `session_key`（会话 id）。
+    # 原口径的错在于把「换会话要清状态」当成了需求 —— 真需求是「换会话
+    # 要清**内存里的**指代」，而盘上那条线的状态不该被顺手删掉：删了就
+    # 「切回来也接不上」，跨端续聊更无从谈起。也不需要在绑定变化时搬行：
+    # 键是会话 id，绑定变了就是换了个行，谁也不搬谁。
+    #
     # ## 为什么只存三列
     #
     # `pending_text` / `pending_kind` / `last_items` 三样足够重建「这句话
@@ -1326,6 +1342,47 @@ _DOMAIN_STEPS: tuple[tuple[int, str], ...] = (
         );
         """,
     ),
+    # 43 走 **_PY_STEPS**（V1.247）：改列名没有 ``IF NOT EXISTS`` 的等价物，
+    # SQL 写不出幂等，见 :data:`_PY_STEPS` 的文档字符串。
+)
+
+
+def _rename_column(
+    conn: sqlite3.Connection, table: str, old: str, new: str
+) -> None:
+    """把 ``table.old`` 改名为 ``new``，**已经改过就跳过**。"""
+    if _column_exists(conn, table, old) and not _column_exists(conn, table, new):
+        conn.execute(f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}")
+
+
+def _state_key_is_the_session(conn: sqlite3.Connection) -> None:
+    """v42 → v43：``repl_state`` / ``plan_sessions`` 的键从位置换成会话 id。
+
+    改的是**列名**，不是数据：老行里存的是位置键（``chat:<id>``），
+    与新的会话 id 互不相干，也**不搬迁** —— 它们是 12h / 24h TTL 之内的
+    陈旧状态，搬过来反而会把「上次谁在等什么」接到一条错线上。让它们
+    自己过期，是最省事也最不会出错的做法。
+    """
+    _rename_column(conn, "repl_state", "chat_id", "session_key")
+    _rename_column(conn, "plan_sessions", "chat_id", "session_key")
+
+
+#: **第三个通道：Python 步骤**（V1.247 开）。
+#:
+#: 前两个通道都是 SQL：单语句走 :data:`_MIGRATIONS`（``_run_idempotent``
+#: 认 ``ADD COLUMN`` 并跳过），多语句走 :data:`_DOMAIN_STEPS`（契约是
+#: 「脚本自身幂等」，靠 ``IF NOT EXISTS``）。``ALTER TABLE ... RENAME COLUMN``
+#: 两样都不占：SQLite 没有条件 DDL，也没有 ``IF NOT EXISTS`` 版的重命名 ——
+#: 第二次跑必然抛 ``no such column``。
+#:
+#: 这个通道不是「SQL 不行就写代码」的通用出口，它只解决**形态变更本身
+#: 无法用幂等 SQL 表达**这一类。判据：如果一条 SQL 能写成幂等，就必须写
+#: SQL —— 步骤在 SQL 里可被审阅、可被 diff，在 Python 里只能被读懂。
+#:
+#: 与另外两个通道共用 :func:`migrate` 的同一个循环与同一个版本推进，所以
+#: 「一步一版」的不变量仍然成立；跳过的责任在步骤自己（见 :func:`_rename_column`）。
+_PY_STEPS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
+    (43, _state_key_is_the_session),
 )
 
 #: 覆盖默认数据目录的环境变量名。**这是一个别名**：真值在
@@ -1519,6 +1576,11 @@ def migrate(conn: sqlite3.Connection, target: int | None = None) -> None:
         for step_version, script in _DOMAIN_STEPS:
             if step_version == source + 1:
                 conn.executescript(script)
+        # Python 步骤（形态变更写不出幂等 SQL 的那一类，见 :data:`_PY_STEPS`）。
+        # 跳过的责任在步骤自己。
+        for step_version, step in _PY_STEPS:
+            if step_version == source + 1:
+                step(conn)
         conn.execute(f"PRAGMA user_version = {source + 1}")
         conn.commit()
 

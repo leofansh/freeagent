@@ -1,4 +1,4 @@
-"""一句话的待答状态 —— 落盘存储（设计文档 §〇.10.10 / V1.246）。
+"""一句话的待答状态 —— 落盘存储（设计文档 §〇.10.10 / V1.246，键改 v43）。
 
 存什么、不存什么
 ----------------
@@ -13,10 +13,19 @@
 「那一条回复」，见过就过期 —— 存它们等于把库变成一轮轮快照，而快照越多，
 「这一轮看到的是哪份」就越容易答错。
 
-为什么键是 `chat_id`
---------------------
-与 `plan_sessions`（v24）同一条口径：这是**这个位置上**的状态。换会话时
-`Repl.forget_references()` 连这行一起清掉 —— 新线不该继承旧线「在等谁回答」。
+键是「会话 id」，不是「位置」
+----------------------------
+V1.246 用的是位置（`chat_id`），于是换会话要删行、跨端则各读各的行 ——
+两件事都是把**线**的状态记成了**位置**的状态。v43 起键是会话 id：
+
+* 换会话（`/session new`）不清状态：旧线那一行还在，`/session use` 切回来
+  就接得上（「切回来也接不上」是位置口径的必然结果，不是 bug）；
+* Web 与飞书看同一条线时读到的是**同一行** —— 这就是「跨端续聊」的全部
+  机制，不需要搬运，也不需要同步协议。
+
+代价写明：两端同时活跃时是**最后说话的那一端赢**（每次写都是整行覆盖）。
+这与「跨设备接力」的真实用法一致 —— 人会离开一个屏幕再换另一个；真同时
+打字时，谁后写谁赢，另一端的下一句会再把它盖回去，不会互相删数据。
 
 过期即丢弃
 ----------
@@ -42,19 +51,20 @@ REPL_STATE_TTL_SECONDS = 12 * 3600
 
 
 class ReplState:
-    """一个位置的待答状态快照。不可变。"""
+    """一条会话的待答状态快照。不可变。"""
 
-    __slots__ = ("chat_id", "pending_text", "pending_kind", "last_items", "updated_at")
+    __slots__ = ("session_key", "pending_text", "pending_kind", "last_items",
+                 "updated_at")
 
     def __init__(
         self,
-        chat_id: str,
+        session_key: str,
         pending_text: str,
         pending_kind: str,
         last_items: tuple[str, ...],
         updated_at: str,
     ) -> None:
-        self.chat_id = chat_id
+        self.session_key = session_key
         self.pending_text = pending_text
         self.pending_kind = pending_kind
         self.last_items = last_items
@@ -62,7 +72,7 @@ class ReplState:
 
     def __repr__(self) -> str:  # pragma: no cover - 调试用
         return (
-            f"ReplState(chat_id={self.chat_id!r}, "
+            f"ReplState(session_key={self.session_key!r}, "
             f"pending={bool(self.pending_text)}, "
             f"last_items={len(self.last_items)})"
         )
@@ -76,26 +86,26 @@ class ReplStateStore:
 
     def save(
         self,
-        chat_id: str,
+        session_key: str,
         *,
         pending_text: str = "",
         pending_kind: str = "",
         last_items: tuple[str, ...] = (),
         now: datetime.datetime | None = None,
     ) -> None:
-        """写当前状态，**同位置覆盖**。空状态也写（覆盖掉上一份）。"""
+        """写当前状态，**同一条会话覆盖**。空状态也写（覆盖掉上一份）。"""
         stamp = (now or datetime.datetime.now()).isoformat(timespec="seconds")
         self._conn.execute(
             "INSERT INTO repl_state "
-            "(chat_id, pending_text, pending_kind, last_items, updated_at) "
+            "(session_key, pending_text, pending_kind, last_items, updated_at) "
             "VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET "
+            "ON CONFLICT(session_key) DO UPDATE SET "
             "pending_text=excluded.pending_text, "
             "pending_kind=excluded.pending_kind, "
             "last_items=excluded.last_items, "
             "updated_at=excluded.updated_at",
             (
-                chat_id,
+                session_key,
                 pending_text or "",
                 pending_kind or "",
                 json.dumps(list(last_items), ensure_ascii=False),
@@ -105,13 +115,13 @@ class ReplStateStore:
         self._conn.commit()
 
     def load(
-        self, chat_id: str, now: datetime.datetime | None = None
+        self, session_key: str, now: datetime.datetime | None = None
     ) -> ReplState | None:
         """读回状态。**没有或已过期都返回 None**，不抛异常。"""
         row = self._conn.execute(
-            "SELECT chat_id, pending_text, pending_kind, last_items, updated_at "
-            "FROM repl_state WHERE chat_id = ?",
-            (chat_id,),
+            "SELECT session_key, pending_text, pending_kind, last_items, updated_at "
+            "FROM repl_state WHERE session_key = ?",
+            (session_key,),
         ).fetchone()
         if row is None:
             return None
@@ -129,14 +139,20 @@ class ReplStateStore:
         if not isinstance(raw, list):
             return None
         return ReplState(
-            row["chat_id"],
+            row["session_key"],
             row["pending_text"] or "",
             row["pending_kind"] or "",
             tuple(str(x) for x in raw),
             row["updated_at"],
         )
 
-    def drop(self, chat_id: str) -> None:
-        """清掉这个位置的状态（换会话时调）。"""
-        self._conn.execute("DELETE FROM repl_state WHERE chat_id = ?", (chat_id,))
+    def drop(self, session_key: str) -> None:
+        """清掉这条会话的状态。
+
+        **谁会调它**：现在没有调用者 —— 切会话不该删别人的状态（那是位置
+        口径留下的动作）。留给「这条线彻底不要了」的将来动作，也就是说
+        它的无人调用本身就是一句诚实的提示：删除会话还没做（〇.10.7）。
+        """
+        self._conn.execute(
+            "DELETE FROM repl_state WHERE session_key = ?", (session_key,))
         self._conn.commit()

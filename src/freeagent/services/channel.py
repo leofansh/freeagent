@@ -545,7 +545,8 @@ class ChannelService:
             # 恢复失败（没存过 / 已过期）不是错误：那就是「本来就没在规划」，
             # 属于正常状态。restore_plan 自己吞异常正是为此。
             repl.channel_ctx = _ChannelCtx(
-                chat_id=chat_id, sender_open_id="", channel=self.channel
+                chat_id=chat_id, sender_open_id="", channel=self.channel,
+                conversation_key=key,
             )
             try:
                 repl.restore_plan()
@@ -597,7 +598,10 @@ class ChannelService:
         # 有了它，``/delegate`` 才能把「结果推回哪个会话」记在事务上 ——
         # 闭环靠的就是这个。
         repl.channel_ctx = _ChannelCtx(
-            chat_id=chat_id, sender_open_id=sender_id, channel=self.channel
+            chat_id=chat_id, sender_open_id=sender_id, channel=self.channel,
+            # 位置键（话题根 / 主线），与 `chat_id` 是两件事（V1.247）：
+            # `/session` 一族与状态落盘要的是「哪条线」，不是「回哪儿」。
+            conversation_key=key,
         )
 
         # check_reminders=False：提醒由 due_reminders() 单独推。

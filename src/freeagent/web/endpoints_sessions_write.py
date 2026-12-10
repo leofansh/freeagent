@@ -6,13 +6,16 @@
 会话本身不删不改）、改名可改回 —— 都属「撤销得掉」，三端都能做。删除不可
 撤销，仍在 Web 但**这一刀不做**（先把「看得见、切得动」做实）。
 
-## 只绑本通道的会话
+## 可以跨通道切（V1.247）
 
-`use` 拒绝把 Web 位置指到一条**飞书**的会话上。理由不是安全，是诚实：
-流水会合并（同一份账本），但 `Repl` 的指代状态（`_last_items` / `_pending`）
-按会话分桶、不跨进程，于是用户会看到「上下文突然断了」却不知道原因。
-等 `Repl` 状态能持久化再放开 —— 那时跨端续聊才是真的。这条写在这里，
-免得后来者把它当成一个漏判。
+`use` 不再拒绝别处的会话。V1.244 拒的理由是「状态按会话分桶、不跨进程，
+切过去上下文就断了」；v43 起状态键是**会话 id**，于是 Web 切到飞书那条线，
+读到的就是它自己的 `_pending` / `_last_items` / Plan —— 跨端续聊成立，
+拒绝的理由随之消失。
+
+代价写明：两端同时活跃时是**最后说话的那一端赢**（每次写都是整行覆盖）。
+这与「换一块屏幕接着看」的真实用法一致；同时打字时另一端的下一句会再盖
+回去，不会互相删数据。
 
 ## 并发
 
@@ -66,16 +69,12 @@ def session_new(app: App, body: dict[str, Any]) -> dict[str, Any]:
 
 
 def session_use(app: App, conversation_id: str) -> dict[str, Any]:
-    """把这个位置指回某条已有会话。只接受本通道的会话（见模块说明）。"""
+    """把这个位置指回某条已有会话 —— **可以是任何通道的**（见模块说明）。"""
     log = _log(app)
     with app.lock:
         conv = log.by_id(conversation_id)
         if conv is None:
             raise FreeAgentError("没有这条会话")
-        if conv.channel != CHANNEL_WEB:
-            raise FreeAgentError(
-                f"这条会话来自「{conv.channel}」，只能在它的原通道里接着说"
-            )
         log.bind(CHANNEL_WEB, KEY, conv.id)
     _forget(app)
     return {"ok": True, "conversation": _payload(conv)}
@@ -119,11 +118,16 @@ def session_not_found() -> dict[str, Any]:
 
 
 def _forget(app: App) -> None:
-    """切过线就把 Web 那个 Repl 的指代清掉（与 `/session` 命令同一口径）。"""
+    """切过线就把 Web 那个 Repl 接上**新线**的状态（与 `/session` 命令同一口径）。
+
+    为什么是 `switch_conversation()` 而不是 `forget_references()`：后者在 v43
+    之前等于「清空」——切过去之后 Web 这一侧什么都记不住，而那正是「切回来
+    也接不上」的另一半。现在它先清本地指代、再从盘上读新线自己的状态。
+    """
     repl = getattr(app, "web_repl", None)
     if repl is None:
         return
     try:
-        repl.forget_references()
-    except Exception:  # noqa: BLE001 - 清不掉指代不该让写操作失败
+        repl.switch_conversation()
+    except Exception:  # noqa: BLE001 - 接不上状态不该让写操作失败
         pass

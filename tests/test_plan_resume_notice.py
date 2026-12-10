@@ -22,7 +22,7 @@ import io
 import pytest
 
 from freeagent.app import build_app
-from freeagent.cli.app import MODE_BUILD, MODE_PLAN, Repl
+from freeagent.cli.app import CHANNEL_WEB, MODE_BUILD, MODE_PLAN, Repl
 from freeagent.services.channel import ChannelService
 
 
@@ -135,9 +135,11 @@ def test_web_repl_surfaces_the_notice_on_the_next_message(svc):
     _service, app = svc
     from freeagent.web.commands import WEB_CHAT_ID, command_payload
 
-    # 先在盘上放一份 Plan 状态（模拟上一次 Web 会话攒的）
+    # 先在盘上放一份 Plan 状态（模拟上一次 Web 会话攒的）。
+    # v43 起 Plan 的键是**会话 id**，所以先把这个位置的绑定建出来。
     from freeagent.services.plan_state import PlanStore
-    PlanStore(app.conn).save(WEB_CHAT_ID, MODE_PLAN, ("Web 里攒的计划",))
+    conv = app.conversations.open(CHANNEL_WEB, WEB_CHAT_ID, title="Web")
+    PlanStore(app.conn).save(conv.id, MODE_PLAN, ("Web 里攒的计划",))
 
     app.web_repl = None  # 逼出「新建 -> restore_plan」那条路
     payload = command_payload(app, "/help")

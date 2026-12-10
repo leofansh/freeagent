@@ -181,4 +181,8 @@ class TestMigration:
         # v41（conversation_bindings + sent_roots，V1.241）：会话绑定可变、
         # 守卫「我们发过的根消息」；**去掉** v40 的唯一索引（一个键要能有多条
         # 历史会话，只有一条被绑定），并回填老会话的绑定（走 _DOMAIN_STEPS）。
-        assert SCHEMA_VERSION == 42
+        # v42（repl_state，V1.246）：一「句」的待答状态落盘（走 _DOMAIN_STEPS）。
+        # v43（V1.247）：repl_state / plan_sessions 的键从位置（chat_id）换成
+        # 会话 id（session_key）—— 状态属于「线」而不是「位置」；改列名**写不出
+        # 幂等 SQL**（SQLite 没有条件 DDL），故走新开的 _PY_STEPS 通道。
+        assert SCHEMA_VERSION == 43

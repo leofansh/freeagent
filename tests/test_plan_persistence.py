@@ -184,7 +184,7 @@ def test_corrupt_row_reads_as_absent(tmp_path):
     app = build_app(tmp_path / "a.db")
     try:
         app.conn.execute(
-            "INSERT INTO plan_sessions (chat_id, mode, lines, updated_at) "
+            "INSERT INTO plan_sessions (session_key, mode, lines, updated_at) "
             "VALUES ('chat_X', 'plan', '这不是 JSON', '2026-01-01T00:00:00')")
         app.conn.commit()
         assert PlanStore(app.conn).load("chat_X") is None

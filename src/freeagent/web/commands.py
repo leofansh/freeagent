@@ -26,12 +26,13 @@ from . import serialize_api
 
 __all__ = ["WEB_CHAT_ID", "command_payload", "is_planning"]
 
-#: Web 侧的「会话 id」。只用于 Plan 状态的落盘键（设计文档 11.8.1）。
+#: Web 侧的**位置键**（不是用户身份）。
 #:
-#: 为什么需要它：``Repl.restore_plan()`` 靠 ``channel_ctx.chat_id`` 找盘上的
-#: Plan。没有它，``/mode-build`` 在浏览器里就永远读不回上一轮攒的计划。
-#: 而它**不是**用户身份 —— Web 只监听回环、且有 CSRF 令牌（见
-#: :mod:`freeagent.web.session`），所以拿一个固定串当键是安全的。
+#: 它回答两件事：`/session` 一族在 Web 里改的是哪个位置的绑定；Plan 与待答
+#: 状态落盘时由它解析出会话 id（v43 起键是会话 id，见
+#: :mod:`freeagent.services.repl_state`）。
+#: 拿一个固定串当位置键是安全的 —— Web 只监听回环、且有 CSRF 令牌（见
+#: :mod:`freeagent.web.session`）。
 WEB_CHAT_ID = "web"
 
 
@@ -55,7 +56,9 @@ def _web_repl(app: App):
             app,
             out=io.StringIO(),
             channel_ctx=_ChannelCtx(
-                chat_id=WEB_CHAT_ID, sender_open_id="", channel=CHANNEL_WEB
+                chat_id=WEB_CHAT_ID, sender_open_id="", channel=CHANNEL_WEB,
+                # Web 只有一个位置，位置键就是它（V1.247 起与 chat_id 分字段）。
+                conversation_key=WEB_CHAT_ID,
             ),
         )
         # 建好就把上一轮攒的计划读回来 —— 浏览器关掉再开也算数。
