@@ -270,7 +270,7 @@ class TestSentRootHook:
     用例钉住「发卡函数真的会调它」，再用一条钉住「调不通不许把消息带崩」。
     """
 
-    def _sender(self, msg_id: str = "om_card_1"):
+    def _sender(self, msg_id: str = "om_card_1", *, chat_id: str = ""):
         from freeagent.feishu.config import FeishuConfig, SecretStr
         from freeagent.feishu.sender import FeishuSender
 
@@ -281,9 +281,11 @@ class TestSentRootHook:
                 return _json.dumps(
                     {"code": 0, "msg": "ok", "tenant_access_token": "t", "expire": 7200}
                 )
-            return _json.dumps(
-                {"code": 0, "msg": "ok", "data": {"message_id": msg_id}}
-            )
+            data = {"message_id": msg_id}
+            if chat_id:
+                # 真实响应里的 message 资源本来就带 chat_id（V1.250）。
+                data["chat_id"] = chat_id
+            return _json.dumps({"code": 0, "msg": "ok", "data": data})
 
         return FeishuSender(
             FeishuConfig(
@@ -333,6 +335,80 @@ class TestSentRootHook:
         )
         channel.remember_card_root("om_card_x", "")
         assert app.conversations.owner_of_root("om_card_x") is None
+
+    def test_open_id_card_registers_where_it_actually_landed(self) -> None:
+        """V1.250：发到 open_id 的卡也能登记 —— chat_id 从**响应**里取。
+
+        V1.245 当时写的是「拿不到 chat_id」，其实那是调用方视角：飞书的
+        发送响应 ``data`` 就是一个 message 资源，私聊也带 ``chat_id``。
+        不取它的代价是这类卡下面每次追问都要多打一次 ``message_sender``
+        反查「这条根是谁发的」。
+        """
+        seen: list[tuple[str, str]] = []
+        sender = self._sender("om_appr_1", chat_id="oc_dm_9")
+        sender.on_sent = lambda mid, chat: seen.append((mid, chat))
+
+        sender.send_approval_card(
+            open_id="ou_me", subject="跑个命令", detail="rm -rf /tmp/x",
+            credential="c1", ttl_seconds=60,
+        )
+        assert seen == [("om_appr_1", "oc_dm_9")], "私聊卡也得登记得上"
+
+    def test_response_chat_id_beats_the_one_we_passed(self) -> None:
+        """响应是「飞书说发到哪儿」，参数是「我们以为发到哪儿」—— 前者赢。
+
+        两者不等时的形状：一次发到 ``open_id``、参数里塞的是群会话。
+        按参数登记会把「在卡下回一句」接到别人的线上，且没有任何报错。
+        """
+        from freeagent.feishu.sender import send_menu_card
+
+        seen: list[tuple[str, str]] = []
+        sender = self._sender("om_card_7", chat_id="oc_real")
+        sender.on_sent = lambda mid, chat: seen.append((mid, chat))
+
+        send_menu_card(
+            sender, open_id="ou_me", subject="随便说", items=[("今天", "/today")],
+            chat_id="oc_guessed",
+        )
+        assert seen == [("om_card_7", "oc_real")]
+
+    def test_progress_card_to_open_id_registers_too(self) -> None:
+        """进度卡是整条委派最上面那张；发私聊那一路从前没登记。"""
+        from freeagent.feishu.config import FeishuConfig, SecretStr
+        from freeagent.feishu.sender import FeishuSender
+
+        def transport(url, payload, headers, timeout):
+            import json as _json
+
+            if "tenant_access_token" in url:
+                return _json.dumps(
+                    {"code": 0, "msg": "ok", "tenant_access_token": "t", "expire": 7200}
+                )
+            if "/cardkit/v1/cards" in url:
+                return _json.dumps({"code": 0, "msg": "ok", "data": {"card_id": "c_1"}})
+            return _json.dumps({
+                "code": 0, "msg": "ok",
+                "data": {"message_id": "om_prog_1", "chat_id": "oc_dm_9"},
+            })
+
+        sender = FeishuSender(
+            FeishuConfig(
+                app_id="cli_x",
+                app_secret=SecretStr("s", label="FEISHU_APP_SECRET"),
+                allowed_users=frozenset({"ou_me"}),
+                domain="feishu",
+                reminder_poll=60.0,
+            ),
+            transport=transport,
+        )
+        seen: list[tuple[str, str]] = []
+        sender.on_sent = lambda mid, chat: seen.append((mid, chat))
+
+        card = sender.send_progress_card(
+            open_id="ou_me", title="改一版", project="p", chat_id="",
+        )
+        assert card.message_id == "om_prog_1"
+        assert seen == [("om_prog_1", "oc_dm_9")]
 
     def test_bridge_wires_the_hook(self, app: App) -> None:
         """钩子必须真的挂上：挂在 ChannelService 上而没接到发送器，等于没做。"""

@@ -475,7 +475,7 @@ class FeishuSender:
                 f"发确认卡失败：code={body.get('code')} msg={body.get('msg')}"
                 f"（收件人={open_id!r} 形态={id_type}）"
             )
-        return str(((body.get("data") or {}).get("message_id")) or "")
+        return _note_sent(self, body)
 
     def send_tool_card(
         self,
@@ -540,7 +540,7 @@ class FeishuSender:
                 + (f"（锚点={reply_to!r}）" if reply_to
                    else f"（收件人={open_id!r} 形态={id_type}）")
             )
-        return str(((body.get("data") or {}).get("message_id")) or "")
+        return _note_sent(self, body)
 
     def send_question_card(
         self,
@@ -594,7 +594,7 @@ class FeishuSender:
                 f"发提问卡失败：code={body.get('code')} "
                 f"msg={body.get('msg')}{tail}"
             )
-        return str(((body.get("data") or {}).get("message_id")) or "")
+        return _note_sent(self, body)
 
     def settle_card(
         self, message_id: str, *, subject: str = "", verdict: str = "",
@@ -723,14 +723,14 @@ class FeishuSender:
         这样后续的流式更新才会作用在**同一条消息**上。
         """
         # 进度卡是整条委派最上面那张，用户在它下面回一句最常见 —— 登记
-        # 话题根（V1.245）。发到 open_id 的那一路不知道 chat，交给钩子忽略。
-        return self.note_sent(
-            self._post_card_message(chat_id, "chat_id", card_id), chat_id
-        )
+        # 话题根（V1.245）。V1.250 起 chat_id 从**响应**里取，发到 open_id
+        # 的那一路也登记得上（从前交给钩子忽略，每次追问都要多打一次接口
+        # 反查「这条根是谁发的」）。
+        return _note_sent(self, self._post_card_message(chat_id, "chat_id", card_id))
 
     def _send_card_to_user(self, id_type: str, open_id: str, card_id: str) -> str:
         """发私聊。Web 建的委派没有会话，退化走这里。"""
-        return self._post_card_message(open_id, id_type, card_id)
+        return _note_sent(self, self._post_card_message(open_id, id_type, card_id))
 
     def _card_delivery(
         self, *, open_id: str, content: dict[str, Any], reply_to: str,
@@ -804,7 +804,12 @@ class FeishuSender:
 
     def _post_card_message(
         self, receive_id: str, id_type: str, card_id: str,
-    ) -> str:
+    ) -> dict[str, Any]:
+        """把卡片实体发出去，返回**响应体**（V1.250）。
+
+        从前返回 ``message_id`` 字符串，于是调用方拿不到响应里的 ``chat_id``
+        —— 而「发到 open_id 的卡登记不上话题根」正是缺了它。
+        """
         raw = self._transport(
             f"{self.config.base_url}/open-apis/im/v1/messages"
             f"?receive_id_type={id_type}",
@@ -825,7 +830,7 @@ class FeishuSender:
                 f"发送进度卡片失败：code={body.get('code')} "
                 f"msg={body.get('msg')}（收件人={receive_id!r} 形态={id_type}）"
             )
-        return str(((body.get("data") or {}).get("message_id")) or "")
+        return body
 
     def update_progress_text(
         self,
@@ -1285,7 +1290,31 @@ def help_card(*, chat_id: str) -> dict[str, Any]:
     }
 
 
-def _note_sent(sender: Any, message_id: str, chat_id: str) -> str:
+def _sent_ids(body: dict[str, Any], fallback_chat: str = "") -> tuple[str, str]:
+    """从**发送响应**里取出 ``(message_id, chat_id)``（V1.250）。
+
+    ## 为什么要从响应里取 `chat_id`
+
+    V1.245 把 `_note_sent` 挂在发送器上之后，还有一类卡登记不上：发到
+    ``open_id`` 的那些（授权/提问/进度）。理由当时写的是「拿不到 chat_id」
+    —— 那是**调用方视角**的事实，而飞书的发送响应 ``data`` 就是一个完整的
+    **message 资源**，里面本来就带 ``chat_id``（私聊也有，``oc_`` 开头）。
+    于是「拿不到」其实是「没去拿」，代价是这类卡下面的追问每次都要走
+    `message_sender()` 反查（多一次接口，且查不动就保守归主线）。
+
+    **响应里的 `chat_id` 比参数更权威**：参数是「我们以为发到哪儿」，
+    响应是「飞书说是哪儿」。一次发到 ``open_id``、而参数里塞的是群会话
+    的调用，正是两者不等的那种情况 —— 这种时候登记错的根会让「在卡下
+    回一句」落到别人的线上。故 `fallback_chat` 只在响应没给时兜底。
+    """
+    data = body.get("data")
+    fields = data if isinstance(data, dict) else {}
+    message_id = str(fields.get("message_id") or "")
+    chat_id = str(fields.get("chat_id") or "") or fallback_chat
+    return message_id, chat_id
+
+
+def _note_sent(sender: Any, body: dict[str, Any], chat_id: str = "") -> str:
     """登记「这条消息是我们发的」，**原样返回 message_id**（V1.245）。
 
     为什么要容忍没有 `note_sent` 的 ``sender``：这些发卡函数的形参就是
@@ -1294,7 +1323,11 @@ def _note_sent(sender: Any, message_id: str, chat_id: str) -> str:
     —— 那会让 34 个替身各多两行，而一行都没测到东西。真实发送器
     （:class:`FeishuSender`）有这个方法，接线由桥接完成，
     `test_sent_root_hook` 那组用例钉住「真发卡函数真会登记」。
+
+    V1.250 起收的是**响应体**而不是 message_id：`chat_id` 从
+    :func:`_sent_ids` 里取，于是发到 ``open_id`` 的卡也登记得上。
     """
+    message_id, chat_id = _sent_ids(body, chat_id)
     note = getattr(sender, "note_sent", None)
     if note is None:
         return message_id
@@ -1328,7 +1361,7 @@ def send_help_card(sender: Any, *, open_id: str, chat_id: str) -> str:
             f"发帮助卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 def view_choice_card(
@@ -1413,7 +1446,7 @@ def send_view_choice_card(
             f"发选项卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 #: 菜单按钮的回传动作名。
@@ -1510,7 +1543,7 @@ def send_plan_confirm_card(
             f"发确认卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 #: 卡片按钮回传的**命令名**（设计文档 11.9.8「卡片按钮 → 合成命令」）。
@@ -1642,7 +1675,7 @@ def send_task_action_card(
             f"发事务动作卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 def pairing_card(code: str, *, ttl_seconds: int) -> dict[str, Any]:
@@ -1703,7 +1736,7 @@ def send_pairing_card(
             f"发配对卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return str(((body.get("data") or {}).get("message_id")) or "")
+    return _note_sent(sender, body)
 
 
 #: 与 :data:`VIEW_CHOICE_ACTION` **同族**：都是「点了就执行，不落库、
@@ -1807,7 +1840,7 @@ def send_menu_card(
             f"发菜单卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 def suggestion_card(
@@ -1889,7 +1922,7 @@ def send_suggestion_card(
             f"发建议卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 #: 选择类动作。与 :data:`MENU_ACTION` 同族（无状态、点了就执行），
@@ -2058,7 +2091,7 @@ def send_select_card(
             f"发选择卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 #: 委派简报确认卡的点击。与 :data:`SELECT_ACTION` **同族**（无状态、点了就执行），
@@ -2222,7 +2255,7 @@ def send_brief_prompt_card(
             f"发简报提示卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 def send_brief_confirm_card(
@@ -2251,7 +2284,7 @@ def send_brief_confirm_card(
             f"发简报确认卡失败：code={body.get('code')} msg={body.get('msg')}"
             f"（收件人={open_id!r} 形态={id_type}）"
         )
-    return _note_sent(sender, str(((body.get("data") or {}).get("message_id")) or ""), chat_id)
+    return _note_sent(sender, body, chat_id)
 
 
 def _decided_card(subject: str, line: str, *, granted: bool) -> dict[str, Any]:
