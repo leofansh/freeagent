@@ -145,5 +145,44 @@ function actionsFor(c) {
     }
   };
   bar.appendChild(ren);
+  // 删除（V1.249）：唯一撤不回来的动作，所以给的是两段 —— 先问「会删掉什么」，
+  // 人也看过那句「一共 N 句」再按确定。后端第二段才真删。
+  bar.appendChild(purgeBtn(c, base));
   return bar;
+}
+
+function purgeBtn(c, base) {
+  const b = el("button", "btn ghost danger", "删除");
+  b.onclick = async () => {
+    b.disabled = true;
+    let p;
+    try {
+      p = await api(base + "/purge", postJson({ confirm: false }));
+    } catch (e) {
+      // 「还接着一个位置」也走这里：回执本身带着下一步，原样说出来就够了。
+      toast("删不了：" + e.message);
+      b.disabled = false;
+      return;
+    }
+    const w = p.will_delete || {};
+    if (!confirm("删掉「" + (w.title || "未命名") + "」？\n这条一共 " +
+        w.turns + " 句，删了找不回来。")) {
+      b.disabled = false;
+      return;
+    }
+    try {
+      await api(base + "/purge", postJson({ confirm: true }));
+      toast("已删除（" + w.turns + " 句）");
+      await renderSessions($("#root"));
+    } catch (e) {
+      toast("删除失败：" + e.message);
+      b.disabled = false;
+    }
+  };
+  return b;
+}
+
+function postJson(body) {
+  return { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body) };
 }"""

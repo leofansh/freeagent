@@ -335,3 +335,49 @@ class ConversationLog:
             (conversation_id,),
         )
         self._conn.commit()
+
+    # -- 删除（V1.249 / 〇.10.13）-------------------------------------------- #
+    def bound_locations(self, conversation_id: str) -> tuple[tuple[str, str], ...]:
+        """哪些位置正指着这条线。删除前的闸门要它（绑定删了就没法撤销）。"""
+        rows = self._conn.execute(
+            "SELECT channel, external_key FROM conversation_bindings"
+            " WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchall()
+        return tuple((row[0], row[1]) for row in rows)
+
+    def purge_preview(self, conversation_id: str) -> tuple[int, int]:
+        """会删掉什么：``(几句流水, 几条根消息登记)``。
+
+        先说清楚再动手 —— 删除是本仓唯一撤不回来的动作（〇.9.3），
+        而「删掉 37 句」与「删掉一条空会话」在按钮上长得一模一样。
+        """
+        roots = self._conn.execute(
+            "SELECT COUNT(*) FROM sent_roots WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        return self.turn_count(conversation_id), int(roots[0]) if roots else 0
+
+    def purge(self, conversation_id: str) -> int:
+        """**真删**这条线，返回删掉几句。不可撤销 —— 调用方负责先预览、再确认。
+
+        删的是「这条线的一切」：
+
+        * `conversation_turns` / `conversation_bindings` / `sent_roots` 三张表
+          都声明了 ``ON DELETE CASCADE``（v40 / v41），随主行一起走；
+        * `repl_state` / `plan_sessions` **没有**外键（它们的键是会话 id 字符串），
+          所以显式删 —— 不删会留下永远匹配不到的孤儿行，而「孤儿行」这种账
+          本仓在状态文件上吃过亏。
+
+        **调用方必须先确认没有位置指着它**（:meth:`bound_locations`）。这里不
+        用「顺手把绑定删掉」来兜底：绑定是「这个位置接着哪条线」，删绑定等于
+        悄悄改了一个身份；而删除不可撤销，那一步必须由人显式做（先切走）。
+        """
+        turns, _roots = self.purge_preview(conversation_id)
+        self._conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+        self._conn.execute("DELETE FROM repl_state WHERE session_key = ?", (conversation_id,))
+        self._conn.execute(
+            "DELETE FROM plan_sessions WHERE session_key = ?", (conversation_id,)
+        )
+        self._conn.commit()
+        return turns

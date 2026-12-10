@@ -546,3 +546,69 @@ class TestArchiveOnWeb:
         bound = app.conversations.by_key(CHANNEL_WEB, "web")
         assert bound.id != conv.id, "位置不能继续指着一条看不见的线"
         assert app.conversations.by_id(conv.id).archived_at
+
+
+class TestPurge:
+    """删除（V1.249 / 〇.10.13）：唯一撤不回来的那一个。
+
+    三条钉：**必须先看后果**（不带 confirm 一句都不删）、**有位置指着就不删**
+    （删绑定等于悄悄改身份，那一步得人来做）、**删得干净**（流水/根登记/状态
+    行都不留孤儿）。
+    """
+
+    def _line(self, app: App, title: str = "要删的那条") -> str:
+        """造一条「不在任何位置上」的线：先绑 web 再 reopen 走。"""
+        log = app.conversations
+        conv = log.open(CHANNEL_WEB, "web", title=title)
+        log.append(conv.id, "user", "第一句")
+        log.append(conv.id, "bot", "第二句")
+        log.reopen(CHANNEL_WEB, "web", title="新的那条")
+        return conv.id
+
+    def test_without_confirm_nothing_is_deleted(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+
+        cid = self._line(app)
+        out = w.session_purge(app, cid, {})
+        assert out["ok"] is False and out["need"] == "confirm"
+        assert out["will_delete"]["turns"] == 2, "先得说清会删掉几句"
+        assert app.conversations.by_id(cid) is not None, "没确认就不许动"
+
+    def test_with_confirm_it_is_really_gone(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+
+        cid = self._line(app)
+        out = w.session_purge(app, cid, {"confirm": True})
+        assert out["ok"] is True and out["deleted"]["turns"] == 2
+        assert app.conversations.by_id(cid) is None
+        left = app.conn.execute(
+            "SELECT COUNT(*) FROM conversation_turns WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()[0]
+        assert left == 0, "流水要跟着走（ON DELETE CASCADE）"
+
+    def test_a_bound_line_is_refused_and_says_what_to_do(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+
+        conv = app.conversations.open(CHANNEL_WEB, "web", title="正指着的")
+        with pytest.raises(Exception) as err:
+            w.session_purge(app, conv.id, {"confirm": True})
+        assert "先切到别的会话" in str(err.value)
+        assert app.conversations.by_id(conv.id) is not None, "拒绝就必须一句不删"
+
+    def test_state_rows_for_that_line_go_too(self, app: App) -> None:
+        """`repl_state` / `plan_sessions` 没有外键，不显式删就留孤儿行。"""
+        from freeagent.web import endpoints_sessions_write as w
+
+        cid = self._line(app)
+        app.conn.execute(
+            "INSERT INTO repl_state (session_key, pending_text, pending_kind,"
+            " last_items, updated_at) VALUES (?, '', '', '[]', '2026-01-01T00:00:00')",
+            (cid,),
+        )
+        app.conn.commit()
+        w.session_purge(app, cid, {"confirm": True})
+        left = app.conn.execute(
+            "SELECT COUNT(*) FROM repl_state WHERE session_key = ?", (cid,)
+        ).fetchone()[0]
+        assert left == 0

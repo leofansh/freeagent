@@ -37,7 +37,7 @@ from .commands import WEB_CHAT_ID
 
 __all__ = [
     "session_new", "session_rename", "session_use", "session_archive",
-    "session_not_found",
+    "session_purge", "session_not_found",
 ]
 
 #: 与 `commands.WEB_CHAT_ID` 同值：Web 只有一个位置，键就是它。
@@ -131,6 +131,47 @@ def session_rename(app: App, conversation_id: str, body: dict[str, Any]) -> dict
     return {"ok": True, "conversation": _payload(conv)}
 
 
+def session_purge(app: App, conversation_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """**真删**一条会话（V1.249）。两步走：先看后果，再确认。
+
+    * ``{"confirm": false}``（默认）→ 不删，回「会删掉什么」；
+    * ``{"confirm": true}`` → 真删。
+
+    两道闸门都是硬的：
+
+    1. **有位置指着它就不删**。绑定是「这个位置接着哪条线」，删绑定等于悄悄
+       改了一个身份；删除不可撤销，那一步得由人先显式切走（`use` 别的线或
+       `new`）。回执把通道与位置说出来，用户才知道该去哪儿切。
+    2. **必须带 confirm**。与 `/task-del <id> confirm` 同款：先看后果是安全的
+       一半，而「一条 37 句的线」与「一条空会话」在按钮上长得一模一样。
+    """
+    log = _log(app)
+    with app.lock:
+        conv = log.by_id(conversation_id)
+        if conv is None:
+            raise FreeAgentError("没有这条会话")
+        turns, roots = log.purge_preview(conv.id)
+        where = log.bound_locations(conv.id)
+        preview = {
+            "id": conv.id,
+            "title": conv.title,
+            "channel": conv.channel,
+            "turns": turns,
+            "roots": roots,
+            "locations": [{"channel": c, "key": k} for c, k in where],
+        }
+        if where:
+            raise FreeAgentError(
+                "这条会话还接着一个位置，删了就没法撤销。"
+                "先切到别的会话（或开一条新线）再来删。"
+            )
+        if not bool(body.get("confirm")):
+            return {"ok": False, "need": "confirm", "will_delete": preview}
+        deleted_turns = log.purge(conv.id)
+    _forget(app)
+    return {"ok": True, "deleted": {**preview, "turns": deleted_turns}}
+
+
 def route(
     app: App, parts: list[str], read_body: Any
 ) -> tuple[int, dict[str, Any]] | None:
@@ -142,13 +183,15 @@ def route(
     if parts == ["api", "sessions", "new"]:
         return HTTPStatus.CREATED, session_new(app, read_body())
     if (len(parts) == 4 and parts[:2] == ["api", "sessions"]
-            and parts[3] in ("use", "rename", "archive", "unarchive")):
+            and parts[3] in ("use", "rename", "archive", "unarchive", "purge")):
         if parts[3] == "use":
             return HTTPStatus.OK, session_use(app, parts[2])
         if parts[3] == "archive":
             return HTTPStatus.OK, session_archive(app, parts[2])
         if parts[3] == "unarchive":
             return HTTPStatus.OK, session_archive(app, parts[2], undo=True)
+        if parts[3] == "purge":
+            return HTTPStatus.OK, session_purge(app, parts[2], read_body())
         return HTTPStatus.OK, session_rename(app, parts[2], read_body())
     return None
 
