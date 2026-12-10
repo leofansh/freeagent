@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 
 import pytest
@@ -36,12 +37,12 @@ from freeagent.cli.app import (
 from freeagent.services.channel import ChannelService
 
 
-def _repl(app: App, chat_id: str = "oc_main") -> Repl:
+def _repl(app: App, chat_id: str = "oc_main", *, channel: str = CHANNEL_FEISHU) -> Repl:
     return Repl(
         app,
         out=io.StringIO(),
         channel_ctx=_ChannelCtx(
-            chat_id=chat_id, sender_open_id="ou_alice", channel=CHANNEL_FEISHU
+            chat_id=chat_id, sender_open_id="ou_alice", channel=channel
         ),
     )
 
@@ -138,6 +139,116 @@ class TestUse:
         _run(repl, "/session new 乙")
         out = _run(repl, "/session 2")
         assert "甲" in out and "用法" not in out
+
+
+class TestIdPrefix:
+    """卡片按钮带**会话 id**，不带序号（V1.251）。
+
+    为什么不能带序号：卡片发出去到用户点下来之间，列表可能已经变了（新来
+    一句话就把顺序顶掉）。序号是「那一刻那一屏的第几条」，跨消息用会指到
+    别人那条线上，而且**不报错** —— 用户只会觉得「怎么答得不对」。
+    """
+
+    def test_the_whole_id_switches_the_position(self, app: App) -> None:
+        log = app.conversations
+        repl = _repl(app)
+        _run(repl, "/session new 甲")
+        first = log.by_key(CHANNEL_FEISHU, "oc_main")
+        _run(repl, "/session new 乙")
+
+        out = _run(repl, f"/session {first.id}")
+        assert "甲" in out
+        assert log.by_key(CHANNEL_FEISHU, "oc_main").id == first.id
+
+    def test_use_with_a_prefix_goes_the_same_way(self, app: App) -> None:
+        """`/session use <前缀>` 与 `/session <前缀>` 是同一件事。"""
+        log = app.conversations
+        repl = _repl(app)
+        _run(repl, "/session new 甲")
+        first = log.by_key(CHANNEL_FEISHU, "oc_main")
+        _run(repl, "/session new 乙")
+
+        out = _run(repl, f"/session use {first.id[:6]}")
+        assert "甲" in out
+        assert log.by_key(CHANNEL_FEISHU, "oc_main").id == first.id
+
+    def test_unknown_prefix_says_so_and_leaves_the_position_alone(
+        self, app: App
+    ) -> None:
+        log = app.conversations
+        repl = _repl(app)
+        _run(repl, "/session new 甲")
+        before = log.by_key(CHANNEL_FEISHU, "oc_main")
+
+        out = _run(repl, "/session deadbeef")
+        assert "没有 id 以 deadbeef 开头" in out
+        assert log.by_key(CHANNEL_FEISHU, "oc_main").id == before.id
+
+    def test_an_ambiguous_prefix_is_refused_rather_than_guessed(
+        self, app: App, monkeypatch
+    ) -> None:
+        """撞上多条时**不猜**：猜错是把人扔到另一条线上，只能说「再给几位」。"""
+        log = app.conversations
+        repl = _repl(app)
+        _run(repl, "/session new 甲")
+        real = log.list_recent
+        base = real(limit=1)[0]
+        twins = (
+            dataclasses.replace(base, id="abcd1111-0000-0000-0000-000000000001"),
+            dataclasses.replace(base, id="abcd2222-0000-0000-0000-000000000002"),
+        )
+        monkeypatch.setattr(log, "list_recent", lambda **_: twins)
+
+        out = _run(repl, "/session abcd")
+        assert "2 条" in out and "再给几位" in out
+
+
+class TestDrawerCard:
+    """飞书里 `/session` 是一张**能点的卡**，不是一屏命令教学（V1.251）。
+
+    V1.231/235 同一条判据：已经能点的东西再印一遍「用法：…」，就是把交互
+    写成拼写课。终端没有卡片，那里照旧打印 —— 所以这两条要成对钉住，
+    否则「顺手删掉那行」会把终端也改哑。
+    """
+
+    def test_push_channel_offers_buttons_and_no_usage_line(self, app: App) -> None:
+        log = app.conversations
+        repl = _repl(app)
+        _run(repl, "/session new 修报价单")
+
+        out = _run(repl, "/session")
+        conv = log.by_key(CHANNEL_FEISHU, "oc_main")
+        assert "用法" not in out
+        assert repl._last_suggestions_note.startswith("会话")
+        assert len(repl._last_suggestions) == 1
+        label, cmd, cid = repl._last_suggestions[0]
+        assert label.startswith("1. ") and "修报价单" in label
+        assert cmd == "/session", "合成的是 `/session <id>`"
+        assert cid == conv.id, "按钮必须带 id —— 序号跨消息会指到别人那条"
+
+    def test_the_button_marks_the_current_line(self, app: App) -> None:
+        repl = _repl(app)
+        _run(repl, "/session new 甲")
+        _run(repl, "/session new 乙")
+        _run(repl, "/session")
+        labels = [label for label, _cmd, _cid in repl._last_suggestions]
+        assert "（现在）" in labels[0], "标在最新那条（也就是当前这条）上"
+
+    def test_at_most_five_buttons_even_with_many_lines(self, app: App) -> None:
+        """一屏八个按钮谁都不看 —— 正文仍列满，卡片只挂最近五条。"""
+        repl = _repl(app)
+        for i in range(7):
+            _run(repl, f"/session new 第{i}条")
+        out = _run(repl, "/session")
+        assert len(repl._last_suggestions) == 5
+        assert out.count("第"), "正文不该跟着一起缩水"
+
+    def test_terminal_still_prints_the_usage_line(self, app: App) -> None:
+        repl = _repl(app, chat_id="terminal:local", channel=CHANNEL_TERMINAL)
+        _run(repl, "/session new 甲")
+        out = _run(repl, "/session")
+        assert "用法" in out
+        assert repl._last_suggestions == (), "终端没有卡片，挂了也没人看得见"
 
 
 class TestRename:

@@ -97,7 +97,7 @@ _USAGE: dict[str, str] = {
     "/session": "/session    最近 8 条会话（新→旧，标出「现在」这条）\n"
     "           /session list all  连已归档的一起看（归档行带收起来的时间）\n"
     "           /session new [标题] 开一条新线（旧线不删，切得回去）\n"
-    "           /session use <序号> 切回第几条（序号取自上一屏）\n"
+    "           /session use <序号> 切回第几条（序号取自上一屏；也可给 id 前几位）\n"
     "           /session rename <标题> 给当前这条改名\n"
     "           /session archive <序号> 收起来（流水一句不删，可 unarchive 放回）\n"
     "           /session unarchive <序号> 放回列表",
@@ -399,6 +399,26 @@ PUSH_CHANNELS = frozenset({CHANNEL_FEISHU})
 #: 而序号也只有一位数 —— 「/session use 11」在飞书里是没有意义的输入。
 SESSION_LIST = 8
 
+#: 会话抽屉卡上最多挂几枚按钮（V1.251）。
+#:
+#: 正文仍然列满 :data:`SESSION_LIST` 条 —— 卡片只是「最近五条一键直达」，
+#: 不是列表本身。五枚的理由与上面同一条：手机上再多就得滚动去找，
+#: 而滚动找一排按钮不如直接看正文。
+SESSION_CARD_ITEMS = 5
+
+#: 会话 id 前缀的形状（v40 起是 uuid4：十六进制 + 连字符）。
+#: 卡片按钮带的是「完整 id」，手敲的可以只给前几位，所以这里只判形状、
+#: 不判长度 —— 长度门槛（≥4）在 :meth:`Repl._cmd_session` 里，那里才知道
+#: 全库有多少条会话、4 位会不会撞。
+_SESSION_ID_RE = re.compile(r"^[0-9a-f][0-9a-f-]{3,}$")
+
+#: `/session` 的子命令名。**必须是全集**：判断「这个词是 id 还是子命令」
+#: 靠它，漏一个就会把那条子命令当成 id 前缀吞掉（且不报错）。
+_SESSION_SUBS = frozenset({
+    "list", "ls", "new", "n", "use", "switch", "resume",
+    "rename", "title", "archive", "hide", "unarchive", "restore",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class _ChannelCtx:
@@ -511,6 +531,9 @@ class Repl:
         #: 与 ``_last_task_action`` 同归属 —— 属于「那一条回复」的卡，
         #: channel 每条消息清空（见 services/channel.py 的重置点）。
         self._last_suggestions: tuple[tuple[str, str, str], ...] = ()
+        #: 建议卡的抬头（V1.251）。空串 = 由通道用默认那句「下一步…」；
+        #: 会话抽屉会把它换成「会话」。**只是措辞**，不改任何行为。
+        self._last_suggestions_note: str = ""
         #: 本轮刚刚**切换了会话**（``/session new`` / ``/session use``）。
         #:
         #: 由通道层读一次并回收这个桶里的 Repl（见 `ChannelService._run`）：
@@ -589,6 +612,9 @@ class Repl:
         self._last_choices = ()
         self._last_task_action = None
         self._last_suggestions = ()
+        # 建议卡的抬头随场景变（V1.251）：记完事务是「下一步」，会话抽屉是
+        # 「会话」。写死一句「下一步」放在会话列表上会变成一句谎话。
+        self._last_suggestions_note = ""
         if line in ("/quit", "/exit", "/q"):
             self._say("再见。")
             return False
@@ -2942,6 +2968,29 @@ class Repl:
         """按上一次 `list` 打印的那一屏取行 —— 序号因此永远对得上。"""
         return self._session_rows(log, include_archived=self._session_scope == "all")
 
+    def _is_push_channel(self) -> bool:
+        """这一轮是不是从**推送通道**（飞书）来的 —— 能不能挂按钮卡。"""
+        ctx = self.channel_ctx
+        return ctx is not None and ctx.channel in PUSH_CHANNELS
+
+    def _session_buttons(self, rows, cur) -> tuple[tuple[str, str, str], ...]:
+        """把这一屏会话折成按钮：``(文案, 命令, 会话id)``（V1.251）。
+
+        按钮带的是**会话 id**（不是序号）—— 卡片发出去到用户点下来之间，
+        列表可能已经变了（新来一句话就把顺序顶掉）。序号是「那一刻那一屏的
+        第几条」，只对当场看着的人成立；id 什么时候点都对得上。
+
+        只挂前 :data:`SESSION_CARD_ITEMS` 条：一屏八个按钮谁都不看，
+        而剩下的仍在上面的正文里，用 ``/session use <序号>`` 够得着。
+        """
+        out = []
+        for i, conv in enumerate(rows[:SESSION_CARD_ITEMS], 1):
+            title = (conv.title or "(未命名)")[:20]
+            mark = "（现在）" if cur is not None and conv.id == cur.id else ""
+            cmd = "/session"
+            out.append((f"{i}. {title}{mark}", cmd, conv.id))
+        return tuple(out)
+
     def _cmd_session(self, args: list[str]) -> None:
         """会话：看、开新的、切回去、改名（§〇.10.6）。
 
@@ -2960,6 +3009,12 @@ class Repl:
         # `/session 3` 与 `/session use 3` 同义：人看着一屏编号，手就会直接敲数字。
         # 少一层「用法」提示，代价是完全没有的 —— 数字不可能是一个子命令名。
         if sub.isdigit():
+            args = ["use", sub]
+            sub = "use"
+        elif _SESSION_ID_RE.match(sub) and sub not in _SESSION_SUBS:
+            # `/session <会话id前缀>`：会话抽屉卡上的按钮就走这条（V1.251）。
+            # 只认十六进制与连字符，且**先排掉所有子命令名** —— 否则哪天
+            # 加一个叫 `deadline` 的子命令，它会被这里当成 id 吞掉。
             args = ["use", sub]
             sub = "use"
 
@@ -2983,7 +3038,14 @@ class Repl:
                 )
             if not rows:
                 out.append("  （还没有会话，说一句话就有第一条）")
-            if scope == "all":
+            # 推送通道（飞书）**不印命令**（V1.251）：这一屏下面会跟一张
+            # 按钮卡，每行一枚「切到这条」。把「用法：/session use <序号>」
+            # 再印一遍，就是把已经能点的东西写成拼写课（V1.231/235 同一条）。
+            # 终端没有卡片，命令提示在那里仍是唯一的选择，照旧打印。
+            if self._is_push_channel():
+                self._last_suggestions = self._session_buttons(rows, cur)
+                self._last_suggestions_note = "会话（点一条切过去）："
+            elif scope == "all":
                 out.append(
                     "用法：/session unarchive <序号> 恢复 · /session list 回到默认屏"
                 )
@@ -3011,18 +3073,47 @@ class Repl:
             return
 
         if sub in ("use", "switch", "resume"):
-            if len(args) < 2 or not args[1].isdigit():
+            if len(args) < 2:
                 self._usage("/session use <序号>")
                 return
-            rows = self._scope_rows(log)
-            idx = int(args[1])
-            if idx < 1 or idx > len(rows):
-                self._say(
-                    f"没有第 {idx} 条（现在这一屏一共 {len(rows)} 条）。"
-                    "/session list 看一遍再敲。"
-                )
-                return
-            conv = rows[idx - 1]
+            target = args[1].strip()
+            if target.isdigit():
+                rows = self._scope_rows(log)
+                idx = int(target)
+                if idx < 1 or idx > len(rows):
+                    self._say(
+                        f"没有第 {idx} 条（现在这一屏一共 {len(rows)} 条）。"
+                        "/session list 看一遍再敲。"
+                    )
+                    return
+                conv = rows[idx - 1]
+            else:
+                # 看着不像 id 前缀（太短 / 不是十六进制）→ 仍是用法提示。
+                # 「甲」这类输入给一句「没有 id 以 甲 开头的会话」会把人引到
+                # 一个不存在的方向上 —— 他其实是想敲序号。
+                if len(target) < 4 or _SESSION_ID_RE.match(target) is None:
+                    self._usage("/session use <序号>")
+                    return
+                # 会话 id 前缀（V1.251）。卡片按钮带的是 id 而不是序号 ——
+                # 卡片发出去到点下来之间列表可能已经变了，序号会指到别人
+                # 那条线上，而且**不报错**（V1.243 那条「序号必须是同一份
+                # 计算」在跨消息场景下的必然延伸）。
+                hits = [
+                    c for c in log.list_recent(limit=200, include_archived=True)
+                    if c.id.startswith(target)
+                ]
+                if not hits:
+                    self._say(f"没有 id 以 {target} 开头的会话。/session 看一遍。")
+                    return
+                if len(hits) > 1:
+                    # 前缀撞上了多条：**不猜**。猜错就是把用户扔到另一条线上，
+                    # 而下一句会答非所问 —— 那种错只能靠「它怎么怪怪的」察觉。
+                    self._say(
+                        f"以 {target} 开头的会话有 {len(hits)} 条，"
+                        "再给几位。/session 看一遍全 id。"
+                    )
+                    return
+                conv = hits[0]
             if conv.archived_at:
                 # 能切过去，但要先说一句：否则用户切到一条归档线之后
                 # /session list 里找不到它，会以为「切失败了」。

@@ -202,6 +202,14 @@ class ChannelReply:
     #: 同时装两种契约。
     suggestions: tuple[tuple[str, str, str], ...] = ()
 
+    #: 建议卡的**抬头**（V1.251）。空串 = 由桥接用默认那句。
+    #:
+    #: 抬头必须跟着场景走：记完事务那一屏是「下一步」，会话抽屉那一屏
+    #: 是「会话」—— 写死一句放在另一边，卡面就在说一句与它做的事无关的话。
+    #: 只是措辞、不改任何行为，所以另起一个字段，而不是把元组撑成四元组
+    #: （那会把一批测试替身的形状一起改掉）。
+    suggestions_note: str = ""
+
 
 @dataclass(frozen=True, slots=True)
 class ReminderBatch:
@@ -306,6 +314,8 @@ class ChannelService:
         #: 情境建议按钮（V1.235）。与 ``_last_choices`` 同归属 —— 属于
         #: 「那一条回复」的卡，每条消息清空（见下方重置点）。
         self._last_suggestions: tuple[tuple[str, str, str], ...] = ()
+        #: 建议卡的抬头（V1.251）。空 = 桥接用默认那句「下一步…」。
+        self._last_suggestions_note: str = ""
 
     # -- 白名单 ------------------------------------------------------------- #
     def is_allowed(self, sender_ids: str | Iterable[str]) -> bool:
@@ -489,6 +499,7 @@ class ChannelService:
             plan_confirm=self._last_plan_confirm,
             task_action=self._last_task_action,
             suggestions=self._last_suggestions,
+            suggestions_note=self._last_suggestions_note,
         )
 
     def _note(self, conversation_key: str, said: str, reply: str) -> None:
@@ -581,6 +592,9 @@ class ChannelService:
         # 回复」附带的下一步加工按钮 —— 粘住的后果是「下一句无关的话
         # 也长出『拆步骤』按钮」，而那个 id 早已不属于当前话题。
         repl._last_suggestions = ()
+        # 抬头跟着一起清（V1.251）：留着上一轮的抬头，下一轮的卡会用
+        # 「会话」去描述一组「拆步骤」按钮。
+        repl._last_suggestions_note = ""
         # ⚠️ **刻意不重置** ``_last_plan_confirm``（与 ``_last_choices`` 相反）。
         #
         # 我第一版把它和 ``_last_choices`` 一样每条消息清掉，**结果是确认永远
@@ -639,6 +653,10 @@ class ChannelService:
         # AttributeError 把整条消息带崩。
         self._last_suggestions = tuple(
             getattr(repl, "_last_suggestions", ()) or ()
+        )
+        # 抬头同一条兜底：缺属性 = 用默认那句（V1.251）。
+        self._last_suggestions_note = str(
+            getattr(repl, "_last_suggestions_note", "") or ""
         )
         return buffer.getvalue().strip()
 

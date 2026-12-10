@@ -148,6 +148,11 @@ _CARD_COMMAND_ALLOWLIST: frozenset[str] = frozenset({
     # /steps、/draft 都带对象 id（按钮载荷里必有），/pending 无参列出
     # 待处理清单 —— 只读，不带对象。
     "/steps", "/draft", "/pending",
+    # 会话抽屉（V1.251）：``/session <会话id>`` = 切到那条线。载荷里的 id
+    # 是我们自己发卡时写进去的，而这条路**只改「这个位置指着哪条会话」**，
+    # 撤得回（再点一次就回来），不碰事务、不碰组织结构、不触发本地执行。
+    # 与 /done /pause 同一条「可逆才放进白名单」的判据。
+    "/session",
 })
 
 #: 允许**不带对象 id** 的命令。载荷校验用：其余白名单命令的 id 缺失
@@ -614,13 +619,23 @@ class FeishuBridge:
         标题直接告诉对方「直接用说话的就好」，卡片退到「也可以点这里」。
         历史上这里叫「要做什么？」，把选择压到用户身上 —— 而用户明明
         已经用一句话说清了要做什么，只是那句话被关键词误吞了（V1.228）。
+
+        V1.251：**有上一条线时，第一项是「接着上次说」**。豆包让人上瘾的
+        是「打开就有延续感」，而这里原来每次都是从零开始的一张菜单 ——
+        用户要切回去得先想起 ``/session``。这一项只在**已经有第二条线**
+        时出现：只有一条线时它指向的就是脚下这条，「接着」这个词在那里
+        是假的。
         """
         try:
+            items = _menu_entries()
+            resume = self._resume_entry(msg)
+            if resume is not None:
+                items.insert(0, resume)
             send_menu_card(
                 self.sender,
                 open_id=msg.sender_open_id,
                 subject="你想做什么，直接说就行",
-                items=_menu_entries(),
+                items=items,
                 note="一句话说给我听就好；下面这些只是常用入口，不点也没关系。",
                 chat_id=msg.chat_id,
             )
@@ -630,6 +645,36 @@ class FeishuBridge:
             log.info("【菜单】已发入口卡：chat=%s", msg.chat_id)
         except Exception:
             log.warning("【菜单】发入口卡失败", exc_info=True)
+
+    def _resume_entry(self, msg) -> tuple[str, str] | None:
+        """入口卡第一项：「接着「<上一条>」说」；没有第二条线时 ``None``。
+
+        判据只有两条：**读得到库**、**这条 chat 之外还有一条没归档的线**。
+        刻意不按通道筛（V1.247：会话是对象），也不猜「哪条更重要」——
+        取最近更新的那条，因为那是用户最后一次说话的地方。
+
+        读不到就返回 ``None``（这张菜单照常发出，只是少一项）——
+        入口卡是门面，**不能因为一次读数失败就整张不发**。
+        """
+        log_ = getattr(getattr(self, "channel", None), "app", None)
+        if log_ is None:
+            return None
+        log_ = getattr(log_, "conversations", None)
+        try:
+            root = (getattr(msg, "root_id", "") or "").strip()
+            key = self.channel.conversation_key(msg.chat_id, root)
+            cur = log_.by_key(self.channel.channel, key)
+            rows = [
+                c for c in log_.list_recent(limit=6)
+                if not c.archived_at and (cur is None or c.id != cur.id)
+            ]
+        except Exception:  # noqa: BLE001 - 门面不为读数失败陪葬
+            log.debug("【菜单】读会话失败，入口卡少一项", exc_info=True)
+            return None
+        if not rows:
+            return None
+        title = (rows[0].title or "未命名")[:12]
+        return (f"接着「{title}」说", "sessions")
 
     @classmethod
     def _menu_kind(cls, text: str) -> str | None:
@@ -1606,7 +1651,11 @@ class FeishuBridge:
                 send_suggestion_card(
                     self.sender,
                     open_id=msg.sender_open_id,
-                    note="下一步（点一下就行，也可以直接说）：",
+                    # 抬头由 Repl 给（V1.251）：会话抽屉那一屏要说「会话」，
+                    # 不能沿用「下一步」—— 卡面说一句与它做的事无关的话，
+                    # 比不说更费解。空串时退回原来那句（行为不变）。
+                    note=reply.suggestions_note
+                    or "下一步（点一下就行，也可以直接说）：",
                     items=reply.suggestions,
                     chat_id=msg.chat_id,
                 )
@@ -3351,6 +3400,12 @@ def _menu_dispatch(choice: str) -> dict[str, Any]:
         # 12.1.3 明确不做「角色少就发文本」的自适应——那会让「点角色」这个
         # 能力随数据量时有时无，而那次突变不会被任何测试撞到。
         return {"roles": True}
+    if choice == "sessions":
+        # 「接着上次那条」（V1.251）：不再给命令，而是把 `/session` 那一屏
+        # 送进只读视图 —— 正文列会话、下面跟一张按钮卡（Repl 在推送通道
+        # 上会给每一行挂一枚「切到这条」）。于是「切回去」从「要背一个
+        # 子命令」变成「看一眼、点一下」。
+        return {"view": "/session"}
     if choice == "intake_start":
         # 一句话起手：与按钮路径同一真源（12.1.3）。具体的 arm + 提示由
         # 两条路各自做（都要发消息、都依赖通道），但「这个 choice 是起手」
@@ -4063,6 +4118,23 @@ def _run_view_choice(value: dict[str, Any], *, who: str) -> dict[str, Any]:
     except Exception:
         # 气泡发不出去**不能**掀翻整个点击：卡面回写照旧，用户至少看得见。
         log.warning("【选项卡】结果发不进聊天（view=%r）", view, exc_info=True)
+
+    # 视图自带的按钮卡（V1.251）：`/session` 这一屏会挂「切到这条」，
+    # 而只读视图这条路此前把它丢了 —— 于是「接着上次说」点下去只得到
+    # 一屏文字，按钮全不见了（用户以为卡片坏了）。
+    if reply.suggestions and _card_sender is not None:
+        try:
+            send_suggestion_card(
+                _card_sender,
+                # 发到**同一个窗口**（与上面那句气泡同一处）：点卡的人就在
+                # 这个窗口里，按钮卡落到别处等于让它凭空消失。
+                open_id=chat_id,
+                note=reply.suggestions_note or "点一下就行：",
+                items=reply.suggestions,
+                chat_id=chat_id,
+            )
+        except Exception:  # noqa: BLE001 - 卡丢了只是少个捷径
+            log.warning("【选项卡】发按钮卡失败（view=%r）", view, exc_info=True)
 
     return _card_action_response(
         _decided_card("已切换", f"**{view}** —— 结果已发在上面。", granted=True),
