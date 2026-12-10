@@ -42,17 +42,23 @@ _CHANNEL_LABEL = CHANNEL_LABELS
 
 
 def sessions(app: App, query: dict[str, list[str]]) -> dict[str, Any]:
-    """最近活跃的会话，新→旧，每条带最后几句话与「现在」标记。"""
+    """最近活跃的会话，新→旧，每条带最后几句话与「现在」标记。
+
+    ``include_archived`` 默认关（V1.248）：归档的意思是「不在这儿出现」。
+    Web 那一页传 ``all=1`` 时连归档的一起取，JS 把它们折进「已归档」一栏 ——
+    看不见的东西没法恢复，所以恢复入口必须在同一页上。
+    """
     try:
         limit = int((query.get("limit") or ["30"])[0])
     except (TypeError, ValueError):
         limit = 30
     limit = max(1, min(limit, MAX_ITEMS))
+    with_archived = (query.get("all") or [""])[0] in ("1", "all", "true")
 
     log = app.conversations
     bound = log.bound_ids()
     items = []
-    for conv in log.list_recent(limit=limit):
+    for conv in log.list_recent(limit=limit, include_archived=with_archived):
         tail = log.recent(conv.id, limit=TAIL_TURNS)
         items.append({
             "id": conv.id,
@@ -64,6 +70,10 @@ def sessions(app: App, query: dict[str, list[str]]) -> dict[str, Any]:
             # 「现在」= 有某个位置正指着它。没有 `closed_at` 这回事：
             # 一条会话可以既是历史、又是某处的主线（V1.241）。
             "current": conv.id in bound,
+            # 归档：页面上折进「已归档」一栏，且只给「恢复」，不给「接着说」
+            # —— 收起来的东西再点进去聊，等于归档按钮没生效。
+            "archived": bool(conv.archived_at),
+            "archived_at": conv.archived_at,
             "turn_count": log.turn_count(conv.id),
             "turns": [
                 {"role": t.role, "text": t.text, "at": t.created_at}

@@ -68,6 +68,9 @@ class Conversation:
     title: str
     created_at: str
     updated_at: str
+    #: 归档时间（空串 = 没归档）。**不是 `closed_at`**：那条线还在不在用由
+    #: 绑定表回答，这里回答的是「用户不想再看见它」（V1.248 / 〇.10.12）。
+    archived_at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +130,7 @@ class ConversationLog:
         历史时会返回任意一条，而那个错**不会抛异常**，只会答非所问。
         """
         row = self._conn.execute(
-            "SELECT c.id, c.channel, c.external_key, c.title, c.created_at, c.updated_at"
+            "SELECT c.id, c.channel, c.external_key, c.title, c.created_at, c.updated_at, c.archived_at"
             " FROM conversation_bindings b"
             " JOIN conversations c ON c.id = b.conversation_id"
             " WHERE b.channel = ? AND b.external_key = ?",
@@ -171,7 +174,7 @@ class ConversationLog:
 
     def by_id(self, conversation_id: str) -> Conversation | None:
         row = self._conn.execute(
-            "SELECT id, channel, external_key, title, created_at, updated_at"
+            "SELECT id, channel, external_key, title, created_at, updated_at, archived_at"
             " FROM conversations WHERE id = ?",
             (conversation_id,),
         ).fetchone()
@@ -212,7 +215,7 @@ class ConversationLog:
         if not message_id:
             return None
         row = self._conn.execute(
-            "SELECT c.id, c.channel, c.external_key, c.title, c.created_at, c.updated_at"
+            "SELECT c.id, c.channel, c.external_key, c.title, c.created_at, c.updated_at, c.archived_at"
             " FROM sent_roots s JOIN conversations c ON c.id = s.conversation_id"
             " WHERE s.message_id = ?",
             (message_id,),
@@ -278,16 +281,57 @@ class ConversationLog:
         ).fetchall()
         return tuple(Turn(*row) for row in reversed(rows))
 
-    def list_recent(self, *, limit: int = 20) -> tuple[Conversation, ...]:
+    def list_recent(
+        self, *, limit: int = 20, include_archived: bool = False
+    ) -> tuple[Conversation, ...]:
         """最近活跃的会话，新的在前 —— 给「我们聊过什么」那一页用。
+
+        ``include_archived`` 默认关：**已归档的不出现在默认视图里**，那正是
+        归档的意思。要看它们（为了恢复）显式传 ``True`` —— `/session list all`
+        与 Web 的「已归档」折叠区就是这么来的。默认值选 False 而不是 True，
+        是因为「忘了传参数」的后果应该是「少看见几条」，不该是「归档按钮
+        看起来没生效」。
 
         次级排序用 ``rowid``：``updated_at`` 只到秒，而同一秒里建两条会话
         完全正常（测试里天天发生）。不加这一级，两条并列的先后由 SQLite
         自己决定 —— 于是「最新的那条在最上面」这句话时真时假，而它不报错。
         """
+        where = "" if include_archived else " WHERE archived_at = ''"
         rows = self._conn.execute(
-            "SELECT id, channel, external_key, title, created_at, updated_at"
-            " FROM conversations ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+            "SELECT id, channel, external_key, title, created_at, updated_at,"
+            " archived_at FROM conversations"
+            f"{where} ORDER BY updated_at DESC, rowid DESC LIMIT ?",
             (max(1, int(limit)),),
         ).fetchall()
         return tuple(Conversation(*row) for row in rows)
+
+    # -- 归档（V1.248 / 〇.10.12）-------------------------------------------- #
+    def archive(self, conversation_id: str) -> None:
+        """把一条线收进抽屉。**不删任何东西**（流水、绑定、状态都在）。
+
+        三个刻意的决定：
+
+        * **不动 `updated_at`**。归档是「收起来」，不是「又聊了一句」；
+          跟着动的话它就跳回列表最上面，正好和用户的意图相反。
+        * **不动绑定**。「这个位置指着谁」与「用户还想不想看它」是两件事；
+          由调用方（`/session archive`）判断要不要先换条线，因为那需要
+          位置信息，只有 `Repl` 有。
+        * **幂等**。已经归档的不改时间戳 —— 重复归档不该刷新「什么时候
+          收起来的」。
+        """
+        now = self._clock.now().isoformat(timespec="seconds")
+        self._conn.execute(
+            "UPDATE conversations SET archived_at = ?"
+            " WHERE id = ? AND archived_at = ''",
+            (now, conversation_id),
+        )
+        self._conn.commit()
+
+    def unarchive(self, conversation_id: str) -> None:
+        """从抽屉里拿出来。时间戳清空 —— 「归档于何时」没有留档价值，
+        而留着它会让「现在到底收没收」出现两个答案。"""
+        self._conn.execute(
+            "UPDATE conversations SET archived_at = '' WHERE id = ?",
+            (conversation_id,),
+        )
+        self._conn.commit()

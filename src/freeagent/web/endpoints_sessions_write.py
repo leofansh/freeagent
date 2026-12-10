@@ -1,10 +1,10 @@
-"""会话的 Web 写口：开新线 / 切回去 / 改名（设计文档 §〇.10.6 / V1.244）。
+"""会话的 Web 写口：开新线 / 切回去 / 改名 / 归档（§〇.10.6、〇.10.12）。
 
-## 为什么这三件在 Web、删除不在
+## 为什么这些在 Web、删除不在
 
 按「后果能不能撤销」判（〇.9.3）：开新线**可撤销**（`/session use` 就切回来，
-会话本身不删不改）、改名可改回 —— 都属「撤销得掉」，三端都能做。删除不可
-撤销，仍在 Web 但**这一刀不做**（先把「看得见、切得动」做实）。
+会话本身不删不改）、改名可改回、归档可 `unarchive` —— 都属「撤销得掉」，
+三端都能做。删除不可撤销，仍只在 Web 且要显式确认 —— 那是下一刀。
 
 ## 可以跨通道切（V1.247）
 
@@ -35,7 +35,10 @@ from ..cli.app import CHANNEL_WEB
 from ..domain import FreeAgentError
 from .commands import WEB_CHAT_ID
 
-__all__ = ["session_new", "session_rename", "session_use", "session_not_found"]
+__all__ = [
+    "session_new", "session_rename", "session_use", "session_archive",
+    "session_not_found",
+]
 
 #: 与 `commands.WEB_CHAT_ID` 同值：Web 只有一个位置，键就是它。
 KEY = WEB_CHAT_ID
@@ -76,6 +79,39 @@ def session_use(app: App, conversation_id: str) -> dict[str, Any]:
         if conv is None:
             raise FreeAgentError("没有这条会话")
         log.bind(CHANNEL_WEB, KEY, conv.id)
+        # 切到一条归档线 = 要用它了，顺手放回列表：否则「现在」标记指向一条
+        # 默认视图里看不见的会话，用户会以为切换没生效（V1.248）。
+        if conv.archived_at:
+            log.unarchive(conv.id)
+            conv = log.by_id(conv.id) or conv
+    _forget(app)
+    return {"ok": True, "conversation": _payload(conv)}
+
+
+def session_archive(app: App, conversation_id: str, *, undo: bool = False) -> dict[str, Any]:
+    """把一条线收进抽屉 / 放回来（V1.248）。
+
+    **这不是删除**：流水、绑定、待答状态一样都不动，所以它撤得回来 ——
+    因此它三端都有（〇.9.3）。真正撤不回来的「删」，仍只在 Web 且要确认。
+
+    正被 Web 这个位置指着的那条被收起来时，**位置先挪到一条新线**：否则
+    这个页面指着一条列表里看不见的线，用户只会看到「现在」标记消失，
+    而没有任何一句话解释它去哪了（与 `/session archive` 同一处理）。
+    """
+    log = _log(app)
+    with app.lock:
+        conv = log.by_id(conversation_id)
+        if conv is None:
+            raise FreeAgentError("没有这条会话")
+        if undo:
+            log.unarchive(conv.id)
+        else:
+            log.archive(conv.id)
+            bound = log.by_key(CHANNEL_WEB, KEY)
+            if bound is not None and bound.id == conv.id:
+                log.reopen(CHANNEL_WEB, KEY)
+                conv = log.by_id(conversation_id) or conv
+        conv = log.by_id(conv.id) or conv
     _forget(app)
     return {"ok": True, "conversation": _payload(conv)}
 
@@ -106,9 +142,13 @@ def route(
     if parts == ["api", "sessions", "new"]:
         return HTTPStatus.CREATED, session_new(app, read_body())
     if (len(parts) == 4 and parts[:2] == ["api", "sessions"]
-            and parts[3] in ("use", "rename")):
+            and parts[3] in ("use", "rename", "archive", "unarchive")):
         if parts[3] == "use":
             return HTTPStatus.OK, session_use(app, parts[2])
+        if parts[3] == "archive":
+            return HTTPStatus.OK, session_archive(app, parts[2])
+        if parts[3] == "unarchive":
+            return HTTPStatus.OK, session_archive(app, parts[2], undo=True)
         return HTTPStatus.OK, session_rename(app, parts[2], read_body())
     return None
 

@@ -77,9 +77,12 @@ KIND_ALIASES: dict[str, TaskKind] = {
 
 _USAGE: dict[str, str] = {
     "/session": "/session    最近 8 条会话（新→旧，标出「现在」这条）\n"
+    "           /session list all  连已归档的一起看\n"
     "           /session new [标题] 开一条新线（旧线不删，切得回去）\n"
     "           /session use <序号> 切回第几条（序号取自上一屏）\n"
-    "           /session rename <标题> 给当前这条改名",
+    "           /session rename <标题> 给当前这条改名\n"
+    "           /session archive <序号> 收起来（流水一句不删，可 unarchive 放回）\n"
+    "           /session unarchive <序号> 放回列表",
     "/today": "/today",
     "/weigh": "/weigh     代价对照：两件事撞在同一处时，把各自的代价摆出来供你拍板（只摆事实，不替你决定）\n"
     "           /weigh <序号> 记下这一板（当时那板会被冻结，7 天后与现在并排对质）",
@@ -497,6 +500,14 @@ class Repl:
         #: 不该跟着走 —— 但清空动作发生在本对象内部，而「这桶该换人」只有
         #: 持有 ``_repls`` 的通道层能做，所以留一个旗子交接。
         self._session_reset = False
+        #: 上一次 `/session list` 打印的是**哪一屏**（"recent" / "all"）。
+        #:
+        #: 序号必须与「用户眼睛看到的那一屏」对齐：`list all` 之后敲
+        #: `/session archive 10`，若按默认屏去算，第 10 条是另一条 ——
+        #: 那不会抛异常，只会收错会话。所以 `use` / `archive` / `unarchive`
+        #: 一律沿用这一屏，而不是各自决定（V1.243 定的「同一份计算」，这里
+        #: 是它在「有多个屏」之后的延伸）。
+        self._session_scope = "recent"
         #: 远程来源。**刻意做成构造参数而不是全局** —— 这样「谁发起的」
         #: 是显式传入的，不会因为某个 handler 忘了传递就静默变成「来自终端」。
         self.channel_ctx = channel_ctx
@@ -2864,18 +2875,26 @@ class Repl:
             return CHANNEL_TERMINAL, "terminal:local"
         return ctx.channel, (ctx.conversation_key or ctx.chat_id)
 
-    def _session_rows(self, log) -> list:
+    def _session_rows(self, log, *, include_archived: bool = False) -> list:
         """最近看得到的几条会话（新→旧，最多 :data:`SESSION_LIST`）。
 
-        **列表与 ``use`` 用同一份计算**：序号是「这一刻这一屏的第几条」，
-        不是持久 id。两者各算一次就会出现「照着序号敲过去却是另一条」——
-        那种错不报异常，只会答非所问。
+        **列表与 ``use`` / ``archive`` 用同一份计算**：序号是「这一刻这一屏的
+        第几条」，不是持久 id。两者各算一次就会出现「照着序号敲过去却是
+        另一条」—— 那种错不报异常，只会答非所问。同理 ``include_archived``
+        由 :attr:`_session_scope` 决定而不是各子命令自己决定：用户看的是
+        `/session list all` 那一屏，`archive 10` 就该认那一屏的第 10 条。
 
         **不按通道过滤**（V1.247）：会话是**对象**，位置只是「现在看着哪一条」。
         按通道筛掉别人的行，会出现「切过去之后它从列表里消失」—— 于是切错了
         也回不来。代价是列表里多了通道标签，这一点如实换来「切得回来」。
         """
-        return log.list_recent(limit=200)[:SESSION_LIST]
+        return log.list_recent(limit=200, include_archived=include_archived)[
+            :SESSION_LIST
+        ]
+
+    def _scope_rows(self, log) -> list:
+        """按上一次 `list` 打印的那一屏取行 —— 序号因此永远对得上。"""
+        return self._session_rows(log, include_archived=self._session_scope == "all")
 
     def _cmd_session(self, args: list[str]) -> None:
         """会话：看、开新的、切回去、改名（§〇.10.6）。
@@ -2899,19 +2918,33 @@ class Repl:
             sub = "use"
 
         if sub in ("", "list", "ls"):
-            rows = self._session_rows(log)
+            # `all` 是**另一屏**（含已归档），会改掉 `_session_scope`：
+            # 之后 `use` / `archive` 的序号继续按这一屏算。
+            scope = "all" if (len(args) > 1 and args[1].lower() == "all") else "recent"
+            self._session_scope = scope
+            rows = self._session_rows(log, include_archived=scope == "all")
             cur = log.by_key(channel, key)
-            out = [f"会话（最近 {len(rows)} 条，新→旧）："]
+            head = "会话（含已归档" if scope == "all" else "会话（最近"
+            out = [f"{head} {len(rows)} 条，新→旧）："]
             for i, conv in enumerate(rows, 1):
                 mark = " ←现在" if cur is not None and conv.id == cur.id else ""
+                arch = "（已归档）" if conv.archived_at else ""
                 out.append(
                     f"  {i}. [{CHANNEL_LABELS.get(conv.channel, conv.channel)}]"
-                    f" {conv.title or '(未命名)'}"
+                    f" {conv.title or '(未命名)'}{arch}"
                     f" · {conv.updated_at[:16].replace('T', ' ')}{mark}"
                 )
             if not rows:
                 out.append("  （还没有会话，说一句话就有第一条）")
-            out.append("用法：/session new [标题] 开新的 · /session use <序号> 切回去")
+            if scope == "all":
+                out.append(
+                    "用法：/session unarchive <序号> 恢复 · /session list 回到默认屏"
+                )
+            else:
+                out.append(
+                    "用法：/session new [标题] 开新的 · /session use <序号> 切回去"
+                    " · /session archive <序号> 收起来 · /session list all 含已归档"
+                )
             self._say("\n".join(out))
             return
 
@@ -2934,15 +2967,20 @@ class Repl:
             if len(args) < 2 or not args[1].isdigit():
                 self._usage("/session use <序号>")
                 return
-            rows = self._session_rows(log)
+            rows = self._scope_rows(log)
             idx = int(args[1])
             if idx < 1 or idx > len(rows):
                 self._say(
-                    f"没有第 {idx} 条（现在一共 {len(rows)} 条）。"
+                    f"没有第 {idx} 条（现在这一屏一共 {len(rows)} 条）。"
                     "/session list 看一遍再敲。"
                 )
                 return
             conv = rows[idx - 1]
+            if conv.archived_at:
+                # 能切过去，但要先说一句：否则用户切到一条归档线之后
+                # /session list 里找不到它，会以为「切失败了」。
+                self._say(f"「{conv.title or '(未命名)'}」已归档，仍切过去了；"
+                          "/session unarchive 可以把它放回来。")
             log.bind(channel, key, conv.id)
             # 接上**这条线**的状态，而不是把它清空：盘上那行就是它自己
             # 上次留下的「在等什么」。不接的话，下一句进来会把空状态写回
@@ -2977,7 +3015,57 @@ class Repl:
             self._say(f"已改名为「{title}」。")
             return
 
-        self._usage("/session [list|new [标题]|use <序号>|rename <标题>]")
+        if sub in ("archive", "hide") or sub in ("unarchive", "restore"):
+            want_archive = sub in ("archive", "hide")
+            if len(args) < 2 or not args[1].isdigit():
+                self._usage("/session archive <序号>" if want_archive
+                            else "/session unarchive <序号>")
+                return
+            rows = self._scope_rows(log)
+            idx = int(args[1])
+            if idx < 1 or idx > len(rows):
+                self._say(
+                    f"没有第 {idx} 条（现在这一屏一共 {len(rows)} 条）。"
+                    "/session list 看一遍再敲。"
+                )
+                return
+            conv = rows[idx - 1]
+            name = conv.title or "(未命名)"
+            if want_archive:
+                if conv.archived_at:
+                    self._say(f"「{name}」已经在归档里了。")
+                    return
+                log.archive(conv.id)
+                cur = log.by_key(channel, key)
+                # 正被绑定的那条被收起来时，位置得先挪走：否则这个位置
+                # 指着一条默认列表里看不见的线，用户下一次 `/session list`
+                # 会看到「现在」标记消失了，而没有任何一句话解释它去哪了。
+                if cur is not None and cur.id == conv.id:
+                    fresh = log.reopen(channel, key)
+                    self.switch_conversation()
+                    self._session_reset = True
+                    self._say(
+                        f"已归档「{name}」。它原来正被这里指着，"
+                        f"所以这里先开了一条新的（「{fresh.title or '(未命名)'}」）。"
+                        "要看它 /session list all，再 unarchive <序号> 放回来。"
+                    )
+                    return
+                self._say(
+                    f"已归档「{name}」—— 流水一句没删。"
+                    "要看它 /session list all，再 unarchive <序号> 放回来。"
+                )
+                return
+            if not conv.archived_at:
+                self._say(f"「{name}」本来就没归档。")
+                return
+            log.unarchive(conv.id)
+            self._say(f"已把「{name}」放回列表。")
+            return
+
+        self._usage(
+            "/session [list [all]|new [标题]|use <序号>|rename <标题>"
+            "|archive <序号>|unarchive <序号>]"
+        )
 
     def forget_references(self) -> None:
         """丢掉「刚才那句话」的指代状态。切会话/开新会话时必须调。

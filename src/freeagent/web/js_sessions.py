@@ -25,14 +25,15 @@ JS_SESSIONS = r"""async function renderSessions(root) {
   root.innerHTML = "";
   let d;
   try {
-    d = await api("/api/sessions?limit=30");
+    // all=1：连归档的一起取回来 —— 看不见的东西没法恢复，
+    // 所以「已归档」一栏与列表在同一页（V1.248）。
+    d = await api("/api/sessions?limit=30&all=1");
   } catch (e) {
     root.appendChild(el("div", "note", "会话读不出来：" + esc(e.message)));
     return;
   }
   root.appendChild(el("h2", null, "我们聊过什么"));
-  // 「开一条新线」只对**本通道**的会话有意义：跨通道切会让流水合并而指代
-  // 不合并（见 endpoints_sessions_write 的模块说明），所以服务端会拒。
+  // 「开一条新线」就是把 Web 这个位置挪到一条新会话上；旧线一行不删。
   const news = el("button", "btn", "开一条新线");
   news.onclick = async () => {
     news.disabled = true;
@@ -56,62 +57,85 @@ JS_SESSIONS = r"""async function renderSessions(root) {
 
   const when = (s) => esc((s || "").slice(5, 16).replace("T", " "));
   const who = (r) => (r === "user" ? "我" : "你");
+  const live = d.items.filter((c) => !c.archived);
+  const shelved = d.items.filter((c) => c.archived);
 
-  d.items.forEach((c) => {
-    const card = el("div", "card");
-    const head = el("div", "meta");
-    head.appendChild(el("span", null, when(c.updated_at) + " · "));
-    head.appendChild(el("span", null, esc(c.channel_label) + " · "));
-    head.appendChild(el("span", null, esc(c.title || "(未命名)")));
-    if (c.current) head.appendChild(el("span", "now-tag", "现在"));
-    card.appendChild(head);
+  live.forEach((c) => root.appendChild(cardFor(c, when, who)));
+  if (!live.length) {
+    root.appendChild(el("div", "note", "没有还在用的会话 —— 归档的都在下面。"));
+  }
 
-    c.turns.forEach((t) => {
-      card.appendChild(el("div", null, who(t.role) + "：" + esc(t.text)));
-    });
-    if (!c.turns.length) {
-      card.appendChild(el("div", "note", "这条还没说过话。"));
-    }
-    // 位置只说在最后一行：它是「这句话从哪儿来」的注脚，不是标题的一部分。
-    card.appendChild(el("div", "note",
-      esc(c.key) + " · 共 " + c.turn_count + " 句"));
-    card.appendChild(actionsFor(c));
-    root.appendChild(card);
-  });
+  if (shelved.length) {
+    // 复用已有的 details.advanced 样式（style.py）：那是一套「默认合上、
+    // 一行高」的折叠区，正是归档该有的样子 —— 不新增一套配色。
+    const fold = el("details", "advanced");
+    fold.appendChild(el("summary", null, "已归档（" + shelved.length + "）"));
+    shelved.forEach((c) => fold.appendChild(cardFor(c, when, who)));
+    root.appendChild(fold);
+  }
   root.appendChild(el("div", "note", esc(d.note)));
 }
 
-// 每张卡两枚动作。**只在 Web 自己的线上出现**：飞书那条切过来会让上下文
-// 断在半截（指代按会话分桶、不跨进程），所以那两枚按钮给的是命令行去处，
-// 不是「在这里点一下就接着聊」——后者是个会骗人的按钮。
-function actionsFor(c) {
-  const bar = el("div", "meta");
-  if (c.channel !== "web") {
-    bar.appendChild(el("span", null,
-      "这条线在" + esc(c.channel_label) + "里继续说（" + esc(c.key) + "）"));
-    return bar;
+// 一张会话卡。归档的只给「恢复」，不给「接着说」——
+// 收起来的东西再点进去聊，等于归档按钮没生效。
+function cardFor(c, when, who) {
+  const card = el("div", "card");
+  const head = el("div", "meta");
+  head.appendChild(el("span", null, when(c.updated_at) + " · "));
+  head.appendChild(el("span", null, esc(c.channel_label) + " · "));
+  head.appendChild(el("span", null, esc(c.title || "(未命名)")));
+  if (c.current) head.appendChild(el("span", "now-tag", "现在"));
+  card.appendChild(head);
+  c.turns.forEach((t) => {
+    card.appendChild(el("div", null, who(t.role) + "：" + esc(t.text)));
+  });
+  if (!c.turns.length) {
+    card.appendChild(el("div", "note", "这条还没说过话。"));
   }
-  const use = el("button", "btn ghost", "在这条上接着说");
-  use.onclick = async () => {
-    use.disabled = true;
+  // 位置只说在最后一行：它是「这句话从哪儿来」的注脚，不是标题的一部分。
+  card.appendChild(el("div", "note", esc(c.key) + " · 共 " + c.turn_count + " 句"));
+  card.appendChild(actionsFor(c));
+  return card;
+}
+
+// 一枚动作 = 一次 POST + 一次重画。抽出来只为不让三条路径各写一遍。
+function actBtn(label, path, okText, after) {
+  const b = el("button", "btn ghost", label);
+  b.onclick = async () => {
+    b.disabled = true;
     try {
-      await api("/api/sessions/" + encodeURIComponent(c.id) + "/use",
-        { method: "POST" });
-      toast("已切回「" + (c.title || "未命名") + "」");
-      await load("chat");
+      await api(path, { method: "POST" });
+      toast(okText);
+      await after();
     } catch (e) {
-      toast("切换失败：" + e.message);
-      use.disabled = false;
+      toast(label + "失败：" + e.message);
+      b.disabled = false;
     }
   };
-  bar.appendChild(use);
+  return b;
+}
+
+function actionsFor(c) {
+  const bar = el("div", "meta");
+  const again = () => (c.channel === "web" ? load("chat") : renderSessions($("#root")));
+  const base = "/api/sessions/" + encodeURIComponent(c.id);
+
+  if (!c.archived) {
+    // V1.247 起跨通道也能切回来（状态按会话 id 存，读的就是同一条线），
+    // 所以这枚按钮对**任何通道**的会话都给 —— 从前只给 web 是旧限制留下的。
+    bar.appendChild(actBtn("在这条上接着说", base + "/use", "已切回「" +
+      (c.title || "未命名") + "」", again));
+  }
+  bar.appendChild(c.archived
+    ? actBtn("恢复", base + "/unarchive", "已放回列表", () => renderSessions($("#root")))
+    : actBtn("归档", base + "/archive", "已归档（流水一句没删）", () => renderSessions($("#root"))));
 
   const ren = el("button", "btn ghost", "改名");
   ren.onclick = async () => {
     const title = (prompt("这条会话叫什么？", c.title || "") || "").trim();
     if (!title) return;
     try {
-      await api("/api/sessions/" + encodeURIComponent(c.id) + "/rename",
+      await api(base + "/rename",
         { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ title }) });
       toast("已改名");

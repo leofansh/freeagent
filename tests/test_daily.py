@@ -185,4 +185,5 @@ class TestMigration:
         # v43（V1.247）：repl_state / plan_sessions 的键从位置（chat_id）换成
         # 会话 id（session_key）—— 状态属于「线」而不是「位置」；改列名**写不出
         # 幂等 SQL**（SQLite 没有条件 DDL），故走新开的 _PY_STEPS 通道。
-        assert SCHEMA_VERSION == 43
+        # v44（V1.248）：conversations.archived_at —— 归档（收起来，一句不删）。
+        assert SCHEMA_VERSION == 44

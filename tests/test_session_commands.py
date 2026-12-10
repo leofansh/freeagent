@@ -388,3 +388,161 @@ class TestHandoff:
         out = _run(_repl(app), "/session")
         assert "终端那条" in out
         assert "[终端]" in out, "多通道同屏时必须标出处，否则认不出哪条是哪条"
+
+
+class TestArchive:
+    """归档（V1.248）：收起来，但一句都不删。
+
+    与「删除」分开守：这一组钉的是**可撤销**的那一半 —— 归档之后流水还在、
+    `unarchive` 放得回来；序号仍是「上一屏的第几条」（`list all` 之后
+    `archive 10` 必须认那一屏，否则收错会话而且不报错）。
+    """
+
+    def test_archived_line_leaves_the_default_view_but_not_the_database(
+        self, app: App
+    ) -> None:
+        log = app.conversations
+        repl = _repl(app)
+        _run(repl, "/session new 要收起来的")
+        target = log.by_key(CHANNEL_FEISHU, "oc_main")
+        log.append(target.id, "user", "这句话必须还在")
+
+        out = _run(repl, "/session archive 1")
+        assert "已归档" in out
+        assert "要收起来的" not in _run(repl, "/session"), "归档了就不该出现在默认屏"
+        assert "要收起来的" in _run(repl, "/session list all"), "但 list all 里要看得到"
+
+        back = log.by_id(target.id)
+        assert back is not None, "归档不是删除：行必须还在"
+        assert back.archived_at, "归档时间要落库"
+        assert log.recent(target.id), "流水一句都不能少"
+
+    def test_archiving_the_bound_line_moves_the_position_away(self, app: App) -> None:
+        """正被指着的线被收起来 → 位置先挪到新线。
+
+        不挪的症状：`/session list` 里「现在」标记凭空消失，没有一句话解释。
+        """
+        log = app.conversations
+        repl = _repl(app)
+        _run(repl, "/session new 正指着的")
+        before = log.by_key(CHANNEL_FEISHU, "oc_main")
+
+        out = _run(repl, "/session archive 1")
+        after = log.by_key(CHANNEL_FEISHU, "oc_main")
+        assert before.id != after.id, "位置不能继续指着一条看不见的线"
+        assert "开了一条新的" in out, "换了线必须说出来"
+        assert log.by_id(before.id).archived_at
+
+    def test_unarchive_puts_it_back(self, app: App) -> None:
+        repl = _repl(app)
+        _run(repl, "/session new 放回来")
+        _run(repl, "/session archive 1")
+        # 归档的那条已不在默认屏 —— 要放回来先看一眼全部（这正是 `list all`
+        # 存在的理由：看不见的东西没法恢复）。
+        assert "放回来" not in _run(repl, "/session")
+        out = _run(repl, "/session list all")
+        assert "（已归档）" in out, "归档行要标出来，否则与普通行分不清"
+        # 序号从屏上读，不猜 —— 归档那条现在是第几条，由列表自己说。
+        idx = next(
+            line.split(".")[0].strip()
+            for line in out.splitlines()
+            if "放回来" in line
+        )
+        assert "放回" in _run(repl, f"/session unarchive {idx}")
+        assert "放回来" in _run(repl, "/session"), "放回来之后要回到默认屏"
+
+    def test_numbers_follow_the_screen_you_just_printed(self, app: App) -> None:
+        """`list all` 之后敲 `archive 2`，认的是**那一屏**的第 2 条。
+
+        两屏的第 2 条是**不同**的会话（一屏含归档）。各子命令自己按默认屏算
+        不会抛异常，只会**收错会话** —— 而用户以为收的是眼前第 2 条。
+        """
+        log = app.conversations
+        for i in (1, 2, 3):
+            log.open(CHANNEL_TERMINAL, f"terminal:{i}", title=f"线{i}")
+        # 先把「线3」收起来，让两屏错开一位：默认屏 = 线2、线1；全部屏 = 线3、线2、线1
+        third = [c for c in log.list_recent(limit=50) if c.title == "线3"][0]
+        log.archive(third.id)
+
+        repl = _repl(app)
+        _run(repl, "/session list all")
+        out = _run(repl, "/session archive 2")
+
+        archived = [c for c in log.list_recent(limit=50, include_archived=True)
+                    if c.archived_at]
+        names = sorted(c.title for c in archived)
+        assert names == ["线2", "线3"], f"收错了：{names}"
+        assert "线2" in out
+
+    def test_archiving_does_not_bump_it_to_the_top(self, app: App) -> None:
+        """归档是「收进抽屉」，不是「又聊了一句」—— 不该改 `updated_at`。"""
+        log = app.conversations
+        conv = log.open(CHANNEL_TERMINAL, "terminal:local", title="老线")
+        before = conv.updated_at
+        log.archive(conv.id)
+        assert log.by_id(conv.id).updated_at == before
+
+    def test_archive_is_idempotent_and_keeps_the_first_time(self, app: App) -> None:
+        """重复归档不刷新「什么时候收起来的」。
+
+        用一个**每次问都往前走一秒**的时钟来验，而不是 ``time.sleep`` ——
+        睡一秒只证明「两次调用相隔一秒」，证明不了那条 `AND archived_at = ''`
+        的守卫在起作用（时钟真走了，守卫没写在 SQL 里，断言照样会绿）。
+        """
+        import datetime
+
+        from freeagent.services.conversation_log import ConversationLog
+
+        class _Tick:
+            def __init__(self) -> None:
+                self.t = datetime.datetime(2026, 1, 1, 12, 0, 0)
+
+            def now(self):
+                self.t += datetime.timedelta(seconds=1)
+                return self.t
+
+        log = ConversationLog(app.conn, _Tick())
+        conv = log.open(CHANNEL_TERMINAL, "terminal:tick", title="线")
+        log.archive(conv.id)
+        first = log.by_id(conv.id).archived_at
+        log.archive(conv.id)
+        assert log.by_id(conv.id).archived_at == first, "重复归档不该刷新时间"
+
+
+class TestArchiveOnWeb:
+    def test_default_view_hides_archived_and_all_shows_them(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions as read
+
+        log = app.conversations
+        conv = log.open(CHANNEL_WEB, "web", title="收起来的那条")
+        log.archive(conv.id)
+
+        assert read.sessions(app, {})["items"] == []
+        items = read.sessions(app, {"all": ["1"]})["items"]
+        assert [i["archived"] for i in items] == [True]
+
+    def test_use_brings_an_archived_line_back(self, app: App) -> None:
+        """「在这条上接着说」= 要用它了，顺手放回列表。
+
+        不放回的症状：切换成功，但「现在」标记指向一条默认视图里看不见的
+        会话 —— 用户以为没切过去。
+        """
+        from freeagent.web import endpoints_sessions_write as w
+        from freeagent.web.commands import _web_repl
+
+        conv = app.conversations.open(CHANNEL_WEB, "web", title="归档的")
+        app.conversations.archive(conv.id)
+        app.web_repl = _web_repl(app)
+        w.session_use(app, conv.id)
+        assert not app.conversations.by_id(conv.id).archived_at
+
+    def test_archiving_the_current_web_line_moves_it_away(self, app: App) -> None:
+        from freeagent.web import endpoints_sessions_write as w
+        from freeagent.web.commands import _web_repl
+
+        conv = app.conversations.open(CHANNEL_WEB, "web", title="正指着的")
+        app.web_repl = _web_repl(app)
+        w.session_archive(app, conv.id)
+        bound = app.conversations.by_key(CHANNEL_WEB, "web")
+        assert bound.id != conv.id, "位置不能继续指着一条看不见的线"
+        assert app.conversations.by_id(conv.id).archived_at

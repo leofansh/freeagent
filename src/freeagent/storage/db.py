@@ -101,7 +101,13 @@ __all__ = [
 #:      还能接着答；Web 与飞书看同一条线时读到的是同一行。只改列名，不动
 #:      类型：老行里的旧位置键再也不会被匹配到，靠 12h/24h 的 TTL 自然退场
 #:      （状态本来就是易失的，不做数据搬迁 —— 搬行是第二个写入口）。
-SCHEMA_VERSION = 43
+#: 44 → conversations.archived_at（会话归档，V1.248 / 〇.10.12）。
+#:      **不是 `closed_at`**：V1.241 拒绝 closed_at 的理由仍然成立 ——
+#:      「这条线还在不在用」由绑定表回答。这里回答的是另一个问题：
+#:      「用户不想再看见它」。两者不是一回事（可以不再用、但还想留着看）。
+#:      空串 = 没归档；时间戳 = 那一刻收起来的。归档**不改** `updated_at`
+#:      —— 归档是「收进抽屉」，不是「又聊了一句」，不该把它顶到列表最上面。
+SCHEMA_VERSION = 44
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -794,6 +800,36 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         "CREATE TABLE IF NOT EXISTS reminder_sends ("
         "task_id TEXT NOT NULL, token TEXT NOT NULL, sent_at TEXT NOT NULL,"
         " PRIMARY KEY (task_id, token))",
+    ),
+    # ---- 下面四格是占位（V1.248 补）---------------------------------------- #
+    #
+    # ``_MIGRATIONS`` 按**源版本**索引，所以「v44 的加列」要落在索引 43 上；
+    # 而 v40–v43 全走了另外两个通道（域步骤 / Python 步骤），元组里没有它们
+    # 的位置 —— 于是索引 39–42 只能放占位。不补的话，v44 那条会落到索引 39，
+    # 在 39 → 40 那一步**提前四年**执行：症状是「新库多了个列、老库升级时
+    # 列一直不出现」，而两边的代码都跑得通（v44 那条是 ADD COLUMN，
+    # `_run_idempotent` 会拦住重复执行，于是错误更难被发现）。
+    (
+        "39 → 40：占位 —— conversations + conversation_turns 走 _DOMAIN_STEPS keyed-40。",
+        "SELECT 1",
+    ),
+    (
+        "40 → 41：占位 —— 绑定表 + sent_roots 走 _DOMAIN_STEPS keyed-41。",
+        "SELECT 1",
+    ),
+    (
+        "41 → 42：占位 —— repl_state 走 _DOMAIN_STEPS keyed-42。",
+        "SELECT 1",
+    ),
+    (
+        "42 → 43：占位 —— 两张状态表的键改名走 _PY_STEPS keyed-43。",
+        "SELECT 1",
+    ),
+    (
+        "43 → 44：conversations 加 archived_at（会话归档，V1.248）",
+        # 空串 = 没归档（不用 NULL：本仓所有「没有」都用空串表达，
+        # 免得读到的地方要同时判 `None` 与 `''` 两种空）。
+        "ALTER TABLE conversations ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''",
     ),
 )
 
