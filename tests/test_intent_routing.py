@@ -289,3 +289,10 @@ class TestReconcile:
                 out = reconcile_intent(_model(case.expect), case.text)
                 assert out.kind not in writing, f"{case.text!r} 对账后落进写格"
 
+
+def test_existential_question_not_swallowed_by_verb_prefix():
+    # 单字「还」曾作任务动词前缀，``startswith`` 命中「还有…」存在问句，
+    # 把「还有什么没做完的」吞成记事。这类是提问，不落写格；真记事（还债 /
+    # 还书）仍由兜底落 RECORD，行为退化但不毁数据。
+    assert read_intent("还有什么没做完的") is InputIntent.QUESTION
+

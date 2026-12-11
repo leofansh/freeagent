@@ -60,6 +60,9 @@ GOLDEN: tuple[IntentCase, ...] = (
     IntentCase("今天几点要做什么", IntentKind.QUESTION),
     IntentCase("我欠谁的", IntentKind.QUESTION),
     IntentCase("哪些事还没结束", IntentKind.QUESTION),
+    IntentCase("今天谁有空", IntentKind.QUESTION),
+    IntentCase("还有什么没做完的", IntentKind.QUESTION),
+    IntentCase("这个项目现在什么情况", IntentKind.QUESTION),
 
     # -- 记一件新事 ----------------------------------------------------
     IntentCase("下周二要交的销售周报初稿", IntentKind.RECORD),
@@ -81,6 +84,10 @@ GOLDEN: tuple[IntentCase, ...] = (
     IntentCase("下周五参加培训", IntentKind.RECORD),
     IntentCase("跟进一下供应商报价", IntentKind.RECORD),
     IntentCase("把会议室订上", IntentKind.RECORD),
+    IntentCase("顺便记一下，周五约客户吃饭", IntentKind.RECORD),
+    IntentCase("下周三之前把发票寄出去", IntentKind.RECORD),
+    IntentCase("别忘了，每周一交周报", IntentKind.RECORD),
+    IntentCase("订一张下周二去上海的票", IntentKind.RECORD),
 
     # -- 改已有事务（目前不支持，如实拒绝）-----------------------------
     IntentCase("把周报改到下周三", IntentKind.UPDATE),
@@ -97,12 +104,21 @@ GOLDEN: tuple[IntentCase, ...] = (
     IntentCase("这条标完成了", IntentKind.UPDATE),
     IntentCase("删掉那条提醒", IntentKind.UPDATE),
     IntentCase("换成明天上午", IntentKind.UPDATE),
+    IntentCase("把这条的时间改到明天", IntentKind.UPDATE),
+    IntentCase("删掉那条提醒我交报表的", IntentKind.UPDATE),
+    IntentCase("把这条改成明天提醒", IntentKind.UPDATE),
 
     # -- 委派改代码 ----------------------------------------------------
     IntentCase("帮我改 OpenMOS 的登录", IntentKind.DELEGATION),
     IntentCase("把 greet 函数改成返回你好", IntentKind.DELEGATION),
     IntentCase("帮我把登录页报错修一下", IntentKind.DELEGATION),
     IntentCase("给导出脚本补上注释", IntentKind.DELEGATION),
+    IntentCase("把首页那个按钮调一下", IntentKind.DELEGATION),
+    IntentCase("帮我给接口加个参数", IntentKind.DELEGATION),
+    IntentCase("把部署脚本里的路径改掉", IntentKind.DELEGATION),
+    IntentCase("重构一下这个查询", IntentKind.DELEGATION),
+    IntentCase("帮我在 README 补一段说明", IntentKind.DELEGATION),
+    IntentCase("把测试用例补上", IntentKind.DELEGATION),
 
     # -- 拿不准：回落规则基线 / 澄清，不硬落库 -------------------------
     IntentCase("接下来该关注什么", IntentKind.UNKNOWN),
@@ -111,4 +127,10 @@ GOLDEN: tuple[IntentCase, ...] = (
     IntentCase("这事回头再说", IntentKind.UNKNOWN),
     IntentCase("我先想想", IntentKind.UNKNOWN),
     IntentCase("行吗", IntentKind.UNKNOWN),
+    IntentCase("再说吧", IntentKind.UNKNOWN),
+    IntentCase("看情况", IntentKind.UNKNOWN),
+    IntentCase("我还没定", IntentKind.UNKNOWN),
+    IntentCase("这个先放着", IntentKind.UNKNOWN),
+    IntentCase("回头问下他再说", IntentKind.UNKNOWN),
+    IntentCase("你觉得哪个好", IntentKind.UNKNOWN),
 )
