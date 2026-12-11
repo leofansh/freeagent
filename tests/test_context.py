@@ -17,14 +17,29 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from types import SimpleNamespace
+
 from freeagent.app import App
 from freeagent.services.context import (
     MAX_TURNS,
     TURN_CHARS,
     build_snapshot,
     render_context,
+    resolve_items,
 )
 from freeagent.services.conversation_log import ROLE_BOT, ROLE_USER
+
+
+class _FakeTasks:
+    """duck-type TaskService：按 id 给标题，读不到抛 KeyError。"""
+
+    def __init__(self, rows: dict[str, str]) -> None:
+        self._rows = rows
+
+    def get(self, task_id: str) -> SimpleNamespace:
+        if task_id not in self._rows:
+            raise KeyError(task_id)
+        return SimpleNamespace(title=self._rows[task_id])
 
 
 def _exchange(app: App, channel: str, key: str, said: str, reply: str) -> None:
@@ -139,6 +154,52 @@ class TestSnapshot:
         assert "我：登录页怎么改" in rendered
         assert "助手：这是委派" in rendered
         assert "改哪个项目？" in rendered
+
+    def test_resolve_items_skips_missing_and_dedupes(self) -> None:
+        tasks = _FakeTasks({"t1": "写周报", "t2": "订会议室"})
+        items = resolve_items(tasks, ["t1", "t2", "t1", "ghost", ""])
+        assert [(i.id, i.title) for i in items] == [
+            ("t1", "写周报"),
+            ("t2", "订会议室"),
+        ]
+
+    def test_resolve_items_clips_long_title(self) -> None:
+        tasks = _FakeTasks({"t1": "字" * (TURN_CHARS + 20)})
+        items = resolve_items(tasks, ["t1"])
+        assert len(items[0].title) <= TURN_CHARS + 1
+        assert items[0].title.endswith("…")
+
+    def test_resolve_items_empty_tasks_or_ids(self) -> None:
+        assert resolve_items(None, ["t1"]) == ()
+        assert resolve_items(_FakeTasks({}), []) == ()
+
+    def test_items_are_rendered_after_pending(self, app: App) -> None:
+        _exchange(app, "feishu", "oc_1", "登录页怎么改", "这是委派")
+        tasks = _FakeTasks({"t1": "写周报"})
+        snap = build_snapshot(
+            app.conversations,
+            channel="feishu",
+            external_key="oc_1",
+            pending="改哪个项目？",
+            items=resolve_items(tasks, ["t1"]),
+        )
+        rendered = render_context(snap)
+        assert "上一条提到的事" in rendered
+        assert "· 写周报" in rendered
+        # items 段排在近期流水之前、pending 之后。
+        lines = rendered.splitlines()
+        assert lines.index("（还有一条待归属的事：改哪个项目？）") < lines.index(
+            "（上一条提到的事：）"
+        ) < lines.index("我：登录页怎么改")
+
+    def test_empty_items_do_not_render(self, app: App) -> None:
+        _exchange(app, "feishu", "oc_1", "登录页怎么改", "这是委派")
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1"
+        )
+        rendered = render_context(snap)
+        assert "上一条提到的事" not in rendered
+        assert "我：登录页怎么改" in rendered
 
     def test_render_empty_is_blank(self, app: App) -> None:
         snap = build_snapshot(

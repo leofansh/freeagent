@@ -24,12 +24,16 @@ from dataclasses import dataclass
 from typing import Any, Protocol, Sequence
 
 __all__ = [
+    "ContextItem",
     "ContextTurn",
     "ContextSnapshot",
     "MAX_TURNS",
     "TURN_CHARS",
+    "assemble_context",
     "build_snapshot",
+    "core_memory_text",
     "render_context",
+    "resolve_items",
 ]
 
 #: 最近带几句进上下文。一问一答两句，6 句 ≈ 3 轮；再多上下文会腐烂、也烧 token。
@@ -52,6 +56,18 @@ class ContextTurn:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextItem:
+    """上一轮答复引用到的一条事务（``id`` + 短标题）。
+
+    用来让模型接住「第二个」「那个会议」这类指代：它知道上一条在说什么事，
+    而不是只看到一串 id。标题已裁剪到 :data:`TURN_CHARS` 内。
+    """
+
+    id: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
 class ContextSnapshot:
     """一条线的近期上下文快照。空快照表示「没读到可带的上下文」。"""
 
@@ -61,10 +77,14 @@ class ContextSnapshot:
     #: 相关 core 记忆文本（global 作用域，按当前句相关度选）。调用方从
     #: memory 服务取出后传入；本模块不碰存储。空串 = 没带记忆。
     memory: str = ""
+    #: 上一轮答复引用到的事务（id + 标题），按答复顺序。空 = 上一轮没引用事务。
+    items: tuple[ContextItem, ...] = ()
 
     @property
     def empty(self) -> bool:
-        return not self.turns and not self.pending and not self.memory
+        return (
+            not self.turns and not self.pending and not self.memory and not self.items
+        )
 
 
 class ConversationLogLike(Protocol):
@@ -89,22 +109,26 @@ def build_snapshot(
     external_key: str,
     pending: str = "",
     memory: str = "",
+    items: Sequence[ContextItem] = (),
     max_turns: int = MAX_TURNS,
     turn_chars: int = TURN_CHARS,
 ) -> ContextSnapshot:
     """从会话账本取最近几轮，剪裁成快照。
 
     读不到账本 / 没绑过会话 / 空流水 → **空快照**（门面不为读数失败陪葬）；
-    ``pending`` / ``memory`` 即使空也原样保留，渲染时自行判断是否输出。
+    ``pending`` / ``memory`` / ``items`` 即使空也原样保留，渲染时自行判断。
     """
+    items_tuple = tuple(items)
     if log is None:
-        return ContextSnapshot(memory=memory)
+        return ContextSnapshot(memory=memory, items=items_tuple)
     conv = log.by_key(channel, external_key)
     if conv is None:
-        return ContextSnapshot(pending=pending, memory=memory)
+        return ContextSnapshot(pending=pending, memory=memory, items=items_tuple)
     conv_id = getattr(conv, "id", None)
     if not conv_id:
-        return ContextSnapshot(pending=pending, memory=memory)
+        return ContextSnapshot(
+            pending=pending, memory=memory, items=items_tuple
+        )
     turns_raw = log.recent(conv_id, limit=max(1, int(max_turns)))
     turns: list[ContextTurn] = []
     for t in turns_raw:
@@ -113,7 +137,37 @@ def build_snapshot(
         if not text:
             continue
         turns.append(ContextTurn(role=role, text=text))
-    return ContextSnapshot(turns=tuple(turns), pending=pending, memory=memory)
+    return ContextSnapshot(
+        turns=tuple(turns), pending=pending, memory=memory, items=items_tuple
+    )
+
+
+def resolve_items(
+    tasks: Any | None, item_ids: Sequence[str]
+) -> tuple[ContextItem, ...]:
+    """按上一轮引用的事务 id 取短标题，拼成 :class:`ContextItem` 序列。
+
+    只 duck-type 一个 ``get(task_id)`` 方法，不 import 服务层；读不到（已删 /
+    找不到）就**跳过**那条，不抛、不编标题。空 ids / 没装 tasks 返回空序列。
+    """
+    if tasks is None or not item_ids:
+        return ()
+    items: list[ContextItem] = []
+    seen: set[str] = set()
+    for raw in item_ids:
+        item_id = str(raw or "").strip()
+        if not item_id or item_id in seen:
+            continue
+        try:
+            task = tasks.get(item_id)
+        except Exception:  # noqa: BLE001 - 读不到就跳过，不为指代缺一条整段上下文
+            continue
+        title = _clip(getattr(task, "title", ""), TURN_CHARS)
+        if not title:
+            continue
+        seen.add(item_id)
+        items.append(ContextItem(id=item_id, title=title))
+    return tuple(items)
 
 
 def core_memory_text(memory: Any | None, query: str, *, consumer: str) -> str:
@@ -126,6 +180,38 @@ def core_memory_text(memory: Any | None, query: str, *, consumer: str) -> str:
         return ""
     block = memory.core_block(consumer=consumer, query=query)
     return getattr(block, "text", "") or ""
+
+
+def assemble_context(
+    app: Any,
+    *,
+    channel: str,
+    external_key: str,
+    query: str,
+    item_ids: Sequence[str] = (),
+    pending: str = "",
+    consumer: str = "repl",
+) -> str:
+    """高层组装：从 ``app`` 取账本 / 记忆 / 上一轮事务标题，拼成上下文文本。
+
+    Repl 与 Web 共用同一段组装，避免两边各写一份取数口径。各来源读不到
+    （账本 / 记忆 / tasks 未启用）就退化成空，门面不为读数失败陪葬；上下文
+    只改善听懂，不改写库闸门。
+    """
+    memory_text = core_memory_text(
+        getattr(app, "memory", None), query, consumer=consumer
+    )
+    items = resolve_items(getattr(app, "tasks", None), item_ids)
+    return render_context(
+        build_snapshot(
+            getattr(app, "conversations", None),
+            channel=channel,
+            external_key=external_key,
+            pending=pending,
+            memory=memory_text,
+            items=items,
+        )
+    )
 
 
 def render_context(snapshot: ContextSnapshot) -> str:
@@ -142,6 +228,10 @@ def render_context(snapshot: ContextSnapshot) -> str:
         lines.append(snapshot.memory.strip())
     if snapshot.pending:
         lines.append(f"（还有一条待归属的事：{snapshot.pending}）")
+    if snapshot.items:
+        lines.append("（上一条提到的事：）")
+        for item in snapshot.items:
+            lines.append(f"· {item.title}")
     for t in snapshot.turns:
         who = "我" if t.role == "user" else "助手"
         lines.append(f"{who}：{t.text}")

@@ -44,7 +44,7 @@ from ..services.memory import (
     MemoryMinimalPair,
     role_scope,
 )
-from ..services.context import build_snapshot, core_memory_text, render_context
+from ..services.context import assemble_context
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
     InputIntent,
@@ -3031,22 +3031,16 @@ class Repl:
         - ``memory`` 是 global 作用域、按 ``text`` 相关度选出的 core 记忆；
           角色作用域记忆不在这里带（走委派简报口径）。空记忆不注入。
         """
-        log = getattr(self.app, "conversations", None)
-        if log is None:
-            return ""
         channel, external_key = self._session_where()
         pending = self._pending.text if self._pending is not None else ""
-        memory_text = core_memory_text(
-            getattr(self.app, "memory", None), text, consumer="repl"
-        )
-        return render_context(
-            build_snapshot(
-                log,
-                channel=channel,
-                external_key=external_key,
-                pending=pending,
-                memory=memory_text,
-            )
+        return assemble_context(
+            self.app,
+            channel=channel,
+            external_key=external_key,
+            query=text,
+            item_ids=self._last_items,
+            pending=pending,
+            consumer="repl",
         )
 
     def _session_rows(self, log, *, include_archived: bool = False) -> list:

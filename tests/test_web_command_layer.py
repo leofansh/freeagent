@@ -177,3 +177,21 @@ def test_no_memory_means_web_context_is_blank(web, monkeypatch):
     monkeypatch.setattr(web.chat, "respond", _respond)
     _chat(web, "今天有什么安排")
     assert "约定" not in seen["context"] and "偏好" not in seen["context"]
+
+
+def test_web_context_carries_last_item_title(web, monkeypatch):
+    """Web 主路径把上一轮引用事务的标题带进快照，接住「第二个」指代。"""
+    from freeagent.services.chat import ChatReply, ChatReplyKind
+
+    role = web.roles.create("登录改动")
+    t = web.tasks.create("改登录页", [role.id])
+    seen: dict = {}
+
+    def _respond(text, *, context_ids=(), context="", **kw):
+        seen["context"] = context
+        return ChatReply(ChatReplyKind.ANSWER, "答")
+
+    monkeypatch.setattr(web.chat, "respond", _respond)
+    _chat(web, "第二个怎么弄", last_items=[t.id])
+    assert "改登录页" in seen["context"], "Web 上一轮引用标题没进上下文"
+    assert "上一条提到的事" in seen["context"]

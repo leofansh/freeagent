@@ -514,6 +514,15 @@ class TestMainPathCarriesMemory:
         ctx = r._build_context("今天有什么安排")
         assert "约定" not in ctx and "偏好" not in ctx
 
+    def test_main_path_context_carries_last_item_title(self, repl):
+        r, buf = repl
+        role = r.app.roles.create("工作")
+        t = r.app.tasks.create("改登录页", [role.id])
+        r._last_items = [t.id]
+        ctx = r._build_context("第二个怎么弄")
+        assert "改登录页" in ctx, "上一轮引用的事务标题没进上下文"
+        assert "上一条提到的事" in ctx
+
 
 # -- /memory stats：使用留痕（V1.98 / 3.7）---------------------------------- #
 
