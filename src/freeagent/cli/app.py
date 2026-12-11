@@ -3025,13 +3025,19 @@ class Repl:
 
         上下文只改善「听懂」，不改写库闸门；账本没启用 / 没绑会话 /
         流水为空都返回空串，门面不为读数失败陪葬。
+
+        ``pending`` 是这条线当前待归属的那句（等角色答案的记事原句）；
+        委派待定点 ``_pending_delegate`` 暂不带，结构留位。
         """
         log = getattr(self.app, "conversations", None)
         if log is None:
             return ""
         channel, external_key = self._session_where()
+        pending = self._pending.text if self._pending is not None else ""
         return render_context(
-            build_snapshot(log, channel=channel, external_key=external_key)
+            build_snapshot(
+                log, channel=channel, external_key=external_key, pending=pending
+            )
         )
 
     def _session_rows(self, log, *, include_archived: bool = False) -> list:

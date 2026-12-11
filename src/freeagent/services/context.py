@@ -56,7 +56,7 @@ class ContextSnapshot:
     """一条线的近期上下文快照。空快照表示「没读到可带的上下文」。"""
 
     turns: tuple[ContextTurn, ...] = ()
-    #: 这条线当前在等的事（追问 / 待定点）。本批次先由调用方按需填入原句。
+    #: 这条线当前待归属的事（等角色答案的记事原句 / 待定点）。调用方按需填入。
     pending: str = ""
 
     @property
@@ -122,7 +122,7 @@ def render_context(snapshot: ContextSnapshot) -> str:
         return ""
     lines: list[str] = []
     if snapshot.pending:
-        lines.append(f"（助手现在还在等用户回答：{snapshot.pending}）")
+        lines.append(f"（还有一条待归属的事：{snapshot.pending}）")
     for t in snapshot.turns:
         who = "我" if t.role == "user" else "助手"
         lines.append(f"{who}：{t.text}")

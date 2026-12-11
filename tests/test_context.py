@@ -58,6 +58,17 @@ class TestSnapshot:
         rendered = render_context(snap)
         assert "是哪个脉络？" in rendered
 
+    def test_pending_label_marks_unresolved(self, app: App) -> None:
+        snap = build_snapshot(
+            app.conversations,
+            channel="feishu",
+            external_key="oc_1",
+            pending="下午三点给张总打电话",
+        )
+        rendered = render_context(snap)
+        assert "待归属的事" in rendered
+        assert "下午三点给张总打电话" in rendered
+
     def test_recent_turns_are_ordered_and_clipped(self, app: App) -> None:
         for i in range(MAX_TURNS + 2):
             _exchange(app, "feishu", "oc_1", f"用户第 {i} 句", f"助手第 {i} 句")
