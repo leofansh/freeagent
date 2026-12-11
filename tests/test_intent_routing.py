@@ -26,8 +26,11 @@ from freeagent.services.llm.provider import (
     InputIntent,
     IntentGuess,
     IntentKind,
+    guess_to_input,
     read_intent,
     reconcile_intent,
+    resolve_intent,
+    rule_intent_guess,
 )
 from freeagent.services.intent import is_greeting
 
@@ -295,4 +298,79 @@ def test_existential_question_not_swallowed_by_verb_prefix():
     # 把「还有什么没做完的」吞成记事。这类是提问，不落写格；真记事（还债 /
     # 还书）仍由兜底落 RECORD，行为退化但不毁数据。
     assert read_intent("还有什么没做完的") is InputIntent.QUESTION
+
+
+# --------------------------------------------------------------------------- #
+# 主线解析接缝：开关门控，默认回落规则基线；模型意见过规则对账
+# --------------------------------------------------------------------------- #
+class _StubIntentLLM:
+    """只实现意图分类协议的桩，记录被问了几次。"""
+
+    def __init__(self, guess: IntentGuess) -> None:
+        self._guess = guess
+        self.calls = 0
+        self.can_classify_intent = True
+
+    def classify_intent(self, text: str) -> IntentGuess:
+        self.calls += 1
+        return self._guess
+
+
+RECORD_SENTENCE = "下周二要交的销售周报初稿"
+QUESTION_SENTENCE = "周报进展怎么样"
+
+
+class TestResolveIntent:
+    def test_off_never_consults_model(self):
+        llm = _StubIntentLLM(IntentGuess(kind=IntentKind.RECORD, source="model"))
+        got = resolve_intent(RECORD_SENTENCE, llm, enabled=False)
+        assert llm.calls == 0
+        assert got == rule_intent_guess(RECORD_SENTENCE)
+
+    def test_on_keeps_agreeing_model_record(self):
+        llm = _StubIntentLLM(
+            IntentGuess(kind=IntentKind.RECORD, confidence=0.8, source="model")
+        )
+        got = resolve_intent(RECORD_SENTENCE, llm, enabled=True)
+        assert got.kind is IntentKind.RECORD
+        assert got.source == "model"
+
+    def test_on_delegation_on_record_is_pushed_back(self):
+        # 规则记事句上模型误判委派，对账必须压回记事，不走委派追问。
+        llm = _StubIntentLLM(
+            IntentGuess(kind=IntentKind.DELEGATION, source="model")
+        )
+        got = resolve_intent(RECORD_SENTENCE, llm, enabled=True)
+        assert got.kind is IntentKind.RECORD
+        assert got.source == "rule"
+
+    def test_on_model_unknown_falls_back_to_baseline(self):
+        llm = _StubIntentLLM(
+            IntentGuess(kind=IntentKind.UNKNOWN, source="model")
+        )
+        got = resolve_intent(QUESTION_SENTENCE, llm, enabled=True)
+        assert got.kind is not IntentKind.UNKNOWN
+        assert got == rule_intent_guess(QUESTION_SENTENCE)
+
+    def test_on_model_error_falls_back_to_baseline(self):
+        class BadLLM:
+            can_classify_intent = True
+
+            def classify_intent(self, text: str):
+                raise RuntimeError("boom")
+
+        got = resolve_intent(QUESTION_SENTENCE, BadLLM(), enabled=True)
+        assert got == rule_intent_guess(QUESTION_SENTENCE)
+
+    def test_rules_provider_is_never_consulted_even_when_on(self):
+        rules = RuleBasedProvider()
+        got = resolve_intent(RECORD_SENTENCE, rules, enabled=True)
+        assert got == rule_intent_guess(RECORD_SENTENCE)
+
+    def test_guess_to_input_mapping(self):
+        assert guess_to_input(IntentGuess(kind=IntentKind.QUESTION)) is InputIntent.QUESTION
+        assert guess_to_input(IntentGuess(kind=IntentKind.UPDATE)) is InputIntent.MUTATE
+        assert guess_to_input(IntentGuess(kind=IntentKind.RECORD)) is InputIntent.RECORD
+        # 委派落到既有三分支按记事保守处理（委派走既有 parse_delegation 流）。
+        assert guess_to_input(IntentGuess(kind=IntentKind.DELEGATION)) is InputIntent.RECORD
 

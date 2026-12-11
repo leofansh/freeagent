@@ -36,6 +36,9 @@ __all__ = [
     "query_shaped",
     "is_question_like",
     "reconcile_intent",
+    "rule_intent_guess",
+    "resolve_intent",
+    "guess_to_input",
     "WRITING_INTENT_KINDS",
     "NOT_A_TASK_HINT",
     "CANNOT_MUTATE_HINT",
@@ -381,6 +384,56 @@ def reconcile_intent(guess: IntentGuess, text: str) -> IntentGuess:
             note="规则后置对账：记事压回，不走改已有 / 委派",
         )
     return guess
+
+
+def rule_intent_guess(text: str) -> IntentGuess:
+    """规则基线意图意见（与探针 ``rules_intent`` 同源），``source="rule"``。
+
+    模型拿不到意见 / 开关关时，主线回落这一份；它和既有 ``read_intent``
+    三分支一一对应，不新增行为。
+    """
+    if is_greeting(text):
+        kind = IntentKind.GREETING
+    else:
+        base = read_intent(text)
+        if base is InputIntent.QUESTION:
+            kind = IntentKind.QUESTION
+        elif base is InputIntent.MUTATE:
+            kind = IntentKind.UPDATE
+        else:
+            kind = IntentKind.RECORD
+    return IntentGuess(kind=kind, confidence=0.0, source="rule")
+
+
+def resolve_intent(text: str, llm, *, enabled: bool) -> IntentGuess:
+    """主线意图解析的唯一入口。
+
+    - 开关开、且模型给得出**非 unknown** 意见 → 模型意见过规则后置对账；
+    - 其余情况（开关关 / 模型无意见 / 模型 unknown / 降级）→ 回落规则基线。
+
+    模型 ``unknown`` 不是冲突，也不该被当成一个写格；按拿不准处理，交回基线。
+    """
+    if enabled and llm is not None and getattr(llm, "can_classify_intent", False):
+        try:
+            guess = llm.classify_intent(text)
+        except Exception:  # 模型降级 / 传输失败：回落规则基线，主线不崩
+            return rule_intent_guess(text)
+        if guess.kind is not IntentKind.UNKNOWN and guess.source != "none":
+            return reconcile_intent(guess, text)
+    return rule_intent_guess(text)
+
+
+def guess_to_input(guess: IntentGuess) -> InputIntent:
+    """粗分类映射回既有三分支（记事 / 提问 / 改已有）。
+
+    委派在 Repl 里走既有 ``parse_delegation`` 委派流；落到这一步的委派
+    意见按记事保守处理，不新造写口。招呼在入口已被 ``is_greeting`` 截走。
+    """
+    if guess.kind is IntentKind.QUESTION:
+        return InputIntent.QUESTION
+    if guess.kind is IntentKind.UPDATE:
+        return InputIntent.MUTATE
+    return InputIntent.RECORD
 
 
 NOT_A_TASK_HINT = (

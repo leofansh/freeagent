@@ -59,15 +59,29 @@ class StubLLM:
     分界，混起来会让离线时每个问句都被当成「没匹配」。
     """
 
-    def __init__(self, *, pick: Any = None, can: bool = True, boom: bool = False):
+    def __init__(
+        self, *, pick: Any = None, can: bool = True, boom: bool = False,
+        intent_kind: Any = None,
+    ):
         self._pick = pick
         self._can = can
         self._boom = boom
+        self._intent_kind = intent_kind
         self.calls: list[str] = []
+        self.intent_calls: list[str] = []
 
     @property
     def can_select_view(self) -> bool:
         return self._can
+
+    @property
+    def can_classify_intent(self) -> bool:
+        return self._intent_kind is not None
+
+    def classify_intent(self, text: str):
+        from freeagent.services.llm.provider import IntentGuess, IntentKind
+        self.intent_calls.append(text)
+        return IntentGuess(kind=self._intent_kind, confidence=0.8, source="model")
 
     def select_view(self, text: str, views: Sequence[tuple[str, str]]) -> str | None:
         self.calls.append(text)
@@ -94,7 +108,7 @@ class StubLLM:
         return ""
 
 
-def _app(tmp_path, llm, *, view_routing: bool = True):
+def _app(tmp_path, llm, *, view_routing: bool = True, intent_routing: bool = False):
     """建一套带桩模型的环境。
 
     ``view_routing`` 默认**显式打开**：生产默认是关的（实测没赢，见
@@ -104,7 +118,9 @@ def _app(tmp_path, llm, *, view_routing: bool = True):
     """
     app = build_app(
         tmp_path / "a.db", clock=FrozenClock(NOW), llm=llm,
-        config=Config(llm_view_routing=view_routing),
+        config=Config(
+            llm_view_routing=view_routing, llm_intent_routing=intent_routing
+        ),
     )
     work = app.roles.create("工作项目A", note="销售 周报 客户")
     family = app.roles.create("家庭", note="孩子 学校 材料")
@@ -405,3 +421,29 @@ class TestReplUsesTheSameRouting:
         before = [t.title for t in app.tasks.list_all()]
         Repl(app, out=io.StringIO())._dispatch("全部未结束的事")
         assert [t.title for t in app.tasks.list_all()] == before, "选路说「读」却写了"
+
+
+# =============================================================================
+# 意图解析接缝：开关在调度入口真被读取（不是死接线）
+# =============================================================================
+class TestIntentRoutingSwitchIsReadAtDispatch:
+    def test_on_chat_consults_the_intent_model(self, tmp_path):
+        from freeagent.services.llm.provider import IntentKind
+        llm = StubLLM(pick="all", intent_kind=IntentKind.QUESTION)
+        app = _app(tmp_path, llm, intent_routing=True)
+        app.chat.respond("今天该做什么？")
+        assert llm.intent_calls, "开关开着却没问模型意图"
+
+    def test_off_chat_never_consults_the_intent_model(self, tmp_path):
+        from freeagent.services.llm.provider import IntentKind
+        llm = StubLLM(pick="all", intent_kind=IntentKind.QUESTION)
+        app = _app(tmp_path, llm, intent_routing=False)
+        app.chat.respond("今天该做什么？")
+        assert llm.intent_calls == [], "开关关着仍被模型问意图"
+
+    def test_repl_off_still_does_not_consult(self, tmp_path):
+        from freeagent.services.llm.provider import IntentKind
+        llm = StubLLM(pick="all", intent_kind=IntentKind.QUESTION)
+        app = _app(tmp_path, llm, intent_routing=False)
+        Repl(app, out=io.StringIO())._dispatch("今天该做什么？")
+        assert llm.intent_calls == [], "Repl 关着开关仍问了模型意图"

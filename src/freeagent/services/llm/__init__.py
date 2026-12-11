@@ -24,8 +24,10 @@ from .provider import (
     RoleHint,
     SignalRef,
     TaskRef,
+    guess_to_input,
     is_question_like,
     read_intent,
+    resolve_intent,
 )
 from .rules import ROLE_KEEP_MIN, ROLE_MATCH_THRESHOLD, RuleBasedProvider
 from .providers import PROVIDERS, ProviderProfile, get_profile
@@ -57,8 +59,10 @@ __all__ = [
     "build_provider",
     "default_provider",
     "get_profile",
+    "guess_to_input",
     "is_question_like",
     "read_intent",
+    "resolve_intent",
 ]
 
 

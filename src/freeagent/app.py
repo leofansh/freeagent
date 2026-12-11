@@ -485,6 +485,9 @@ def build_app(
         view_routing=(
             the_config.llm_view_routing if the_config is not None else False
         ),
+        intent_routing=(
+            the_config.llm_intent_routing if the_config is not None else False
+        ),
         # 能力问答**由 LLM 路由**：把 ``the_llm`` 一并给路由器，规则
         # 不参与判断（见 services/capability.py 的模块文档）。
         capabilities=_capability_view(the_config),

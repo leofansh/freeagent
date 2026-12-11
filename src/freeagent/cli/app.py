@@ -49,7 +49,9 @@ from ..services.llm import (
     NOT_A_TASK_HINT,
     InputIntent,
     RoleHint,
+    guess_to_input,
     read_intent,
+    resolve_intent,
 )
 from ..services.llm.deepseek import DeepSeekProvider
 from ..services.principal import PrincipalService
@@ -1080,7 +1082,11 @@ class Repl:
         if self._maybe_delegation(text):
             return True
 
-        intent = read_intent(text)
+        intent_enabled = bool(
+            self.app.config and self.app.config.llm_intent_routing
+        )
+        guess = resolve_intent(text, self.app.llm, enabled=intent_enabled)
+        intent = guess_to_input(guess)
         if intent is InputIntent.QUESTION:
             # 问句要**回答**，不是拒绝。
             #

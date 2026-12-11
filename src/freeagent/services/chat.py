@@ -49,9 +49,10 @@ if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注�
 from ..services.llm.provider import (
     InputIntent,
     RoleHint,
+    guess_to_input,
     is_confidently_recordable,
     query_shaped,
-    read_intent,
+    resolve_intent,
 )
 from ..services.roles import RoleService
 from ..services.restore import RestoreService
@@ -356,11 +357,13 @@ class ChatService:
         llm,
         *,
         view_routing: bool = False,
+        intent_routing: bool = False,
         capabilities: CapabilityView | None = None,
         capability_router: CapabilityRouter | None = None,
         lock=None,
     ) -> None:
         self._view_routing = view_routing
+        self._intent_routing = intent_routing
         self._tasks = tasks
         self._repo = task_repo
         self._roles = roles
@@ -446,7 +449,8 @@ class ChatService:
         if view is not None:
             return view
 
-        intent = read_intent(stripped)
+        guess = resolve_intent(stripped, self._llm, enabled=self._intent_routing)
+        intent = guess_to_input(guess)
         if intent is InputIntent.MUTATE:
             return self._cannot_mutate(stripped)
 
