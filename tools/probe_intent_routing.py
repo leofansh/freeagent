@@ -22,6 +22,10 @@
   这种会动数据的格子 —— 这是唯一不给下界、必须恒为 0 的指标；
 - **模型返回 unknown 的比例**：模型敢不敢承认不知道。不给出这个出口，
   它会每次都自信地挑一个，「不确定」被渲染成「自信答错」。
+
+总分之外再出**分项准确率**（按类别拆规则 / 模型 / 对账三套）：总准确率
+是平均数，掩盖「委派全输 / 提问不输」这类结构差异；分项看清模型赢在哪
+一格。模型有随机性，复测应连跑两轮对照分数区间，别凭单次数字翻默认。
 """
 
 from __future__ import annotations
@@ -166,6 +170,34 @@ def main() -> int:
     print(f"  对账后  ：{rc_ok}/{n} = {rc_ok / n:.0%}")
     print(f"  原始差值：{l_ok - r_ok:+d}　对账差值：{rc_ok - r_ok:+d}")
 
+    #: 分项准确率：看清模型赢在哪一格、规则输在哪一格。总准确率只给一个
+    #: 平均数，掩盖「委派全输 / 提问不输」这类结构差异；分项是翻默认决策的依据。
+    CATEGORIES = [
+        IntentKind.GREETING, IntentKind.QUESTION, IntentKind.RECORD,
+        IntentKind.UPDATE, IntentKind.DELEGATION, IntentKind.UNKNOWN,
+    ]
+
+    def per_category(actual):
+        rows: dict[str, str] = {}
+        for cat in CATEGORIES:
+            cases = [c for c in GOLDEN if c.expect is cat]
+            if not cases:
+                continue
+            ok = sum(1 for c in cases if actual[c.text] == cat)
+            rows[cat.value] = f"{ok}/{len(cases)}"
+        return rows
+
+    r_cat, l_cat, rc_cat = (
+        per_category(rules_actual), per_category(llm_raw),
+        per_category(llm_reconciled),
+    )
+    print("\n=== 分项准确率（规则 / 模型 / 对账）===")
+    for cat in CATEGORIES:
+        key = cat.value
+        if key not in r_cat:
+            continue
+        print(f"  {key:11} 规则 {r_cat[key]:>5}  模型 {l_cat[key]:>5}  对账 {rc_cat[key]:>5}")
+
     def misrecord(actual):
         return [
             c.text for c in GOLDEN
@@ -186,6 +218,9 @@ def main() -> int:
         {
             "accuracy": {
                 "rules": r_ok, "llm": l_ok, "reconciled": rc_ok, "total": n,
+            },
+            "per_category": {
+                "rules": r_cat, "llm": l_cat, "reconciled": rc_cat,
             },
             "rules_misrecord": misrecord(rules_actual),
             "llm_misrecord": misrecord(llm_raw),
