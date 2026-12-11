@@ -47,6 +47,7 @@ from ..services.memory import (
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
     InputIntent,
+    IntentKind,
     RoleHint,
     guess_to_input,
     read_intent,
@@ -1085,6 +1086,17 @@ class Repl:
             self.app.config and self.app.config.llm_intent_routing
         )
         guess = resolve_intent(text, self.app.llm, enabled=intent_enabled)
+        if guess.kind is IntentKind.UNKNOWN:
+            # 模型拿不准：交同一份 ChatService 出中性澄清，不强行记一条事务。
+            reply = self.app.chat.respond(text, context_ids=self._last_items)
+            self._say(reply.text)
+            self._last_items = [item.task_id for item in reply.items]
+            self._last_choices = (
+                tuple(reply.suggestions)
+                if reply.kind is ChatReplyKind.CLARIFY
+                else ()
+            )
+            return True
         intent = guess_to_input(guess)
         if intent is InputIntent.QUESTION:
             # 问句要**回答**，不是拒绝。

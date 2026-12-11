@@ -220,14 +220,16 @@ _RECORD_MIN_LEN = 10
 #: 时间/紧迫标记。**正向**表：加词只会让更多句子**更愿意被记**，
 #: 那是我们要的方向（反之做成负向黑名单，加词会让系统更爱乱记）。
 #:
-#: 刻意包含「要交」「得」「需要」这类不带具体时间的紧迫词 ——
+#: 刻意包含「要交」「记得」「务必」这类不带具体时间的紧迫词 ——
 #: 「下周二要交的销售周报初稿」既有日期也有「要交」，任一命中即可。
 _RECORD_TIME_MARKS = (
-    "下周", "下个", "下周", "本周", "这周", "明天", "后天", "今天", "昨天",
+    "下周", "下个", "本周", "这周", "明天", "后天", "今天", "昨天",
     "月底", "月初", "早上", "上午", "中午", "下午", "晚上", "今晚", "明早",
     "点", "号", "月", "号前", "之前", "之前要", "别忘", "记得", "务必",
-    "要交", "截止", "deadline", "要写", "要做", "要买", "要发", "得",
+    "要交", "截止", "deadline", "要写", "要做", "要买", "要发",
 )
+# 注意：不收单字「得」——它会被子串命中「觉得 / 心得 / 得到」，把
+# 「你觉得呢」这类反问误判成有时间标记的事务（真机误记成等候事务）。
 
 
 def is_confidently_recordable(text: str) -> bool:
@@ -292,6 +294,15 @@ def read_intent(text: str) -> InputIntent:
         return InputIntent.MUTATE
 
     if stripped[-1] in "？?" or stripped.startswith(_QUESTION_PREFIXES):
+        return InputIntent.QUESTION
+
+    # 句尾「吗」：「这个方案靠谱吗」不带问号也是 yes/no 问句。问句只读不落库，
+    # 判错方向顶多是多答一句，不会造出脏事务 —— 与「把问句记成等候事务」的
+    # 污染方向相反，这里可以放宽。「呢」不收：「你觉得呢」这类裸 prompt 仍
+    # 回落兜底，交给澄清/模型层，不在规则里硬判。
+    core = stripped.rstrip("？?！!。.，, ")
+    if (core and core[-1] == "吗"
+            and not core.startswith(_TASK_VERB_PREFIXES)):
         return InputIntent.QUESTION
 
     if (len(stripped) <= 14
@@ -418,8 +429,13 @@ def resolve_intent(text: str, llm, *, enabled: bool) -> IntentGuess:
             guess = llm.classify_intent(text)
         except Exception:  # 模型降级 / 传输失败：回落规则基线，主线不崩
             return rule_intent_guess(text)
-        if guess.kind is not IntentKind.UNKNOWN and guess.source != "none":
-            return reconcile_intent(guess, text)
+        if guess.source == "none":
+            return rule_intent_guess(text)
+        if guess.kind is IntentKind.UNKNOWN:
+            # 拿不准不是冲突：原样交回上层转澄清，不压回规则记事 —— 压回记事
+            # 会把「我没听懂」伪装成一条事务，失败方向必须是「问」。
+            return guess
+        return reconcile_intent(guess, text)
     return rule_intent_guess(text)
 
 

@@ -434,6 +434,16 @@ class TestIntentRoutingSwitchIsReadAtDispatch:
         app.chat.respond("今天该做什么？")
         assert llm.intent_calls, "开关开着却没问模型意图"
 
+    def test_on_unknown_chat_clarifies_without_writing(self, tmp_path):
+        from freeagent.services.chat import ChatReplyKind
+        from freeagent.services.llm.provider import IntentKind
+        llm = StubLLM(pick=None, can=False, intent_kind=IntentKind.UNKNOWN)
+        app = _app(tmp_path, llm, intent_routing=True)
+        before = [t.title for t in app.tasks.list_all()]
+        reply = app.chat.respond("你觉得呢")
+        assert reply.kind is ChatReplyKind.CLARIFY
+        assert [t.title for t in app.tasks.list_all()] == before, "拿不准被记成事务"
+
     def test_off_chat_never_consults_the_intent_model(self, tmp_path):
         from freeagent.services.llm.provider import IntentKind
         llm = StubLLM(pick="all", intent_kind=IntentKind.QUESTION)

@@ -48,6 +48,7 @@ if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注�
     from .capability import CapabilityRouter, CapabilityView
 from ..services.llm.provider import (
     InputIntent,
+    IntentKind,
     RoleHint,
     guess_to_input,
     is_confidently_recordable,
@@ -450,6 +451,9 @@ class ChatService:
             return view
 
         guess = resolve_intent(stripped, self._llm, enabled=self._intent_routing)
+        if guess.kind is IntentKind.UNKNOWN:
+            # 模型拿不准：不替他决定记不记，给中性澄清（失败方向是「问」）。
+            return self._clarify(stripped)
         intent = guess_to_input(guess)
         if intent is InputIntent.MUTATE:
             return self._cannot_mutate(stripped)

@@ -344,12 +344,20 @@ class TestResolveIntent:
         assert got.kind is IntentKind.RECORD
         assert got.source == "rule"
 
-    def test_on_model_unknown_falls_back_to_baseline(self):
+    def test_on_model_unknown_is_preserved_for_clarify(self):
         llm = _StubIntentLLM(
             IntentGuess(kind=IntentKind.UNKNOWN, source="model")
         )
         got = resolve_intent(QUESTION_SENTENCE, llm, enabled=True)
-        assert got.kind is not IntentKind.UNKNOWN
+        # 拿不准原样交回上层转澄清，不压回规则记事（失败方向是「问」）。
+        assert got.kind is IntentKind.UNKNOWN
+        assert got.source == "model"
+
+    def test_on_model_no_opinion_falls_back_to_baseline(self):
+        llm = _StubIntentLLM(
+            IntentGuess(kind=IntentKind.UNKNOWN, source="none")
+        )
+        got = resolve_intent(QUESTION_SENTENCE, llm, enabled=True)
         assert got == rule_intent_guess(QUESTION_SENTENCE)
 
     def test_on_model_error_falls_back_to_baseline(self):
