@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 __all__ = [
     "ContextTurn",
@@ -58,10 +58,13 @@ class ContextSnapshot:
     turns: tuple[ContextTurn, ...] = ()
     #: 这条线当前待归属的事（等角色答案的记事原句 / 待定点）。调用方按需填入。
     pending: str = ""
+    #: 相关 core 记忆文本（global 作用域，按当前句相关度选）。调用方从
+    #: memory 服务取出后传入；本模块不碰存储。空串 = 没带记忆。
+    memory: str = ""
 
     @property
     def empty(self) -> bool:
-        return not self.turns and not self.pending
+        return not self.turns and not self.pending and not self.memory
 
 
 class ConversationLogLike(Protocol):
@@ -85,22 +88,23 @@ def build_snapshot(
     channel: str,
     external_key: str,
     pending: str = "",
+    memory: str = "",
     max_turns: int = MAX_TURNS,
     turn_chars: int = TURN_CHARS,
 ) -> ContextSnapshot:
     """从会话账本取最近几轮，剪裁成快照。
 
     读不到账本 / 没绑过会话 / 空流水 → **空快照**（门面不为读数失败陪葬）；
-    ``pending`` 即使空也原样保留，渲染时自行判断是否输出。
+    ``pending`` / ``memory`` 即使空也原样保留，渲染时自行判断是否输出。
     """
     if log is None:
-        return ContextSnapshot()
+        return ContextSnapshot(memory=memory)
     conv = log.by_key(channel, external_key)
     if conv is None:
-        return ContextSnapshot(pending=pending)
+        return ContextSnapshot(pending=pending, memory=memory)
     conv_id = getattr(conv, "id", None)
     if not conv_id:
-        return ContextSnapshot(pending=pending)
+        return ContextSnapshot(pending=pending, memory=memory)
     turns_raw = log.recent(conv_id, limit=max(1, int(max_turns)))
     turns: list[ContextTurn] = []
     for t in turns_raw:
@@ -109,7 +113,19 @@ def build_snapshot(
         if not text:
             continue
         turns.append(ContextTurn(role=role, text=text))
-    return ContextSnapshot(turns=tuple(turns), pending=pending)
+    return ContextSnapshot(turns=tuple(turns), pending=pending, memory=memory)
+
+
+def core_memory_text(memory: Any | None, query: str, *, consumer: str) -> str:
+    """从 memory 服务取 global core 记忆文本；没装 memory / 空记忆返回空串。
+
+    只 duck-type 一个 ``core_block(consumer=, query=)`` 方法，不 import 存储层。
+    记忆自带「可能过期，以当前为准」定性，这里原样返回，不另拼。
+    """
+    if memory is None:
+        return ""
+    block = memory.core_block(consumer=consumer, query=query)
+    return getattr(block, "text", "") or ""
 
 
 def render_context(snapshot: ContextSnapshot) -> str:
@@ -121,6 +137,9 @@ def render_context(snapshot: ContextSnapshot) -> str:
     if snapshot.empty:
         return ""
     lines: list[str] = []
+    if snapshot.memory.strip():
+        # core_block 自带「可能过期，以当前为准」定性，这里只原样带出。
+        lines.append(snapshot.memory.strip())
     if snapshot.pending:
         lines.append(f"（还有一条待归属的事：{snapshot.pending}）")
     for t in snapshot.turns:

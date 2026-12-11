@@ -494,6 +494,27 @@ class TestAskCarriesMemory:
         assert "带上了你记下的记忆" not in out, "空记忆还打印 —— 噪音"
 
 
+class TestMainPathCarriesMemory:
+    """白话主路径（Repl 组装上下文）也带上 global core 记忆。
+
+    `/ask` 是纯问答旁路；记事 / 提问 / 改已有事务这条主路径此前只带近期
+    流水，没带用户记下的画像与偏好。这里钉住组装处把 global 记忆并入快照，
+    且定性（「可能过期，以当前为准」）原样保留。
+    """
+
+    def test_main_path_context_carries_global_memory(self, repl):
+        r, buf = repl
+        r.app.memory.add("回复先给结论", kind="约定")
+        ctx = r._build_context("今天有什么安排")
+        assert "回复先给结论" in ctx, "主路径上下文没带上 global 约定"
+        assert "可能过期" in ctx, "定性没了 —— 拿旧约定冒充当前规则"
+
+    def test_empty_memory_leaves_context_without_memory(self, repl):
+        r, buf = repl
+        ctx = r._build_context("今天有什么安排")
+        assert "约定" not in ctx and "偏好" not in ctx
+
+
 # -- /memory stats：使用留痕（V1.98 / 3.7）---------------------------------- #
 
 class TestMemoryStats:

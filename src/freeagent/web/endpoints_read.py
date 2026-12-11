@@ -18,7 +18,7 @@ import io
 from ..app import App
 from ..cli.app import CHANNEL_WEB
 from ..domain import FreeAgentError
-from ..services.context import build_snapshot, render_context
+from ..services.context import build_snapshot, core_memory_text, render_context
 from ..services.sorting import score_and_sort
 from .commands import WEB_CHAT_ID, command_payload, is_planning, wants_repl
 from . import serialize, serialize_api
@@ -186,11 +186,14 @@ def chat(app: App, body: dict) -> dict:
         return command_payload(app, text)
     # Web 只有一个位置，键就是 WEB_CHAT_ID；组装这条线的近期对话，
     # 帮模型理解指代 / 省略（读不到账本 → 空上下文，行为与从前一致）。
+    # 顺带带上 global 相关 core 记忆；空记忆不注入。
+    memory_text = core_memory_text(getattr(app, "memory", None), text, consumer="web")
     ctx = render_context(
         build_snapshot(
             getattr(app, "conversations", None),
             channel=CHANNEL_WEB,
             external_key=WEB_CHAT_ID,
+            memory=memory_text,
         )
     )
     return serialize_api.chat_payload(

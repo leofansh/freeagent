@@ -138,3 +138,42 @@ def test_last_items_validation_still_applies(web):
     """``last_items`` 的类型校验**不能**因为提前分流而被绕过。"""
     with pytest.raises(Exception):
         E.chat(web, {"text": "改一下 README", "last_items": "不是数组"})
+
+
+# --------------------------------------------------------------------------- #
+# 主路径上下文：带上 global core 记忆（画像 / 偏好）
+# --------------------------------------------------------------------------- #
+def test_plain_question_injects_global_memory(web, monkeypatch):
+    """白话主路径把 global 作用域相关 core 记忆带进 ChatService 上下文。
+
+    与 Repl 同一套快照组装；记忆只改善听懂，空记忆不注入。定性
+    （「可能过期，以当前为准」）由 core_block 自带，端点不另拼。
+    """
+    from freeagent.services.chat import ChatReply, ChatReplyKind
+
+    web.memory.add("回复先给结论", kind="约定")
+    seen: dict = {}
+
+    def _respond(text, *, context_ids=(), context="", **kw):
+        seen["context"] = context
+        return ChatReply(ChatReplyKind.ANSWER, "答")
+
+    monkeypatch.setattr(web.chat, "respond", _respond)
+    _chat(web, "今天有什么安排")
+    assert "回复先给结论" in seen["context"], "Web 主路径没带上 global 约定"
+    assert "可能过期" in seen["context"], "定性没了 —— 拿旧约定冒充当前规则"
+
+
+def test_no_memory_means_web_context_is_blank(web, monkeypatch):
+    """一条记忆都没记时，上下文里不偷偷塞东西。"""
+    from freeagent.services.chat import ChatReply, ChatReplyKind
+
+    seen: dict = {}
+
+    def _respond(text, *, context_ids=(), context="", **kw):
+        seen["context"] = context
+        return ChatReply(ChatReplyKind.ANSWER, "答")
+
+    monkeypatch.setattr(web.chat, "respond", _respond)
+    _chat(web, "今天有什么安排")
+    assert "约定" not in seen["context"] and "偏好" not in seen["context"]

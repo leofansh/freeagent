@@ -58,6 +58,30 @@ class TestSnapshot:
         rendered = render_context(snap)
         assert "是哪个脉络？" in rendered
 
+    def test_memory_block_is_passed_and_rendered_first(self, app: App) -> None:
+        _exchange(app, "feishu", "oc_1", "登录页怎么改", "这是委派")
+        snap = build_snapshot(
+            app.conversations,
+            channel="feishu",
+            external_key="oc_1",
+            memory="之前记下的偏好：早上先看报价",
+        )
+        rendered = render_context(snap)
+        lines = rendered.splitlines()
+        assert lines[0] == "近期对话："
+        # 记忆块排在近期流水之前。
+        assert lines[1] == "之前记下的偏好：早上先看报价"
+        assert "我：登录页怎么改" in rendered
+
+    def test_blank_memory_is_not_injected(self, app: App) -> None:
+        _exchange(app, "feishu", "oc_1", "登录页怎么改", "这是委派")
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1", memory="   "
+        )
+        rendered = render_context(snap)
+        assert "偏好" not in rendered
+        assert "我：登录页怎么改" in rendered
+
     def test_pending_label_marks_unresolved(self, app: App) -> None:
         snap = build_snapshot(
             app.conversations,

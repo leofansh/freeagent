@@ -44,7 +44,7 @@ from ..services.memory import (
     MemoryMinimalPair,
     role_scope,
 )
-from ..services.context import build_snapshot, render_context
+from ..services.context import build_snapshot, core_memory_text, render_context
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
     InputIntent,
@@ -1066,7 +1066,7 @@ class Repl:
         # 就被绕过了：「全部未结束的事」没有疑问词，read_intent 判成
         # RECORD，于是这里根本不会去问，直接建出一条垃圾事务。
         # 实测就是这么发现的（见 tests/test_routing_eval.py）。
-        ctx = self._build_context()
+        ctx = self._build_context(text)
         view = self.app.chat.try_view(text, context=ctx)
         if view is not None:
             self._say(view.text)
@@ -1175,7 +1175,7 @@ class Repl:
             # 当成角色答案取消掉。原始那条仍在等角色答案，故把待答挂回，
             # 不丢上下文（与 _natural 问句分支同一份 ChatService）。
             reply = self.app.chat.respond(
-                line, context_ids=self._last_items, context=self._build_context()
+                line, context_ids=self._last_items, context=self._build_context(line)
             )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
@@ -3020,23 +3020,32 @@ class Repl:
             return CHANNEL_TERMINAL, "terminal:local"
         return ctx.channel, (ctx.conversation_key or ctx.chat_id)
 
-    def _build_context(self) -> str:
+    def _build_context(self, text: str = "") -> str:
         """组装这条线的近期对话，供模型理解指代 / 省略；读不到返回空串。
 
         上下文只改善「听懂」，不改写库闸门；账本没启用 / 没绑会话 /
         流水为空都返回空串，门面不为读数失败陪葬。
 
-        ``pending`` 是这条线当前待归属的那句（等角色答案的记事原句）；
-        委派待定点 ``_pending_delegate`` 暂不带，结构留位。
+        - ``pending`` 是这条线当前待归属的那句（等角色答案的记事原句）；
+          委派待定点 ``_pending_delegate`` 暂不带，结构留位。
+        - ``memory`` 是 global 作用域、按 ``text`` 相关度选出的 core 记忆；
+          角色作用域记忆不在这里带（走委派简报口径）。空记忆不注入。
         """
         log = getattr(self.app, "conversations", None)
         if log is None:
             return ""
         channel, external_key = self._session_where()
         pending = self._pending.text if self._pending is not None else ""
+        memory_text = core_memory_text(
+            getattr(self.app, "memory", None), text, consumer="repl"
+        )
         return render_context(
             build_snapshot(
-                log, channel=channel, external_key=external_key, pending=pending
+                log,
+                channel=channel,
+                external_key=external_key,
+                pending=pending,
+                memory=memory_text,
             )
         )
 
