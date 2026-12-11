@@ -23,7 +23,9 @@ from freeagent.app import App
 from freeagent.services.context import (
     MAX_TURNS,
     TURN_CHARS,
+    assemble_context,
     build_snapshot,
+    core_memory_text,
     render_context,
     resolve_items,
 )
@@ -31,15 +33,22 @@ from freeagent.services.conversation_log import ROLE_BOT, ROLE_USER
 
 
 class _FakeTasks:
-    """duck-type TaskService：按 id 给标题，读不到抛 KeyError。"""
+    """duck-type TaskService：按 id 给标题与归属角色，读不到抛 KeyError。
 
-    def __init__(self, rows: dict[str, str]) -> None:
+    行值可以是纯标题字符串，或 ``(标题, 角色id序列)`` 二元组。
+    """
+
+    def __init__(self, rows: dict[str, object]) -> None:
         self._rows = rows
 
     def get(self, task_id: str) -> SimpleNamespace:
         if task_id not in self._rows:
             raise KeyError(task_id)
-        return SimpleNamespace(title=self._rows[task_id])
+        value = self._rows[task_id]
+        if isinstance(value, tuple):
+            title, role_ids = value
+            return SimpleNamespace(title=title, role_ids=tuple(role_ids))
+        return SimpleNamespace(title=value, role_ids=())
 
 
 def _exchange(app: App, channel: str, key: str, said: str, reply: str) -> None:
@@ -172,6 +181,55 @@ class TestSnapshot:
     def test_resolve_items_empty_tasks_or_ids(self) -> None:
         assert resolve_items(None, ["t1"]) == ()
         assert resolve_items(_FakeTasks({}), []) == ()
+
+    def test_resolve_items_carries_and_cleans_role_ids(self) -> None:
+        tasks = _FakeTasks({
+            "t1": ("写周报", ("r1", "r1", "  ", "")),
+            "t2": ("订会议室", ()),
+        })
+        items = resolve_items(tasks, ["t1", "t2"])
+        assert items[0].role_ids == ("r1",)
+        assert items[1].role_ids == ()
+
+    def test_core_memory_text_passes_role_ids(self) -> None:
+        seen: dict[str, object] = {}
+
+        class _FakeMemory:
+            def core_block(self, *, consumer: str, query: str, role_ids: tuple[str, ...]):
+                seen["consumer"] = consumer
+                seen["query"] = query
+                seen["role_ids"] = role_ids
+                return SimpleNamespace(text="角色约定：先看报价")
+
+        text = core_memory_text(
+            _FakeMemory(), "周报怎么写", consumer="repl", role_ids=["r1", "r1"]
+        )
+        assert "角色约定：先看报价" in text
+        assert seen["role_ids"] == ("r1",)
+        assert seen["consumer"] == "repl"
+
+    def test_assemble_context_collects_role_ids_for_memory(self) -> None:
+        seen: dict[str, object] = {}
+
+        class _FakeMemory:
+            def core_block(self, *, consumer: str, query: str, role_ids: tuple[str, ...]):
+                seen["role_ids"] = role_ids
+                return SimpleNamespace(text="")
+
+        fake_app = SimpleNamespace(
+            conversations=None,
+            memory=_FakeMemory(),
+            tasks=_FakeTasks({
+                "t1": ("写周报", ("r1",)),
+                "t2": ("订会议室", ("r2", "r1")),
+            }),
+        )
+        assemble_context(
+            fake_app, channel="feishu", external_key="oc_1",
+            query="接着说", item_ids=["t1", "t2"], consumer="repl",
+        )
+        # 两条事务的角色合并去重、保序。
+        assert seen["role_ids"] == ("r1", "r2")
 
     def test_items_are_rendered_after_pending(self, app: App) -> None:
         _exchange(app, "feishu", "oc_1", "登录页怎么改", "这是委派")

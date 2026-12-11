@@ -3028,8 +3028,8 @@ class Repl:
 
         - ``pending`` 是这条线当前待归属的那句（等角色答案的记事原句）；
           委派待定点 ``_pending_delegate`` 暂不带，结构留位。
-        - ``memory`` 是 global 作用域、按 ``text`` 相关度选出的 core 记忆；
-          角色作用域记忆不在这里带（走委派简报口径）。空记忆不注入。
+        - ``memory`` 是 global 作用域、按 ``text`` 相关度选出的 core 记忆，
+          并汇总上一轮引用事务的归属角色，把角色约定一并召回；空记忆不注入。
         """
         channel, external_key = self._session_where()
         pending = self._pending.text if self._pending is not None else ""

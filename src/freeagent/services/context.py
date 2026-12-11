@@ -57,14 +57,18 @@ class ContextTurn:
 
 @dataclass(frozen=True, slots=True)
 class ContextItem:
-    """上一轮答复引用到的一条事务（``id`` + 短标题）。
+    """上一轮答复引用到的一条事务（``id`` + 短标题 + 归属角色）。
 
     用来让模型接住「第二个」「那个会议」这类指代：它知道上一条在说什么事，
     而不是只看到一串 id。标题已裁剪到 :data:`TURN_CHARS` 内。
+
+    ``role_ids`` 是这条事务归属的角色：汇总起来回喂给记忆层，把 global
+    之外的角色约定一起召回。空元组 = 这条事务没挂角色。
     """
 
     id: str
     title: str
+    role_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,20 +169,45 @@ def resolve_items(
         title = _clip(getattr(task, "title", ""), TURN_CHARS)
         if not title:
             continue
+        role_ids = _clean_role_ids(getattr(task, "role_ids", ()))
         seen.add(item_id)
-        items.append(ContextItem(id=item_id, title=title))
+        items.append(ContextItem(id=item_id, title=title, role_ids=role_ids))
     return tuple(items)
 
 
-def core_memory_text(memory: Any | None, query: str, *, consumer: str) -> str:
-    """从 memory 服务取 global core 记忆文本；没装 memory / 空记忆返回空串。
+def _clean_role_ids(raw: Any) -> tuple[str, ...]:
+    """归一化角色 id：去空串、保序去重；不是序列就退化成空。"""
+    if not raw:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for rid in raw:
+        rid = str(rid or "").strip()
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        out.append(rid)
+    return tuple(out)
 
-    只 duck-type 一个 ``core_block(consumer=, query=)`` 方法，不 import 存储层。
+
+def core_memory_text(
+    memory: Any | None,
+    query: str,
+    *,
+    consumer: str,
+    role_ids: Sequence[str] = (),
+) -> str:
+    """从 memory 服务取 global + 角色作用域的 core 记忆文本；没装 / 空记忆返回空串。
+
+    只 duck-type 一个 ``core_block(consumer=, query=, role_ids=)`` 方法，不 import
+    存储层。``role_ids`` 汇总自上一轮引用事务的归属角色，把角色约定一并召回；
     记忆自带「可能过期，以当前为准」定性，这里原样返回，不另拼。
     """
     if memory is None:
         return ""
-    block = memory.core_block(consumer=consumer, query=query)
+    block = memory.core_block(
+        consumer=consumer, query=query, role_ids=_clean_role_ids(role_ids)
+    )
     return getattr(block, "text", "") or ""
 
 
@@ -198,10 +227,15 @@ def assemble_context(
     （账本 / 记忆 / tasks 未启用）就退化成空，门面不为读数失败陪葬；上下文
     只改善听懂，不改写库闸门。
     """
-    memory_text = core_memory_text(
-        getattr(app, "memory", None), query, consumer=consumer
-    )
     items = resolve_items(getattr(app, "tasks", None), item_ids)
+    # 汇总上一轮引用事务的归属角色，随记忆一起召回角色约定；去重保序。
+    role_ids = _clean_role_ids(
+        rid for item in items for rid in item.role_ids
+    )
+    memory_text = core_memory_text(
+        getattr(app, "memory", None), query,
+        consumer=consumer, role_ids=role_ids,
+    )
     return render_context(
         build_snapshot(
             getattr(app, "conversations", None),
