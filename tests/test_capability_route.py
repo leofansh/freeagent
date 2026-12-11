@@ -54,7 +54,7 @@ class StubLLM:
         self.calls: list[tuple[str, tuple]] = []
         self.phrase_calls: list[tuple[tuple[str, ...], str]] = []
 
-    def select_view(self, text, views):
+    def select_view(self, text, views, context=""):
         self.calls.append((text, tuple(views)))
         return self.topic
 
@@ -64,7 +64,7 @@ class StubLLM:
 
 
 class ExplodingLLM:
-    def select_view(self, text, views):
+    def select_view(self, text, views, context=""):
         raise RuntimeError("模型炸了")
 
 
@@ -214,7 +214,7 @@ def test_规则不参与判断(view: CapabilityView) -> None:
     的老路（规则只在写表的人和用户说同一句话时成立）。
     """
     class LengthDecides:
-        def select_view(self, text, views):
+        def select_view(self, text, views, context=""):
             return "projects" if len(text) % 2 else "greeting"
 
     router = CapabilityRouter(LengthDecides())
@@ -265,7 +265,7 @@ class ProtocolFaithfulLLM:
         self._is_delegation = is_delegation
         self.seen: list[tuple[str, tuple]] = []
 
-    def select_view(self, text, views):
+    def select_view(self, text, views, context=""):
         return None
 
     def parse_delegation(self, text, known_projects):

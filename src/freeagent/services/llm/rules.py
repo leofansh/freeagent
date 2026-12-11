@@ -185,7 +185,7 @@ class RuleBasedProvider:
         return False
 
     def select_view(
-        self, text: str, views: Sequence[tuple[str, str]]
+        self, text: str, views: Sequence[tuple[str, str]], context: str = ""
     ) -> str | None:
         """规则实现**不做选路**，如实返回 ``None``。
 
@@ -202,13 +202,15 @@ class RuleBasedProvider:
         """规则实现**没有意图路由意见** —— 见 :meth:`classify_intent`。"""
         return False
 
-    def classify_intent(self, text: str) -> IntentGuess:
+    def classify_intent(self, text: str, context: str = "") -> IntentGuess:
         """规则实现不做开放意图路由，如实返回 ``UNKNOWN``。
 
         与 :meth:`select_view` 同一条理由：规则意图判断已经在
         :mod:`freeagent.services.llm.provider` 的 ``read_intent`` /
         ``is_greeting`` 里了，这里再写一份会漂移。返回 ``UNKNOWN`` 让
         上层回落既有规则基线，离线 / 降级时行为完全不变。
+
+        ``context`` 规则实现不消费（规则判断不依赖上下文），保留只为协议一致。
         """
         return IntentGuess(kind=IntentKind.UNKNOWN, source="none")
 

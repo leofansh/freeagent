@@ -78,13 +78,17 @@ class StubLLM:
     def can_classify_intent(self) -> bool:
         return self._intent_kind is not None
 
-    def classify_intent(self, text: str):
+    def classify_intent(self, text: str, context: str = ""):
         from freeagent.services.llm.provider import IntentGuess, IntentKind
         self.intent_calls.append(text)
+        self.last_context = context
         return IntentGuess(kind=self._intent_kind, confidence=0.8, source="model")
 
-    def select_view(self, text: str, views: Sequence[tuple[str, str]]) -> str | None:
+    def select_view(
+        self, text: str, views: Sequence[tuple[str, str]], context: str = ""
+    ) -> str | None:
         self.calls.append(text)
+        self.last_context = context
         if self._boom:
             raise LLMError("炸了", provider="stub")
         return self._pick
@@ -166,6 +170,14 @@ class TestClosedSet:
             assert asked in ALLOWED_TABLES, (
                 f"模型被问了一张不在允许清单里的表：{asked}"
             )
+
+    def test_context_reaches_view_model(self, tmp_path):
+        # 组装好的近期上下文必须透传给选视图模型；不补上下文之外的事实。
+        llm = StubLLM(pick=None)
+        app = _app(tmp_path, llm)
+        ctx = "近期对话：\n我：这周有什么安排"
+        app.chat.respond("今天该做什么？", context=ctx)
+        assert llm.last_context == ctx
 
     def test_hallucinated_view_name_is_rejected(self, tmp_path):
         """模型编一个视图名出来时，**绝不能**照着它渲染。

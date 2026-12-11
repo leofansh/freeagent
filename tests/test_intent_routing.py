@@ -311,8 +311,9 @@ class _StubIntentLLM:
         self.calls = 0
         self.can_classify_intent = True
 
-    def classify_intent(self, text: str) -> IntentGuess:
+    def classify_intent(self, text: str, context: str = "") -> IntentGuess:
         self.calls += 1
+        self.last_context = context
         return self._guess
 
 
@@ -344,6 +345,15 @@ class TestResolveIntent:
         assert got.kind is IntentKind.RECORD
         assert got.source == "rule"
 
+    def test_context_is_passed_to_model(self):
+        # 组装好的近期上下文必须透传给模型；规则基线回落不带上下文。
+        ctx = "近期对话：\n我：下周五前交方案"
+        llm = _StubIntentLLM(
+            IntentGuess(kind=IntentKind.RECORD, source="model")
+        )
+        resolve_intent(RECORD_SENTENCE, llm, enabled=True, context=ctx)
+        assert llm.last_context == ctx
+
     def test_on_model_unknown_is_preserved_for_clarify(self):
         llm = _StubIntentLLM(
             IntentGuess(kind=IntentKind.UNKNOWN, source="model")
@@ -364,7 +374,7 @@ class TestResolveIntent:
         class BadLLM:
             can_classify_intent = True
 
-            def classify_intent(self, text: str):
+            def classify_intent(self, text: str, context: str = ""):
                 raise RuntimeError("boom")
 
         got = resolve_intent(QUESTION_SENTENCE, BadLLM(), enabled=True)

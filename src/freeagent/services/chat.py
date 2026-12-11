@@ -389,12 +389,19 @@ class ChatService:
         self._lock = lock
 
     # -- 入口 ---------------------------------------------------------------- #
-    def respond(self, text: str, *, context_ids: Sequence[str] = ()) -> ChatReply:
+    def respond(
+        self,
+        text: str,
+        *,
+        context_ids: Sequence[str] = (),
+        context: str = "",
+    ) -> ChatReply:
         """回一句话。
 
         ``context_ids`` 是**上一轮**答复里的事务 id（按答复顺序）。
-        由调用方回传，服务本身不存状态 ——
-        这样多轮能接上，同时服务端仍然无状态、可测、重启不丢。
+        ``context`` 是组装好的近期对话文本（空串 = 无），只用于模型理解
+        指代 / 省略；服务本身不存状态 —— 这样多轮能接上，同时服务端仍无状态、
+        可测、重启不丢。上下文只改善「听懂」，不改写库闸门。
         """
         # 能力类问题（「有哪些项目」「你能做什么」「在吗」）**在这里**接，
         # 而不是在 :meth:`Repl._natural`。
@@ -446,11 +453,13 @@ class ChatService:
         # 两条能力按**后果不对称**排序：只读视图答错只是读错一次，
         # 写错是往用户的组织结构里塞脏数据。所以先把便宜的、不后果的
         # 那条路走掉，剩下的才允许落到写。
-        view = self.try_view(stripped)
+        view = self.try_view(stripped, context=context)
         if view is not None:
             return view
 
-        guess = resolve_intent(stripped, self._llm, enabled=self._intent_routing)
+        guess = resolve_intent(
+            stripped, self._llm, enabled=self._intent_routing, context=context
+        )
         if guess.kind is IntentKind.UNKNOWN:
             # 模型拿不准：不替他决定记不记，给中性澄清（失败方向是「问」）。
             return self._clarify(stripped)
@@ -459,7 +468,7 @@ class ChatService:
             return self._cannot_mutate(stripped)
 
         if intent is InputIntent.QUESTION:
-            reply = self._answer(stripped)
+            reply = self._answer(stripped, context)
             # 与 :meth:`try_view` 同一把尺子：``inferred`` 代表「没命中、兜底
             # 猜的」。这里若把猜出来的今日空视图当答案回出去，就等于用答非
             # 所问掩盖「没听懂」（真机复现：入口卡后回一句「然后呢?」被答成
@@ -502,7 +511,7 @@ class ChatService:
             suggestions=options,
         )
 
-    def try_view(self, text: str) -> ChatReply | None:
+    def try_view(self, text: str, context: str = "") -> ChatReply | None:
         """这句是不是在**要一个视图**？是就答，不是返回 ``None``。
 
         **公开接口，且必须由每个入口都问一遍。** 这不是内部实现细节，
@@ -520,6 +529,8 @@ class ChatService:
           视图抢走，否则真任务会被当成查询丢掉 —— 那比建错事务更糟，
           因为它**无声无息地没发生**。
         - 像改动 → 如实说做不到。
+
+        ``context`` 是组装好的近期对话（空串 = 无），只用于理解指代 / 省略。
         """
         if len(text) > _VIEW_QUERY_MAX_LEN:
             return None
@@ -528,7 +539,7 @@ class ChatService:
         # 复用同一个路由器。它对没命中的会兜底成「今天」并标
         # ``inferred``，所以这里用**这个标记**区分「命中」与「没命中」——
         # 不必把路由表再抄一份（抄一份就会漂移）。
-        reply = self._answer(text)
+        reply = self._answer(text, context)
         return None if reply.inferred else reply
 
     # -- 指代 ---------------------------------------------------------------- #
@@ -605,7 +616,7 @@ class ChatService:
         )
 
     # -- 路由 ---------------------------------------------------------------- #
-    def _answer(self, text: str) -> ChatReply:
+    def _answer(self, text: str, context: str = "") -> ChatReply:
         # 先问模型「你要看哪张表」（真模型时）。它只**选名字**，
         # 事实仍旧由下面的规则读库渲染 —— 「答案必须等于数据」这条地基
         # 没有被动摇，动摇的只是「怎么听懂这句话」。
@@ -613,7 +624,7 @@ class ChatService:
         # 为什么排在关键词表**前面**：关键词表是「命中即认」，于是
         # 「我这周有什么安排」里的「安排」把它拽去 today 且不自报 ——
         # **误命中比没命中更坏**，因为连承认的机会都没有。
-        picked = self._llm_route(text)
+        picked = self._llm_route(text, context)
         if picked is not None:
             rendered = self._dispatch_route(picked, text)
             if rendered is not None:
@@ -652,7 +663,7 @@ class ChatService:
         # 不报家门等于把「我不知道」伪装成答案，比直接答错更坏。
         return self._tag(self._answer_today(), "today", inferred=True)
 
-    def _llm_route(self, text: str) -> str | None:
+    def _llm_route(self, text: str, context: str = "") -> str | None:
         """问模型选视图。**没有真意见就返回 ``None``**（含离线/降级/未启用）。
 
         三道门，任何一道不过都直接回落到关键词表：
@@ -662,13 +673,15 @@ class ChatService:
         2. ``can_select_view`` 能力位 —— ``RuleBasedProvider`` 恒为 ``False``，
            于是离线时一次网络调用都不会发生，行为与从前逐字一致。
         3. 异常兜底。选路是锦上添花，没有资格掀翻主流程。
+
+        ``context`` 是组装好的近期对话（空串 = 无），只用于理解指代 / 省略。
         """
         if not self._view_routing:
             return None
         if not getattr(self._llm, "can_select_view", False):
             return None
         try:
-            picked = self._llm.select_view(text, _VIEWS)
+            picked = self._llm.select_view(text, _VIEWS, context=context)
             # 类型必须**先**判，再做成员检查。
             #
             # 踩过的坑（接缝测试当场抓到的）：``picked in allowed`` 拿 set

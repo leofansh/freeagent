@@ -1,0 +1,112 @@
+"""近期上下文快照：组装给模型的对话历史（Context 层，Harness 第一层）。
+
+守的是什么
+----------
+本模块只负责「把这条线最近说过什么按预算剪裁成一段可回喂的文本」，不判意图、
+不写库、不补事实。这里钉六件事：
+
+1. 账本没启用 / 没绑会话 / 流水为空 → 空快照，门面不为读数失败陪葬；
+2. 取最近 N 句、按时间正序；
+3. 单句裁剪到预算内，超长写明截断；空话丢弃；
+4. 说话人翻成「我 / 助手」，不把账本角色名喂成指令；
+5. 待答追问作为独立一行带出；
+6. 空快照渲染为空串 —— 不拼一段废话进模型上下文。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from freeagent.app import App
+from freeagent.services.context import (
+    MAX_TURNS,
+    TURN_CHARS,
+    build_snapshot,
+    render_context,
+)
+from freeagent.services.conversation_log import ROLE_BOT, ROLE_USER
+
+
+def _exchange(app: App, channel: str, key: str, said: str, reply: str) -> None:
+    app.conversations.exchange(channel, key, said, reply)
+
+
+class TestSnapshot:
+    def test_no_log_returns_empty(self) -> None:
+        snap = build_snapshot(None, channel="feishu", external_key="oc_1")
+        assert snap.empty
+        assert render_context(snap) == ""
+
+    def test_unbound_key_returns_empty(self, app: App) -> None:
+        _exchange(app, "feishu", "oc_other", "别的会话", "别的回答")
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1"
+        )
+        assert snap.empty
+        # 待答文案即使空也原样保留；渲染自行判断是否输出。
+        assert render_context(snap) == ""
+
+    def test_pending_is_kept_when_empty(self, app: App) -> None:
+        snap = build_snapshot(
+            app.conversations,
+            channel="feishu",
+            external_key="oc_1",
+            pending="是哪个脉络？",
+        )
+        assert snap.turns == ()
+        assert snap.pending == "是哪个脉络？"
+        rendered = render_context(snap)
+        assert "是哪个脉络？" in rendered
+
+    def test_recent_turns_are_ordered_and_clipped(self, app: App) -> None:
+        for i in range(MAX_TURNS + 2):
+            _exchange(app, "feishu", "oc_1", f"用户第 {i} 句", f"助手第 {i} 句")
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1"
+        )
+        # 只取最近 MAX_TURNS 句，正序（最早在前、最近在后）。
+        assert len(snap.turns) == MAX_TURNS
+        def _num(text: str) -> int:
+            return int(text.split("第")[1].split("句")[0])
+        nums = [_num(t.text) for t in snap.turns]
+        assert nums == sorted(nums)
+        # 角色原样保留（渲染时再翻称呼）。
+        assert snap.turns[0].role in (ROLE_USER, ROLE_BOT)
+
+    def test_single_turn_is_clipped_to_budget(self, app: App) -> None:
+        long_text = "字" * (TURN_CHARS + 30)
+        _exchange(app, "feishu", "oc_1", long_text, "答")
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1",
+            turn_chars=TURN_CHARS,
+        )
+        assert len(snap.turns[0].text) <= TURN_CHARS + 1
+        assert snap.turns[0].text.endswith("…")
+
+    def test_empty_turn_is_dropped(self, app: App) -> None:
+        conv = app.conversations.open("feishu", "oc_1")
+        app.conversations.append(conv.id, ROLE_USER, "   ")
+        app.conversations.append(conv.id, ROLE_BOT, "答")
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1"
+        )
+        assert [t.text for t in snap.turns] == ["答"]
+
+    def test_render_labels_me_and_assistant(self, app: App) -> None:
+        _exchange(app, "feishu", "oc_1", "登录页怎么改", "这是委派")
+        snap = build_snapshot(
+            app.conversations,
+            channel="feishu",
+            external_key="oc_1",
+            pending="改哪个项目？",
+        )
+        rendered = render_context(snap)
+        assert "我：登录页怎么改" in rendered
+        assert "助手：这是委派" in rendered
+        assert "改哪个项目？" in rendered
+
+    def test_render_empty_is_blank(self, app: App) -> None:
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1"
+        )
+        assert render_context(snap) == ""

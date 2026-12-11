@@ -65,6 +65,18 @@ _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 _MAX_ERROR_BODY = 200
 
 
+def _with_context(context: str, user: str) -> str:
+    """把近期对话拼到当前句之前；空上下文原样返回当前句。
+
+    上下文只是对话历史的复述，不充当系统指令；顺序固定为「近期对话在前、
+    当前句在后」，让模型把指代落到最近这几轮上。
+    """
+    ctx = (context or "").strip()
+    if not ctx:
+        return user
+    return f"{ctx}\n\n{user}"
+
+
 # --------------------------------------------------------------------------- #
 # 传输层
 # --------------------------------------------------------------------------- #
@@ -270,13 +282,16 @@ class DeepSeekProvider(LLMProvider):
         return True
 
     def select_view(
-        self, text: str, views: Sequence[tuple[str, str]]
+        self, text: str, views: Sequence[tuple[str, str]], context: str = ""
     ) -> str | None:
         """在封闭视图集里选一个。**只选名字，不写内容。**
 
         提示里刻意强调「挑不出就 null」，因为不给出这个出口，模型在
         犹豫时仍会挑一个 —— 于是「不确定」被渲染成「自信地答错」。
         实测过：不给出口时，模型对「我这周有什么安排」这类问句从不返回空。
+
+        ``context`` 是组装好的近期对话（空串 = 无），只用于理解指代 / 省略，
+        不补充上下文之外的事实。
         """
         allowed = [name for name, _ in views]
         if not allowed:
@@ -294,10 +309,11 @@ class DeepSeekProvider(LLMProvider):
             "3. 用户在描述自己的状态、心情、感受时选 null —— "
             "助手只有事务清单，答不了那个。"
         )
+        user = _with_context(context, f"用户问：{text}")
         try:
-            payload = self._chat_json(system, f"用户问：{text}", max_tokens=64)
+            payload = self._chat_json(system, user, max_tokens=64)
         except LLMError as exc:
-            return self._degrade(exc).select_view(text, views)
+            return self._degrade(exc).select_view(text, views, context=context)
         if not isinstance(payload, Mapping):
             return None
         picked = payload.get("view")
@@ -313,11 +329,14 @@ class DeepSeekProvider(LLMProvider):
         """真模型 —— 它的 ``classify_intent`` 返回真意见（含 ``unknown``）。"""
         return True
 
-    def classify_intent(self, text: str) -> IntentGuess:
+    def classify_intent(self, text: str, context: str = "") -> IntentGuess:
         """把一句话粗分类到意图闭集。**只挑格子，不写库、不补事实。**
 
         与 :meth:`select_view` 同一条契约：挑不出 / 不确定必须回
         ``unknown``，不许为了给答案硬挑；闭集外的格子一律丢弃。
+
+        ``context`` 是组装好的近期对话（空串 = 无），只用于理解指代 / 省略，
+        不补充上下文之外的事实。
         """
         allowed = {k.value for k in IntentKind} - {IntentKind.UNKNOWN.value}
         system = (
@@ -333,10 +352,11 @@ class DeepSeekProvider(LLMProvider):
             "update=要改已有事务；delegation=要求改代码/委派执行。\n"
             "3. confidence 0..1，越拿不准越低。"
         )
+        user = _with_context(context, f"用户说：{text}")
         try:
-            payload = self._chat_json(system, f"用户说：{text}", max_tokens=48)
+            payload = self._chat_json(system, user, max_tokens=48)
         except LLMError as exc:
-            return self._degrade(exc).classify_intent(text)
+            return self._degrade(exc).classify_intent(text, context=context)
 
         if not isinstance(payload, Mapping):
             return IntentGuess(kind=IntentKind.UNKNOWN, source="none")

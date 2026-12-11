@@ -44,6 +44,7 @@ from ..services.memory import (
     MemoryMinimalPair,
     role_scope,
 )
+from ..services.context import build_snapshot, render_context
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
     InputIntent,
@@ -1065,7 +1066,8 @@ class Repl:
         # 就被绕过了：「全部未结束的事」没有疑问词，read_intent 判成
         # RECORD，于是这里根本不会去问，直接建出一条垃圾事务。
         # 实测就是这么发现的（见 tests/test_routing_eval.py）。
-        view = self.app.chat.try_view(text)
+        ctx = self._build_context()
+        view = self.app.chat.try_view(text, context=ctx)
         if view is not None:
             self._say(view.text)
             self._last_items = [item.task_id for item in view.items]
@@ -1085,10 +1087,12 @@ class Repl:
         intent_enabled = bool(
             self.app.config and self.app.config.llm_intent_routing
         )
-        guess = resolve_intent(text, self.app.llm, enabled=intent_enabled)
+        guess = resolve_intent(text, self.app.llm, enabled=intent_enabled, context=ctx)
         if guess.kind is IntentKind.UNKNOWN:
             # 模型拿不准：交同一份 ChatService 出中性澄清，不强行记一条事务。
-            reply = self.app.chat.respond(text, context_ids=self._last_items)
+            reply = self.app.chat.respond(
+                text, context_ids=self._last_items, context=ctx
+            )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
             self._last_choices = (
@@ -1113,7 +1117,9 @@ class Repl:
             # 所以刻意**不**再写一套问句到命令的映射 —— 直接委派给同一个
             # ChatService：一份逻辑服务两个入口，才不会再次分叉。顺带
             # 拿到 suggestions 之外的多轮指代（「第二个」）。
-            reply = self.app.chat.respond(text, context_ids=self._last_items)
+            reply = self.app.chat.respond(
+                text, context_ids=self._last_items, context=ctx
+            )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
             # 供通道层（飞书）渲染**按钮卡**用。终端不读它 —— 终端本来就
@@ -1168,7 +1174,9 @@ class Repl:
             # 待答态下用户又问了一个问题：交正常问答路由回答，不能把问句
             # 当成角色答案取消掉。原始那条仍在等角色答案，故把待答挂回，
             # 不丢上下文（与 _natural 问句分支同一份 ChatService）。
-            reply = self.app.chat.respond(line, context_ids=self._last_items)
+            reply = self.app.chat.respond(
+                line, context_ids=self._last_items, context=self._build_context()
+            )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
             self._last_choices = (
@@ -3011,6 +3019,20 @@ class Repl:
         if ctx is None:
             return CHANNEL_TERMINAL, "terminal:local"
         return ctx.channel, (ctx.conversation_key or ctx.chat_id)
+
+    def _build_context(self) -> str:
+        """组装这条线的近期对话，供模型理解指代 / 省略；读不到返回空串。
+
+        上下文只改善「听懂」，不改写库闸门；账本没启用 / 没绑会话 /
+        流水为空都返回空串，门面不为读数失败陪葬。
+        """
+        log = getattr(self.app, "conversations", None)
+        if log is None:
+            return ""
+        channel, external_key = self._session_where()
+        return render_context(
+            build_snapshot(log, channel=channel, external_key=external_key)
+        )
 
     def _session_rows(self, log, *, include_archived: bool = False) -> list:
         """最近看得到的几条会话（新→旧，最多 :data:`SESSION_LIST`）。

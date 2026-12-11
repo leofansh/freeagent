@@ -416,17 +416,22 @@ def rule_intent_guess(text: str) -> IntentGuess:
     return IntentGuess(kind=kind, confidence=0.0, source="rule")
 
 
-def resolve_intent(text: str, llm, *, enabled: bool) -> IntentGuess:
+def resolve_intent(
+    text: str, llm, *, enabled: bool, context: str = ""
+) -> IntentGuess:
     """主线意图解析的唯一入口。
 
     - 开关开、且模型给得出**非 unknown** 意见 → 模型意见过规则后置对账；
     - 其余情况（开关关 / 模型无意见 / 模型 unknown / 降级）→ 回落规则基线。
 
     模型 ``unknown`` 不是冲突，也不该被当成一个写格；按拿不准处理，交回基线。
+
+    :param context: 组装好的近期上下文文本（空串 = 没读到可带的上下文）。
+        只用于帮模型理解指代 / 省略；不改变规则闸门的写库判断。
     """
     if enabled and llm is not None and getattr(llm, "can_classify_intent", False):
         try:
-            guess = llm.classify_intent(text)
+            guess = llm.classify_intent(text, context=context)
         except Exception:  # 模型降级 / 传输失败：回落规则基线，主线不崩
             return rule_intent_guess(text)
         if guess.source == "none":
@@ -539,7 +544,7 @@ class LLMProvider(Protocol):
         ...
 
     def select_view(
-        self, text: str, views: Sequence[tuple[str, str]]
+        self, text: str, views: Sequence[tuple[str, str]], context: str = ""
     ) -> str | None:
         """从**封闭集合** ``views`` 里挑一个最贴切的视图名，挑不出返回 ``None``。
 
@@ -558,6 +563,8 @@ class LLMProvider(Protocol):
         - ``None`` 是**一等公民**，不是失败。用户问「你这周过得咋样」
           就该是 ``None``。若没有这个出口，模型会被迫挑一个，于是
           「不确定」就被渲染成了「自信地答错」。
+        - ``context`` 是组装好的近期上下文（空串 = 无），只用于理解指代 / 省略，
+          不补充上下文之外的事实。
         """
         ...
 
@@ -571,7 +578,7 @@ class LLMProvider(Protocol):
         """
         ...
 
-    def classify_intent(self, text: str) -> IntentGuess:
+    def classify_intent(self, text: str, context: str = "") -> IntentGuess:
         """把一句话粗分类到 :class:`IntentKind` 闭集。
 
         契约（实现必须遵守）：
@@ -580,6 +587,8 @@ class LLMProvider(Protocol):
         - 拿不准返回 ``UNKNOWN``（一等公民，不是失败）—— 不确定被渲染成
           自信答错，比承认不知道代价大；
         - 模型只判类别，不写库、不补事务字段，不产出事实；
+        - ``context`` 是组装好的近期上下文（空串 = 无），只用于理解指代 / 省略，
+          不补充上下文之外的事实；
         - 异常 / 超时 / 离线由上层回落规则基线，行为与规则基线一致。
         """
         ...
