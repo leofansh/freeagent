@@ -910,8 +910,16 @@ class FeishuBridge:
             brief_pending.discard(who)
             return None                      # 继续往下走 channel.handle
 
-        if brief_pending.peek(who) is None:
+        entry = brief_pending.peek(who)
+        if entry is None:
             return None                      # 不在待填态：一个字都不记
+
+        # 确认卡已经发过（简报已填）：此刻这句不是在交简报，而是卡等点
+        # 确认期间插进来的一句话。**不覆盖待定点的委派快照**，放行给正常
+        # 理解；卡仍在原处等用户点（#36）。否则「你觉得呢」会被写成委派
+        # 简报、还重发一张被改坏的确认卡。
+        if entry.brief:
+            return None
 
         # ── 到这里已确定要消费简报，以下两道闸门必须在**发任何东西之前** ──
         if not self.channel.is_allowed(msg.sender_ids):
@@ -1028,7 +1036,15 @@ class FeishuBridge:
             intake.arm(who, chat_id=msg.chat_id)
             session = intake.peek(who)
         else:
-            # 既有起手态：闸门白名单 + 去重（顺序不能反，见 _route_brief）。
+            # 已完成态（确认卡已发，等用户点）：这句改说别的。先清起手态并
+            # **放行给正常理解**，这里不记去重键、不消费 —— 若在这里把键记进
+            # 去重表，下游 _route_brief / channel.handle 会把同一条消息判成
+            # 重复事件静默吞掉（#36）。重投仍由 handle 自己的去重闸门挡。
+            if intake.is_done(session):
+                intake.discard(who)
+                return None
+
+            # 既有起手态且仍在追问：闸门白名单 + 去重（顺序不能反，见 _route_brief）。
             if not self.channel.is_allowed(msg.sender_ids):
                 log.info("发送者不在白名单，起手不消费也不回话：%s",
                          self.channel.allowlist_mismatch(msg.sender_ids))
@@ -1043,11 +1059,6 @@ class FeishuBridge:
                     "若被飞书重投，会重复追问（event_id=%r message_id=%r）",
                     msg.event_id, msg.message_id,
                 )
-            # 已完成态（确认卡已发，等用户点）：上面去重已挡掉重投；走到这里
-            # 是**新的一句** —— 改说别的，discard 后放行给正常理解。
-            if intake.is_done(session):
-                intake.discard(who)
-                return None
             plan = delegate_intake.plan(
                 text, view, llm,
                 carry=session.carry,

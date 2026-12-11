@@ -348,6 +348,25 @@ def test_stranger_brief_is_silent_and_not_consumed(wired):
     assert not channel.calls, "已处理（静默），不该再交回 handle"
 
 
+def test_followup_text_after_card_is_not_overwritten(wired):
+    """确认卡已发出（简报已填）后，插进来的自由文本不是简报（#36）。
+
+    卡等点「建这条委派」期间，用户说句「你觉得呢」：不能把它写成委派
+    简报、覆盖待定点的快照，也不能重发一张被改坏的确认卡。放行给正常
+    理解，卡仍在原处等点。
+    """
+    bridge, sender, channel = wired
+    _arm()
+    brief_pending.fill_brief(ALICE, "修改 openmos 登录账号")
+    bridge._process(_Msg("你觉得呢"))
+
+    assert channel.calls == ["你觉得呢"], "放行给正常理解，不该被简报路由吞掉"
+    assert brief_pending.peek(ALICE).brief == "修改 openmos 登录账号", (
+        "待定点的委派简报被一句闲聊覆盖了"
+    )
+    assert not sender.cards, "不得为一句闲聊重发确认卡"
+
+
 def test_duplicate_event_does_not_resend_confirm(wired):
     """飞书重连重投同一条消息 —— 不能重复发确认卡。
 

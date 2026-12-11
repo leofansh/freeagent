@@ -323,6 +323,38 @@ def test_duplicate_event_does_not_replay_confirm():
     msg = _msg("把按钮改成蓝色", event_id="ev_dup")
 
     assert b._route_intake(msg) == ""
-    # 重投：会话还在但去重命中，不重复发卡
-    assert b._route_intake(msg) == ""
+    # 重投：起手态已完成，直接清态放行；不重复发卡。生产环境重投仍由
+    # channel.handle 自己的去重闸门挡（首句已把 event_id 记进去重表）。
+    assert b._route_intake(msg) is None
     assert len(sender.cards) == 1
+
+
+def test_done_session_passthrough_does_not_mark_dedup_or_rewrite_brief():
+    """确认卡发出后，自由文本放行给正常理解（#36）。
+
+    起手态已完成（等用户点确认卡）：这句改说别的，清起手态、不记去重键、
+    不消费。若在这里记键，下游简报路由 / handle 会把同一条消息判成重复
+    事件静默吞掉；也不得把这句写进待定点的委派简报。
+    """
+    st.arm("ou", chat_id="oc")
+    st.advance("ou", carry={"need": "brief", "project": "Alpha", "brief": ""})
+    llm = _LLM(DelegationIntent("Alpha", "把按钮改成蓝色", True))
+    sender = _Sender()
+    b = _bridge(_view(), llm, sender)
+    # 首句认全 → 发确认卡，起手态完成，待填简报已填。
+    assert b._route_intake(_msg("把按钮改成蓝色", event_id="ev_first")) == ""
+    assert st.is_done(st.peek("ou"))
+    pending = B.brief_pending.peek("ou")
+    assert pending is not None and pending.brief == "把按钮改成蓝色"
+
+    reply = b._route_intake(_msg("你觉得呢", event_id="ev_second"))
+
+    assert reply is None                      # 放行给正常理解
+    assert st.peek("ou") is None, "完成态起手态应清掉"
+    assert B.brief_pending.peek("ou").brief == "把按钮改成蓝色", (
+        "待定点的委派简报被一句闲聊覆盖了"
+    )
+    assert len(sender.cards) == 1, "不得为闲聊重发确认卡"
+    assert "ev_second" not in b.channel.dedup.seen, (
+        "放行前不该把这句记进去重表，否则下游会判成重复吞掉"
+    )
