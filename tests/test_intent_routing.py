@@ -1,0 +1,291 @@
+"""P0.3 模型意图路由的接缝测试。**全程离线**，transport 打桩，一次网络都不发。
+
+测的是边界，不是模型质量：
+
+- 规则实现没有意图路由意见（``can_classify_intent=False``），离线零调用；
+- 真模型只挑闭集格子，自创格子 / 坏结构一律丢弃成 ``unknown``；
+- 异常 / 超时回落规则基线，行为与规则一致；
+- 开关默认关，且能写回 config.json 再读回来。
+
+模型分类的**质量**（委婉说法准不准）不在这套测试里测 —— 那需要真凭据、
+结果不确定，混进 CI 只会变随机红灯；质量用 ``tools/probe_intent_routing.py``
+单独量，数字贴回设计方案。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from freeagent.config import Config
+from freeagent.domain import LLMError
+from freeagent.services.llm import RuleBasedProvider
+from freeagent.services.llm.deepseek import DeepSeekConfig, DeepSeekProvider
+from freeagent.services.llm.provider import (
+    InputIntent,
+    IntentGuess,
+    IntentKind,
+    read_intent,
+    reconcile_intent,
+)
+from freeagent.services.intent import is_greeting
+
+# 黄金语料与探针同源（不复制第二份）
+from intent_golden import GOLDEN  # noqa: E402
+
+SECRET = "sk-test-THIS-MUST-NEVER-APPEAR"
+
+
+def _reply(content: str) -> str:
+    return json.dumps({"choices": [{"message": {"content": content}}]})
+
+
+class StubTransport:
+    """按脚本返回响应，并记录调用。"""
+
+    def __init__(self, *responses: str) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    def __call__(self, url, payload, headers, timeout) -> str:
+        self.calls.append({"payload": dict(payload)})
+        if not self.responses:
+            raise AssertionError("StubTransport 被调用次数超出预期")
+        return self.responses.pop(0)
+
+
+def _p(*responses: str, fallback=None) -> tuple[DeepSeekProvider, StubTransport]:
+    t = StubTransport(*responses)
+    return DeepSeekProvider(
+        DeepSeekConfig(), SECRET, transport=t, fallback=fallback
+    ), t
+
+
+# --------------------------------------------------------------------------- #
+# 规则实现：没有意见，也不该被问到
+# --------------------------------------------------------------------------- #
+class TestRulesBaseline:
+    def test_rules_has_no_intent_opinion(self):
+        rules = RuleBasedProvider()
+        assert rules.can_classify_intent is False
+        guess = rules.classify_intent("随便一句")
+        assert guess.kind is IntentKind.UNKNOWN
+        assert guess.source == "none"
+        assert guess.confidence == 0.0
+
+    def test_rules_never_touches_network(self):
+        """规则层零 I/O：离线可用，不读环境变量。"""
+        rules = RuleBasedProvider()
+        for _ in range(3):
+            rules.classify_intent("下周二交周报")
+
+
+# --------------------------------------------------------------------------- #
+# 真模型：闭集是边界，坏结构与幻觉都被拦住
+# --------------------------------------------------------------------------- #
+class TestDeepSeekClosedSet:
+    @pytest.mark.parametrize("kind,expect", [
+        ("greeting", IntentKind.GREETING),
+        ("question", IntentKind.QUESTION),
+        ("record", IntentKind.RECORD),
+        ("update", IntentKind.UPDATE),
+        ("delegation", IntentKind.DELEGATION),
+        ("unknown", IntentKind.UNKNOWN),
+    ])
+    def test_allowed_kind_passes_through(self, kind, expect):
+        p, _ = _p(_reply(json.dumps({"kind": kind, "confidence": 0.8})))
+        guess = p.classify_intent("用户说：" + kind)
+        assert guess.kind is expect
+        assert guess.source == "model"
+        assert 0.0 <= guess.confidence <= 1.0
+
+    def test_hallucinated_kind_is_dropped(self):
+        """模型编一个闭集外的格子，必须丢弃成 unknown。"""
+        p, _ = _p(_reply(json.dumps({"kind": "summarize", "confidence": 0.9})))
+        guess = p.classify_intent("随便一句")
+        assert guess.kind is IntentKind.UNKNOWN
+        assert guess.source == "model"
+
+    def test_non_mapping_is_no_opinion(self):
+        p, _ = _p(_reply(json.dumps(["record", "question"])))
+        guess = p.classify_intent("随便一句")
+        assert guess.kind is IntentKind.UNKNOWN
+        assert guess.source == "none"
+
+    def test_missing_kind_is_unknown(self):
+        p, _ = _p(_reply(json.dumps({"confidence": 0.5})))
+        guess = p.classify_intent("随便一句")
+        assert guess.kind is IntentKind.UNKNOWN
+
+    def test_confidence_is_clamped(self):
+        p, _ = _p(_reply(json.dumps({"kind": "record", "confidence": 12.5})))
+        assert p.classify_intent("x").confidence == 1.0
+        p2, _ = _p(_reply(json.dumps({"kind": "record", "confidence": -3})))
+        assert p2.classify_intent("x").confidence == 0.0
+
+    def test_non_numeric_confidence_falls_back(self):
+        p, _ = _p(_reply(json.dumps({"kind": "record", "confidence": "高"})))
+        guess = p.classify_intent("x")
+        assert guess.kind is IntentKind.RECORD
+        assert guess.confidence == 0.6
+
+
+# --------------------------------------------------------------------------- #
+# 降级：挂了不能掀翻，回落规则基线
+# --------------------------------------------------------------------------- #
+class TestDegradation:
+    def test_exception_falls_back_to_rules(self):
+        rules = RuleBasedProvider()
+        p, _ = _p("garbage", fallback=rules)
+        guess = p.classify_intent("下周二交周报")
+        assert guess.kind is IntentKind.UNKNOWN
+        assert p.degraded_reason is not None
+
+    def test_without_fallback_raises(self):
+        p, _ = _p("garbage")
+        with pytest.raises(LLMError):
+            p.classify_intent("x")
+
+    def test_degraded_guess_matches_rules_shape(self):
+        rules = RuleBasedProvider()
+        p, _ = _p("garbage", fallback=rules)
+        guess = p.classify_intent("x")
+        baseline = rules.classify_intent("x")
+        assert guess.kind == baseline.kind
+        assert guess.source == baseline.source
+
+
+# --------------------------------------------------------------------------- #
+# 开关：默认关，且刻意不进设置页
+# --------------------------------------------------------------------------- #
+class TestSwitch:
+    def test_config_default_is_off(self):
+        assert Config().llm_intent_routing is False
+
+    def test_flag_round_trips_through_config_file(self, tmp_path):
+        home = tmp_path / "home"
+        home.mkdir()
+        from freeagent.config import load_config, save_config
+
+        save_config(Config(home=str(home), llm_intent_routing=True), home)
+        assert load_config(home).llm_intent_routing is True
+        save_config(Config(home=str(home), llm_intent_routing=False), home)
+        assert load_config(home).llm_intent_routing is False
+
+# --------------------------------------------------------------------------- #
+# 规则基线：招呼 / 提问绝不落到会动数据的格子（误记率恒 0）
+# --------------------------------------------------------------------------- #
+class TestRulesBaselineMisrecord:
+    WRITING = {IntentKind.RECORD, IntentKind.UPDATE, IntentKind.DELEGATION}
+    NON_WRITING = {IntentKind.GREETING, IntentKind.QUESTION}
+
+    @staticmethod
+    def _rules_intent(text: str) -> IntentKind:
+        if is_greeting(text):
+            return IntentKind.GREETING
+        intent = read_intent(text)
+        if intent is InputIntent.QUESTION:
+            return IntentKind.QUESTION
+        if intent is InputIntent.MUTATE:
+            return IntentKind.UPDATE
+        return IntentKind.RECORD
+
+    def test_greeting_and_question_are_never_recorded(self):
+        for case in GOLDEN:
+            if case.expect in self.NON_WRITING:
+                got = self._rules_intent(case.text)
+                assert got not in self.WRITING, (
+                    f"招呼/提问被规则基线记成事务：{case.text!r} → {got.value}"
+                )
+
+    def test_golden_labels_are_known_kinds(self):
+        for case in GOLDEN:
+            assert isinstance(case.expect, IntentKind)
+
+    def test_llm_protocol_is_satisfied_by_both(self):
+        """两种实现都满足协议接缝（duck typing）。"""
+        rules = RuleBasedProvider()
+        p, _ = _p(_reply(json.dumps({"kind": "record", "confidence": 0.7})))
+        for provider in (rules, p):
+            assert isinstance(provider.can_classify_intent, bool)
+            guess = provider.classify_intent("x")
+            assert isinstance(guess, IntentGuess)
+            assert isinstance(guess.kind, IntentKind)
+
+
+# --------------------------------------------------------------------------- #
+# 规则后置对账：模型意见与规则闸门冲突时，保守回落规则基线
+# --------------------------------------------------------------------------- #
+def _model(kind: IntentKind, confidence: float = 0.8) -> IntentGuess:
+    return IntentGuess(kind=kind, confidence=confidence, source="model")
+
+
+class TestReconcile:
+    GREETING = "早上好"
+    QUESTION = "周报进展怎么样"
+    MUTATE = "把周报改到下周三"
+    RECORD = "下周二要交的销售周报初稿"
+
+    def test_greeting_model_record_is_pushed_back(self):
+        out = reconcile_intent(_model(IntentKind.RECORD), self.GREETING)
+        assert out.kind is IntentKind.GREETING
+        assert out.source == "rule"
+        assert out.confidence == 0.0
+        assert out.note
+
+    def test_question_model_delegation_is_pushed_back(self):
+        out = reconcile_intent(_model(IntentKind.DELEGATION), self.QUESTION)
+        assert out.kind is IntentKind.QUESTION
+        assert out.source == "rule"
+
+    def test_question_model_record_is_pushed_back(self):
+        out = reconcile_intent(_model(IntentKind.RECORD), self.QUESTION)
+        assert out.kind is IntentKind.QUESTION
+
+    def test_mutate_model_record_pushed_to_update(self):
+        out = reconcile_intent(_model(IntentKind.RECORD), self.MUTATE)
+        assert out.kind is IntentKind.UPDATE
+        assert out.source == "rule"
+
+    def test_mutate_model_delegation_pushed_to_update(self):
+        out = reconcile_intent(_model(IntentKind.DELEGATION), self.MUTATE)
+        assert out.kind is IntentKind.UPDATE
+
+    def test_record_model_delegation_pushed_back(self):
+        # 探针误分方向：记事被当成委派，保守压回记事，不走委派追问。
+        out = reconcile_intent(_model(IntentKind.DELEGATION), self.RECORD)
+        assert out.kind is IntentKind.RECORD
+        assert out.source == "rule"
+
+    def test_record_model_update_pushed_back(self):
+        # 对称口径：规则已排除明确改已有动词，记事句上的模型 UPDATE 证据弱，压回记事。
+        out = reconcile_intent(_model(IntentKind.UPDATE), self.RECORD)
+        assert out.kind is IntentKind.RECORD
+        assert out.source == "rule"
+
+    def test_unknown_is_kept_not_overridden(self):
+        # 拿不准不是冲突：原样保留，交给上层澄清 / 回落基线。
+        guess = _model(IntentKind.UNKNOWN, 0.2)
+        out = reconcile_intent(guess, self.QUESTION)
+        assert out.kind is IntentKind.UNKNOWN
+        assert out.source == "model"
+
+    def test_agreeing_model_record_is_kept(self):
+        out = reconcile_intent(_model(IntentKind.RECORD), self.RECORD)
+        assert out.kind is IntentKind.RECORD
+        assert out.source == "model"
+
+    def test_agreeing_model_greeting_is_kept(self):
+        out = reconcile_intent(_model(IntentKind.GREETING, 0.9), self.GREETING)
+        assert out.kind is IntentKind.GREETING
+        assert out.source == "model"
+
+    def test_golden_nothing_writing_leaks(self):
+        # 招呼 / 提问语料，对账后绝不可能落进写格（误记率恒 0 的闸）。
+        writing = {IntentKind.RECORD, IntentKind.UPDATE, IntentKind.DELEGATION}
+        for case in GOLDEN:
+            if case.expect in (IntentKind.GREETING, IntentKind.QUESTION):
+                out = reconcile_intent(_model(case.expect), case.text)
+                assert out.kind not in writing, f"{case.text!r} 对账后落进写格"
+

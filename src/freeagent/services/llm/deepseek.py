@@ -28,6 +28,8 @@ from .provider import (
     KIND_REMINDER,
     KIND_WAIT,
     ClassificationResult,
+    IntentGuess,
+    IntentKind,
     LLMProvider,
     RoleGuess,
     RoleHint,
@@ -304,6 +306,51 @@ class DeepSeekProvider(LLMProvider):
         if not isinstance(picked, str) or picked not in allowed:
             return None
         return picked
+
+    # -- 1d. classify_intent ------------------------------------------------ #
+    @property
+    def can_classify_intent(self) -> bool:
+        """真模型 —— 它的 ``classify_intent`` 返回真意见（含 ``unknown``）。"""
+        return True
+
+    def classify_intent(self, text: str) -> IntentGuess:
+        """把一句话粗分类到意图闭集。**只挑格子，不写库、不补事实。**
+
+        与 :meth:`select_view` 同一条契约：挑不出 / 不确定必须回
+        ``unknown``，不许为了给答案硬挑；闭集外的格子一律丢弃。
+        """
+        allowed = {k.value for k in IntentKind} - {IntentKind.UNKNOWN.value}
+        system = (
+            "你在给一个个人事务助手判断：用户这句话到底想干什么？"
+            "只输出 JSON，不要解释。\n"
+            '输出格式：{"kind":"<下面某个格子>","confidence":0.0}\n'
+            f"格子（**只能原样选这些，不得自创**）：{', '.join(sorted(allowed))}\n"
+            "规则：\n"
+            "1. 拿不准、或句子里没有明确动作时，kind 必须是 unknown —— "
+            "这是允许且常见的答案，不要硬猜。\n"
+            "2. greeting=纯招呼/确认在不在（「早上好」「在吗」）；"
+            "question=在问信息；record=要记一件新事；"
+            "update=要改已有事务；delegation=要求改代码/委派执行。\n"
+            "3. confidence 0..1，越拿不准越低。"
+        )
+        try:
+            payload = self._chat_json(system, f"用户说：{text}", max_tokens=48)
+        except LLMError as exc:
+            return self._degrade(exc).classify_intent(text)
+
+        if not isinstance(payload, Mapping):
+            return IntentGuess(kind=IntentKind.UNKNOWN, source="none")
+        picked = payload.get("kind")
+        if not isinstance(picked, str) or picked not in allowed:
+            return IntentGuess(kind=IntentKind.UNKNOWN, source="model")
+        try:
+            confidence = float(payload.get("confidence", 0.6))
+        except (TypeError, ValueError):
+            confidence = 0.6
+        confidence = max(0.0, min(1.0, confidence))
+        return IntentGuess(
+            kind=IntentKind(picked), confidence=confidence, source="model"
+        )
 
     # -- 2. refine_title ---------------------------------------------------- #
     def refine_title(self, text: str) -> str:

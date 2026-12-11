@@ -282,6 +282,11 @@ class Config:
     #: 做对、语料再大一些（现在一条样本就是 7%，n=15 不足以下结论），
     #: 再把它默认打开。**量出来的结论就照着量，别凭「架构上更该这样」。**
     llm_view_routing: bool = False
+    #: 让**模型**做开放说法的意图粗分类（``LLMProvider.classify_intent``）。
+    #: **默认关。** 与 :attr:`llm_view_routing` 同一条纪律：开关默认取值必须
+    #: 有探针数字支撑，量出模型没赢就保持关；不进设置页。规则意图基线
+    #: （招呼闸 / read_intent）始终在线，离线 / 降级时行为不变。
+    llm_intent_routing: bool = False
     #: 允许委派到的项目目录（绝对路径）。**空 = 禁用委派**。
     #:
     #: 这是整个委派链路最硬的安全约束：链路的终点是「在你的机器上执行代码」，
@@ -511,6 +516,7 @@ def load_config(home: str | Path | None = None) -> Config:
         allow_fallback=allow_fallback,
         # 缺省 False：这条路上实测没赢（见字段注释），所以「没配」= 不开。
         llm_view_routing=bool(llm.get("view_routing", False)),
+        llm_intent_routing=bool(llm.get("intent_routing", False)),
         delegate_projects=tuple(delegate_projects),
         delegate_browse_roots=tuple(delegate_browse_roots),
         delegate_model=delegate_model,
@@ -646,6 +652,7 @@ def config_from_settings(
         # 把一个「量出来更差」的开关放到界面上，只会诱使人随手打开。
         # 和委派字段一样从 base 原样带走 —— 要试请直接改 config.json。
         llm_view_routing=base.llm_view_routing,
+        llm_intent_routing=base.llm_intent_routing,
         # 委派字段**从 base 原样带上**。漏掉的后果不是「丢个偏好」：空
         # projects = 委派关闭，所以界面上存一次设置就会把用户那份
         # 「允许改哪些目录」的白名单**清空**，而它被文档称作整条委派链路
@@ -699,6 +706,7 @@ def save_config(config: Config, home: str | Path | None = None) -> Path:
             "timeout": config.timeout,
             "allow_fallback": config.allow_fallback,
             "view_routing": config.llm_view_routing,
+            "intent_routing": config.llm_intent_routing,
         },
         "energy_windows": _ENERGY_TO_RAW(config.energy_windows),
         "quiet_hours": _QUIET_TO_RAW(config.quiet_hours),

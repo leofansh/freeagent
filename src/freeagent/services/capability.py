@@ -37,6 +37,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from .chat import ChatReply, ChatReplyKind
+from .intent import is_greeting
 
 __all__ = [
     "CAPABILITY_TOPICS",
@@ -86,15 +87,8 @@ _MENU_HINT = (
     "命令清单在 /help，网页那边有按钮）"
 )
 
-#: 寒暄的封闭说法集合。这是能力话题里**唯一**允许规则层直接接的一类：
-#: 招呼词本身是闭合的（不需要模型理解语义），其余能力话题一旦用规则猜，
-#: 就会退回第一版「自信的错误答案」老路（见模块 docstring）。
-#: 变体只认「招呼词 + 语气词 / 标点」，夹带正事的句子不在这里接 ——
-#: 否则「你好，下周二交周报」会被一句招呼抢走，记事被丢掉。
-_GREETING_PHRASES = frozenset({
-    "你好", "您好", "哈喽", "嗨", "在吗", "在不在", "你好吗", "hi", "hello",
-})
-_GREETING_TRIM = " 　，。！？!?~～、,.啊啊呀呢哦吧嘛"
+#: 招呼封闭集的唯一真源在 :mod:`freeagent.services.intent`，Web 与飞书共用，
+#: 不再两处各写一份（同一契约两把尺子是 V1.229 修过的漂移坑）。
 
 
 class CapabilityView:
@@ -186,10 +180,7 @@ class CapabilityRouter:
     @staticmethod
     def _is_greeting(text: str) -> bool:
         """这句话是不是纯粹的招呼（封闭词 + 语气 / 标点变体）。"""
-        low = text.casefold()
-        if low in _GREETING_PHRASES:
-            return True
-        return low.strip(_GREETING_TRIM) in _GREETING_PHRASES
+        return is_greeting(text)
 
     def _fallback_route(self, text: str, view: CapabilityView) -> ChatReply | None:
         """能力话题没命中时的兜底 —— **不是猜，是换一个问题问**。

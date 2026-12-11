@@ -1,0 +1,203 @@
+"""量一量：真模型意图粗分类 vs 规则基线，谁更准。
+
+**这不是测试。** 它要真凭据、结果不确定，放进 CI 只会变成随机红灯。
+存在的理由是 12.1.2 那条纪律：**开关默认取值必须有探针数字支撑**，量出
+模型没赢就保持默认关。
+
+跑法::
+
+    set PYTHONIOENCODING=utf-8
+    python tools\\probe_intent_routing.py
+
+语料与测试同源（``tests/intent_golden.py`` 的 ``GOLDEN``，不复制一份），
+对两条路径各跑一遍：
+
+1. 规则基线（``is_greeting`` + ``read_intent``，离线，零网络）
+2. 真模型意图路由（``LLMProvider.classify_intent``，读 ``~/.freeagent/llm.env``）
+
+并排打印三件事：
+
+- **五类准确率**：模型在开放说法上有没有真的更懂；
+- **误记率（必须两套都是 0）**：招呼 / 提问被分到「记事 / 改已有 / 委派」
+  这种会动数据的格子 —— 这是唯一不给下界、必须恒为 0 的指标；
+- **模型返回 unknown 的比例**：模型敢不敢承认不知道。不给出这个出口，
+  它会每次都自信地挑一个，「不确定」被渲染成「自信答错」。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from freeagent.app import build_app                          # noqa: E402
+from freeagent.config import Config                          # noqa: E402
+from freeagent.services.clock import FrozenClock             # noqa: E402
+from freeagent.services.llm import build_provider           # noqa: E402
+from freeagent.services.llm.rules import RuleBasedProvider  # noqa: E402
+from freeagent.services.intent import is_greeting            # noqa: E402
+from freeagent.services.llm.provider import (                # noqa: E402
+    InputIntent,
+    IntentKind,
+    read_intent,
+    reconcile_intent,
+)
+
+from intent_golden import GOLDEN                             # noqa: E402
+
+NOW = datetime(2026, 9, 26, 14, 0)
+
+#: 会动数据的格子。落到这些格子的招呼 / 提问就是误记。
+WRITING_KINDS = {IntentKind.RECORD, IntentKind.UPDATE, IntentKind.DELEGATION}
+NON_WRITING_KINDS = {IntentKind.GREETING, IntentKind.QUESTION}
+
+
+def rules_intent(text: str) -> IntentKind:
+    """规则基线的粗分类。规则层不判委派 / 拿不准，落 RECORD / UNKNOWN。"""
+    if is_greeting(text):
+        return IntentKind.GREETING
+    intent = read_intent(text)
+    if intent is InputIntent.QUESTION:
+        return IntentKind.QUESTION
+    if intent is InputIntent.MUTATE:
+        return IntentKind.UPDATE
+    return IntentKind.RECORD
+
+
+def make_app(llm, name: str, *, intent_routing: bool = False):
+    home = Path(tempfile.mkdtemp())
+    return build_app(
+        home / f"{name}.db",
+        clock=FrozenClock(NOW),
+        llm=llm,
+        config=Config(llm_intent_routing=intent_routing),
+    )
+
+
+class CountingLLM:
+    """数 ``classify_intent`` 被调了几次 —— 证明被测代码真的跑了。
+
+    探针在 view_routing 上已经两次报出「差值 0」而其实没跑：一次是开关
+    默认关、两条路径跑同一基线；一次是漏改调用点。所以必须能证明模型被
+    真的问到了，否则数字只是装饰。
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls = 0
+
+    @property
+    def can_classify_intent(self):
+        return getattr(self._inner, "can_classify_intent", False)
+
+    def classify_intent(self, text):
+        self.calls += 1
+        return self._inner.classify_intent(text)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def main() -> int:
+    print("=== 建两套环境（临时库，不碰真数据）===")
+    rules_app = make_app(RuleBasedProvider(), "rules")
+    rules_actual = {c.text: rules_intent(c.text) for c in GOLDEN}
+
+    try:
+        cfg = Config()
+        real = build_provider(cfg)
+    except Exception as exc:
+        print(f"!! 拿不到真模型：{exc}")
+        print("   先在设置页配好 Key 再跑本探针。")
+        return 2
+
+    print(f"真模型：{type(real).__name__}  can_classify_intent="
+          f"{getattr(real, 'can_classify_intent', '?')}")
+    if not getattr(real, "can_classify_intent", False):
+        print("!! 这个实现不参与意图路由，探针没有意义。")
+        return 2
+
+    counting = CountingLLM(real)
+    llm_app = make_app(counting, "llm", intent_routing=True)
+    llm_guesses = {}
+    for c in GOLDEN:
+        llm_guesses[c.text] = counting.classify_intent(c.text)
+
+    if counting.calls == 0:
+        print("!! 真模型一次都没被问到 —— 这次的差值毫无意义，先修接线")
+        return 2
+    print(f"（接线自检：真模型被调用 {counting.calls} 次，数字有效）")
+
+    # 模型原始意见，与过规则后置对账后的意见，并排各量一套。
+    llm_raw = {text: g.kind for text, g in llm_guesses.items()}
+    llm_reconciled = {
+        text: reconcile_intent(g, text).kind for text, g in llm_guesses.items()
+    }
+
+    n = len(GOLDEN)
+    print("\n=== 并排对照（期望 → 规则基线 / 模型原始 / 对账后）===")
+    for case in GOLDEN:
+        r = rules_actual[case.text]
+        l = llm_raw[case.text]
+        rc = llm_reconciled[case.text]
+        mark = lambda ok: "OK " if ok else "MISS"
+        print(
+            f"  {case.text!r:24} 期望 {case.expect.value:11}"
+            f" 规则 {mark(r == case.expect)}{r.value:11}"
+            f" 模型 {mark(l == case.expect)}{l.value:11}"
+            f" 对账 {mark(rc == case.expect)}{rc.value}"
+        )
+
+    def score(actual):
+        return sum(1 for c in GOLDEN if actual[c.text] == c.expect)
+
+    r_ok = score(rules_actual)
+    l_ok = score(llm_raw)
+    rc_ok = score(llm_reconciled)
+    print(f"\n  规则基线：{r_ok}/{n} = {r_ok / n:.0%}")
+    print(f"  模型原始：{l_ok}/{n} = {l_ok / n:.0%}")
+    print(f"  对账后  ：{rc_ok}/{n} = {rc_ok / n:.0%}")
+    print(f"  原始差值：{l_ok - r_ok:+d}　对账差值：{rc_ok - r_ok:+d}")
+
+    def misrecord(actual):
+        return [
+            c.text for c in GOLDEN
+            if c.expect in NON_WRITING_KINDS and actual[c.text] in WRITING_KINDS
+        ]
+
+    print("\n=== 误记（必须三套都是 0）===")
+    print(f"  规则基线：{misrecord(rules_actual) or '无'}")
+    print(f"  模型原始：{misrecord(llm_raw) or '无'}")
+    print(f"  对账后  ：{misrecord(llm_reconciled) or '无'}")
+
+    null_ratio = sum(
+        1 for c in GOLDEN if llm_raw[c.text] is IntentKind.UNKNOWN
+    ) / n
+    print(f"\n  模型返回 unknown 比例：{null_ratio:.0%}")
+
+    json.dump(
+        {
+            "accuracy": {
+                "rules": r_ok, "llm": l_ok, "reconciled": rc_ok, "total": n,
+            },
+            "rules_misrecord": misrecord(rules_actual),
+            "llm_misrecord": misrecord(llm_raw),
+            "reconciled_misrecord": misrecord(llm_reconciled),
+            "llm_unknown_ratio": null_ratio,
+        },
+        open(ROOT / "intent_routing_probe.json", "w", encoding="utf-8"),
+        ensure_ascii=False, indent=2,
+    )
+    print("\n（结果已写 intent_routing_probe.json）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

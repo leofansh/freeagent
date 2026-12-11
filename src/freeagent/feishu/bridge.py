@@ -91,6 +91,17 @@ def _wants_help_card(text: str) -> bool:
     return (text or "").strip().lower() == "/help"
 
 
+def _intake_delegation_started(plan) -> bool:
+    """首句解析结果算不算「可以起手委派」：缺字段待追问，或已认全。
+
+    其余（不像委派 / 无项目 / 无模型 / 模型报错 / 空句）一律不算，懒 arm
+    不得据此建会话 —— 放行给正常理解。
+    """
+    if plan.need:
+        return True
+    return bool(plan.recognized) and not plan.reason
+
+
 __all__ = [
     "FeishuBridge",
     "PortLock",
@@ -533,30 +544,10 @@ class FeishuBridge:
     #: 权威命令表，覆盖它等于用一个更差的版本换掉已经能用的东西。
     _MENU_COMMANDS = ("/menu", "/菜单", "/start-menu")
 
-    #: 打招呼的**封闭说法集合**。
-    #:
-    #: 真机 2026-12-08 连着踩了两次同一个坑：①「菜单」被当成招呼词做包含
-    #: 匹配，第 5 步的简报「左侧菜单中，模具寿命看板…」被吞；② 改成整句后
-    #: 又发现「你好，把 README 改一下」「在吗各位，周报的模板谁有」这类
-    #: 「招呼 + 正事」的句子仍被包含匹配吞掉。**一个把正经任务当打招呼的
-    #: 助手，比没有菜单更糟**。
-    #:
-    #: 所以这里对齐 Web 侧 V1.122 已定的契约（见 ``services/capability.py``
-    #: 的 ``_GREETING_PHRASES``）：**只认封闭招呼词 + 语气词/标点变体**，
-    #: 夹带正事的句子不在这里接 —— 那是 LLM 理解层的活。设计文档 V1.122
-    #: 原话：「夹带正事的句子（『你好，下周二交周报』）不在这里接，记事
-    #: 仍归写入口」。同一个契约，两条通道不许有两把尺子。
-    #:
+    #: 招呼封闭集的唯一真源在 :mod:`freeagent.services.intent`，Web 与飞书共用，
+    #: 不再两处各写一份（同一契约两把尺子是 V1.229 修过的漂移坑）。
     #: 「菜单」「帮助」「怎么用」这类同时是常见名词的词另走
-    #: :attr:`_MENU_RE_NOUN`，与这里严格分开。
-    _MENU_WORDS_CJK = frozenset({
-        "你好", "您好", "哈喽", "嗨", "在吗", "在不在", "你好吗",
-    })
-
-    #: 招呼句允许尾随的语气词与标点。与 Web 侧 ``_GREETING_TRIM`` 同一组字符 ——
-    #: 多一个汉字就等于给「你好好检查一下」开了后门（「好」不在表里，
-    #: 那句话才落到派发）。
-    _GREETING_TRIM = " 　，。！？!?~～、,.啊啊呀呢哦吧嘛"
+    #: :attr:`_MENU_RE_NOUN`，与招呼严格分开。
 
     #: 「我有哪些角色」这类查询的**封闭说法**。原先是「句中含『角色』
     #: 且有『什么/哪些』」的包含匹配，于是「帮我看下角色有什么权限」
@@ -580,37 +571,25 @@ class FeishuBridge:
         r"(?:呢|吧|呀|啊|一下|吗)?[？?！!。.~～]*$"
     )
 
-    _MENU_WORDS_ASCII = ("hi", "hello")
-
-    #: 英文词边界用的预编译式。正则里只出现上面那几个字面量，
-    #: 所以内联编译一次存在类属性上是安全的（不是逐请求构造）。
-    _MENU_RE_ASCII = re.compile(
-        r"\b(?:" + "|".join(re.escape(w) for w in _MENU_WORDS_ASCII) + r")\b",
-        re.IGNORECASE,
-    )
+    @classmethod
+    def _is_menu_noun(cls, text: str) -> bool:
+        """名词性的「菜单／帮助／怎么用」：整句匹配（见 :attr:`_MENU_RE_NOUN`）。"""
+        return cls._MENU_RE_NOUN.match(text.strip()) is not None
 
     @classmethod
     def _is_greeting(cls, text: str) -> bool:
-        """这句话是不是**纯粹**在打招呼／问「你能做什么」。
+        """这句话是不是**纯粹**在打招呼。
 
-        三种词三把尺子，都是封闭匹配，没有一处包含匹配：
-
-        - 中文招呼词：整句去掉语气词/标点后必须仍在封闭集合里；
-          「你好，把 README 改一下」去掉标点还剩一大截，不算招呼。
-        - 名词性的「菜单／帮助」：整句匹配（见 :attr:`_MENU_RE_NOUN`）。
-        - 英文：词边界，``hi`` 不许命中 ``chip``。
+        封闭匹配，没有一处包含匹配：招呼词集合的唯一真源在
+        :mod:`freeagent.services.intent`（Web 与飞书共用）。
 
         **夹带正事一律不接** —— 那句话交回 ``channel.handle`` 走 LLM 理解层。
         规则层多认一句，就多一类「静默吞掉真任务」的坑；少认一句只是
         多走一次正常理解，代价不对称。
         """
-        stripped = text.strip().strip(cls._GREETING_TRIM)
-        if stripped.casefold() in cls._MENU_WORDS_CJK:
-            return True
-        if cls._MENU_RE_NOUN.match(text.strip()) is not None:
-            return True
-        # 纯中文消息里不该出现裸英文词，但混排是常态，所以仍然只按词边界判。
-        return cls._MENU_RE_ASCII.search(text) is not None
+        from ..services.intent import is_greeting
+
+        return is_greeting(text)
 
     def _send_entry_menu(self, msg) -> None:
         """把入口菜单卡发进聊天窗口。发卡失败只记日志，不抛。
@@ -691,6 +670,8 @@ class FeishuBridge:
             return "menu"
         if cls._MENU_RE_ROLES.match(text.strip()) is not None:
             return "roles"
+        if cls._is_menu_noun(text):
+            return "menu"
         if cls._is_greeting(low):
             return "menu"
         return None
@@ -964,20 +945,26 @@ class FeishuBridge:
         return ""                            # 卡已说明一切，不必再回文字
 
     def _route_intake(self, msg) -> str | None:
-        """这句话是不是在接「一句话起手」的追问。``None`` = 不拦。
+        """这句话是不是在接「一句话起手」的追问，或是一句新的起手输入。``None`` = 不拦。
 
-        用户点了「让它改代码（说一句就行）」后，:func:`intake.arm` 存了一份
-        会话。此后这个人说的下一句话**必然**是起手输入（首句或追问的回答），
-        不再过 ``channel.handle`` 的意图分类 —— 与 :meth:`_route_brief` 同一
-        把尺子：**流程状态优先于意图猜测**。
+        两条进入路径：
+
+        1. **主动点按钮**：用户点「让它改代码（说一句就行）」后 :func:`intake.arm`
+           存了会话，此后这个人说的下一句必然是起手输入（首句或追问回答），
+           不再过 ``channel.handle`` 的意图分类 —— 与 :meth:`_route_brief` 同一
+           把尺子：**流程状态优先于意图猜测**。
+        2. **懒 arm（V1.255）**：没点按钮、直接在入口卡下面打了一句话，也先试
+           一次委派识别。认出是委派（缺字段追问 / 认全走确认卡）就当场建会话；
+           不像委派就放行给正常理解，不留会话、不卡住。
 
         ## 为什么这里也调模型，却不违反「不在每句话自动识别」
 
-        只有 :func:`intake.arm` 之后才会走到这里，而 arm 的触发是**用户主动
-        点按钮**——他明确表达了「我要委派」。这与「每条普通对话白花一次
-        模型请求」是两回事：那是无差别拦截，这是显式邀请后的定向解析。
-        而且只有**首句**调模型；追问的回答按规则消费（见
-        :func:`services.delegate_intake.plan` 的 ``carry`` 分支），不重复计费。
+        点按钮那条路，arm 的触发是**用户主动点按钮**——他明确表达了「我要委派」。
+        懒 arm 那条路只在 IDLE、且其他路由（问答 / 菜单 / 简报 / 捕获）都没接住
+        时才试一次；判定不像委派立刻放行。这与「每条普通对话白花一次模型请求」
+        仍有区别：方向是定向解析，不是无差别拦截。而且只有**首句**调模型；追问
+        的回答按规则消费（见 :func:`services.delegate_intake.plan` 的 ``carry``
+        分支），不重复计费。
 
         ## 白名单与去重：插在前面，两道闸门自己补
 
@@ -996,42 +983,75 @@ class FeishuBridge:
             return None                      # 命令优先，交回 channel.handle
 
         session = intake.peek(who)
-        if session is None:
-            return None                      # 不在起手态：一个字都不记
-
-        # 闸门：白名单 + 去重（顺序不能反，见 _route_brief）。
-        if not self.channel.is_allowed(msg.sender_ids):
-            log.info("发送者不在白名单，起手不消费也不回话：%s",
-                     self.channel.allowlist_mismatch(msg.sender_ids))
-            return ""
-        key = msg.dedup_key
-        if key and self.channel.dedup.is_duplicate(key):
-            log.info("重复事件（%r），不重复消费起手输入", key)
-            return ""
-        if not key:
-            log.warning(
-                "这条起手消息既无 event_id 也无 message_id，**无法去重**；"
-                "若被飞书重投，会重复追问（event_id=%r message_id=%r）",
-                msg.event_id, msg.message_id,
-            )
-
-        # 已完成态（确认卡已发，等用户点）：上面的去重已挡掉重投；走到这里
-        # 说明是**新的一句** —— 用户没点确认、改说别的，discard 后放行给
-        # 正常理解，不把它当起手追问（否则「算了」也会被追问项目）。
-        if intake.is_done(session):
-            intake.discard(who)
-            return None
 
         # 判定唯一真源：Web 与飞书共用 services.delegate_intake.plan。
         from ..services import delegate_intake
 
-        app = self.channel.app
-        plan = delegate_intake.plan(
-            text,
-            getattr(app.chat, "capabilities", None),
-            getattr(app, "llm", None),
-            carry=session.carry,
-        )
+        app = getattr(self.channel, "app", None)
+        view = getattr(getattr(app, "chat", None), "capabilities", None)
+        llm = getattr(app, "llm", None)
+
+        if session is None:
+            # 懒 arm 只在 IDLE 下试：待填简报 / 待回答提问时，那句话是交那条
+            # 流程的，不能被委派识别抢走（否则简报被吞进起手会话）。
+            if self._focus_of(msg).focus is not Focus.IDLE:
+                return None
+
+            # 白名单先于模型请求；但**去重刻意延后到确认起手之后** —— 若放行
+            # 前就把这句记进去重表，后面的 _route_brief 会判成重复而跳过，
+            # 简报就这么被吞掉了（真机回归踩过）。
+            #
+            # 白名单外**不在这里静默**：交回 ``channel.handle`` 走标准拒绝，
+            # 回一句「没有权限。」（与 :meth:`_route_menu` 同一把尺子）。
+            # 在这里 ``return ""`` 会把陌生人的首句吞成无回执，连拒绝都收不到。
+            if not self.channel.is_allowed(msg.sender_ids):
+                log.info("发送者不在白名单，起手交回标准拒绝：%s",
+                         self.channel.allowlist_mismatch(msg.sender_ids))
+                return None
+
+            plan = delegate_intake.plan(text, view, llm, carry=None)
+            if not _intake_delegation_started(plan):
+                # 不像委派（含无项目 / 无模型 / 模型报错 / 空句）：不留会话，
+                # 放行给 channel.handle 走正常理解。
+                return None
+
+            key = msg.dedup_key
+            if key and self.channel.dedup.is_duplicate(key):
+                log.info("重复事件（%r），不重复消费起手输入", key)
+                return ""
+            if not key:
+                log.warning(
+                    "这条起手消息既无 event_id 也无 message_id，**无法去重**；"
+                    "若被飞书重投，会重复追问（event_id=%r message_id=%r）",
+                    msg.event_id, msg.message_id,
+                )
+            intake.arm(who, chat_id=msg.chat_id)
+            session = intake.peek(who)
+        else:
+            # 既有起手态：闸门白名单 + 去重（顺序不能反，见 _route_brief）。
+            if not self.channel.is_allowed(msg.sender_ids):
+                log.info("发送者不在白名单，起手不消费也不回话：%s",
+                         self.channel.allowlist_mismatch(msg.sender_ids))
+                return ""
+            key = msg.dedup_key
+            if key and self.channel.dedup.is_duplicate(key):
+                log.info("重复事件（%r），不重复消费起手输入", key)
+                return ""
+            if not key:
+                log.warning(
+                    "这条起手消息既无 event_id 也无 message_id，**无法去重**；"
+                    "若被飞书重投，会重复追问（event_id=%r message_id=%r）",
+                    msg.event_id, msg.message_id,
+                )
+            # 已完成态（确认卡已发，等用户点）：上面去重已挡掉重投；走到这里
+            # 是**新的一句** —— 改说别的，discard 后放行给正常理解。
+            if intake.is_done(session):
+                intake.discard(who)
+                return None
+            plan = delegate_intake.plan(
+                text, view, llm,
+                carry=session.carry,
+            )
 
         # 还缺字段 / 追问没匹配上：写回 carry，回追问文案，保持会话等下一句。
         # carry 的形状与 Web 端点一致（need/project/brief），不另造字段。

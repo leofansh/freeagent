@@ -16,6 +16,8 @@ from .provider import (
     KIND_REMINDER,
     KIND_WAIT,
     ClassificationResult,
+    IntentGuess,
+    IntentKind,
     RoleGuess,
     RoleHint,
     SignalRef,
@@ -194,6 +196,21 @@ class RuleBasedProvider:
         返回 ``None`` 让上层走它自己那条路，所以离线/降级时行为完全不变。
         """
         return None
+
+    @property
+    def can_classify_intent(self) -> bool:
+        """规则实现**没有意图路由意见** —— 见 :meth:`classify_intent`。"""
+        return False
+
+    def classify_intent(self, text: str) -> IntentGuess:
+        """规则实现不做开放意图路由，如实返回 ``UNKNOWN``。
+
+        与 :meth:`select_view` 同一条理由：规则意图判断已经在
+        :mod:`freeagent.services.llm.provider` 的 ``read_intent`` /
+        ``is_greeting`` 里了，这里再写一份会漂移。返回 ``UNKNOWN`` 让
+        上层回落既有规则基线，离线 / 降级时行为完全不变。
+        """
+        return IntentGuess(kind=IntentKind.UNKNOWN, source="none")
 
     def parse_delegation(
         self, text: str, known_projects: Sequence[str]

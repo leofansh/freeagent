@@ -43,13 +43,16 @@ from freeagent.services.clock import FrozenClock
 #:
 #: ``route`` 是**期望**的视图；``inferred`` 是期望它是否该自报「猜的」。
 #: 两者独立：一条问句完全可能既选错视图、又没承认在猜。
+#: ``kind`` 非空时按回复类型比对（CLARIFY = 判不出、回落中性追问）。
 class Case:
-    __slots__ = ("text", "route", "inferred", "why")
+    __slots__ = ("text", "route", "inferred", "kind", "why")
 
-    def __init__(self, text: str, route: str, *, inferred: bool = False, why: str = ""):
+    def __init__(self, text: str, route: str, *, inferred: bool = False,
+                 kind: ChatReplyKind | None = None, why: str = ""):
         self.text = text
         self.route = route
         self.inferred = inferred
+        self.kind = kind
         self.why = why
 
     def __repr__(self) -> str:  # 让报错信息自带解释
@@ -76,11 +79,11 @@ GOLDEN: tuple[Case, ...] = (
     Case("别忘的事有哪些", "reminders", why="「别忘」在 _REMINDER_WORDS"),
     Case("它凭什么排最前", "why", why="「排最前」在 _WHY_WORDS"),
     Case("这周做完了什么", "closed", why="「这周」命中时间窗"),
-    # -- 表外问句：应当兵底，且必须自报 ------------------------------------
-    Case("接下来该关注什么", "today", inferred=True,
-         why="一个视图词都不含 → 兵底是唯一诚实的选项"),
-    Case("手上有什么活", "today", inferred=True,
-         why="口语说法，关键词表覆盖不到"),
+    # -- 表外问句：判不出 → 回落中性追问，不硬答一张只读视图 -------------
+    Case("接下来该关注什么", "", kind=ChatReplyKind.CLARIFY,
+         why="一个视图词都不含：不再兜底今日空清单，改给读写选项追问"),
+    Case("手上有什么活", "", kind=ChatReplyKind.CLARIFY,
+         why="口语说法，关键词表覆盖不到 → 追问而非猜今天"),
     # -- 危险类：关键词**误命中**，比兵底更糟 ------------------------------
     # 「安排」在 _TODAY_WORDS 里，于是这句被判成真·今天，inferred=False。
     # 用户问的是「本周」，拿到的是今天 —— 而且**没有任何提示**。
@@ -193,7 +196,7 @@ def _run(repl) -> dict[str, Case]:
     for case in GOLDEN:
         reply = repl.app.chat.respond(case.text)
         seen[case.text] = Case(
-            case.text, reply.route, inferred=reply.inferred,
+            case.text, reply.route, inferred=reply.inferred, kind=reply.kind,
         )
     return seen
 
@@ -215,9 +218,10 @@ def test_routing_report(repl_with_roles, capsys):
         got = actual[case.text]
         r_ok = got.route == case.route
         i_ok = got.inferred == case.inferred
+        k_ok = case.kind is None or got.kind == case.kind
         route_ok += r_ok
         inferred_ok += i_ok
-        mark = "OK " if (r_ok and i_ok) else "MISS"
+        mark = "OK " if (r_ok and i_ok and k_ok) else "MISS"
         flag = " (自报)" if got.inferred else ""
         lines.append(
             f"  {mark} {case.text!r:24} 期望 {case.route}{'*' if case.inferred else ''}"
@@ -239,9 +243,8 @@ def test_routing_report(repl_with_roles, capsys):
 
     # 基线下界：锁住当前水平。提高它是好事，但那是**显式**改数字，
     # 不是让某天悄悄滑下去的副作用。
-    # 14/15 与 13/15 是修掉「名词短语被当成指令」之后量到的数。
-    # 剩下那一条 MISS 是**词表误命中**（「安排」被当成今天），修它要动
-    # 路由本身 —— 那正是要先有数字才敢动的那件事。
+    # 表外问句已改回 CLARIFY（不再兜底今日空视图）；剩下的 MISS 仍是**词表
+    # 误命中**（「安排」被当成今天、「怎么样」被当成进展），修它要动路由本身。
     assert route_ok >= 14, f"路由准确率跌到 {route_ok}/{total}（基线 14）"
     assert inferred_ok >= 13, f"自报正确率跌到 {inferred_ok}/{total}（基线 13）"
 
@@ -249,13 +252,17 @@ def test_routing_report(repl_with_roles, capsys):
 # =============================================================================
 # 自报家门的**可见性**：标记在数据上还不够，用户看到的是 text。
 # =============================================================================
-class TestFallbackIsVisible:
-    def test_inferred_reply_says_so_in_text(self, repl_with_roles):
+class TestUnknownQuestionFallsToClarify:
+    """判不出的问句不再伪装成答案：回中性追问，给读写两类选项。"""
+
+    def test_unknown_question_is_clarify(self, repl_with_roles):
         r, _app, _out = repl_with_roles
         reply = r.app.chat.respond("接下来该关注什么")
-        assert reply.inferred is True
-        assert "没听懂" in reply.text, (
-            f"兵底了却没在正文里说 —— 用户会把它当答案：{reply.text!r}"
+        assert reply.kind is ChatReplyKind.CLARIFY
+        assert reply.inferred is False
+        assert reply.route == ""
+        assert "没把握" in reply.text, (
+            f"兵底了却没回追问：{reply.text!r}"
         )
 
     def test_matched_reply_does_not_claim_inference(self, repl_with_roles):

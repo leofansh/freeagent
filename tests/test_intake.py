@@ -116,6 +116,14 @@ class _Allowed:
         return "ok"
 
 
+class _Denied:
+    def is_allowed(self, ids):
+        return False
+
+    def allowlist_mismatch(self, ids):
+        return "denied"
+
+
 class _Dedup:
     def __init__(self):
         self.seen = set()
@@ -175,9 +183,9 @@ def _view():
     )
 
 
-def _msg(text, event_id="ev1"):
+def _msg(text, event_id="ev1", sender="ou"):
     return IncomingMessage(
-        event_id=event_id, chat_id="oc", sender_open_id="ou", text=text,
+        event_id=event_id, chat_id="oc", sender_open_id=sender, text=text,
         is_group=False, mentioned=True,
     )
 
@@ -226,12 +234,63 @@ def test_non_delegation_is_released_without_sticking():
     assert sender.cards == []
 
 
-def test_no_intake_session_passes_through():
-    llm = _LLM(DelegationIntent("Alpha", "做事", True))
+def test_lazy_arm_delegation_starts_without_button():
+    """没点按钮、直接打一句委派 → 当场懒 arm，认全就发确认卡（V1.255）。"""
+    llm = _LLM(DelegationIntent("Alpha", "把按钮改成蓝色", True))
+    sender = _Sender()
+    b = _bridge(_view(), llm, sender)
+
+    reply = b._route_intake(_msg("让它改 Alpha 把按钮改成蓝色"))
+
+    assert reply == ""                      # 认全了，回话走确认卡
+    assert llm.calls == 1                   # 首句调一次模型
+    assert len(sender.cards) == 1
+    assert st.is_done(st.peek("ou"))
+
+
+def test_lazy_arm_partial_delegation_prompts():
+    """没点按钮、首句缺简报 → 懒 arm 后按既有追问链路回问。"""
+    llm = _LLM(DelegationIntent("Alpha", "", True))
+    sender = _Sender()
+    b = _bridge(_view(), llm, sender)
+
+    reply = b._route_intake(_msg("改一下 Alpha 项目"))
+
+    assert "Alpha" in reply
+    assert llm.calls == 1
+    assert st.peek("ou").carry == {"need": "brief", "project": "Alpha", "brief": ""}
+    assert sender.cards == []
+
+
+def test_lazy_arm_non_delegation_released_without_session():
+    """不像委派：不留会话、不卡住，放行给正常理解。"""
+    llm = _LLM(DelegationIntent("", "", False))
     b = _bridge(_view(), llm, _Sender())
 
-    assert b._route_intake(_msg("让它改 Alpha 做事")) is None
-    assert llm.calls == 0                   # 没点按钮就不调模型 —— 不白花请求
+    assert b._route_intake(_msg("今天天气不错")) is None
+    assert llm.calls == 1                   # 首句仍试了一次识别，判不像即放行
+    assert st.peek("ou") is None
+
+
+def test_lazy_arm_stranger_is_released_to_standard_rejection():
+    """白名单外首句：不在懒 arm 里静默，交回 handle 回「没有权限」（V1.256 修）。
+
+    回归钉住：懒 arm 曾在白名单外 ``return ""``，把陌生人首句吞成无回执，
+    连标准拒绝都收不到。这里必须 ``None`` 交回，且不花模型请求、不留会话。
+    """
+    llm = _LLM(DelegationIntent("Alpha", "把按钮改成蓝色", True))
+    sender = _Sender()
+    b = _bridge(_view(), llm, sender)
+    b.channel.allowed = _Denied()
+
+    reply = b._route_intake(
+        _msg("让它改 Alpha 把按钮改成蓝色", sender="ou_stranger"),
+    )
+
+    assert reply is None                    # 交回 channel.handle 走标准拒绝
+    assert llm.calls == 0                   # 白名单外不调模型
+    assert sender.cards == []
+    assert st.peek("ou_stranger") is None
 
 
 def test_command_clears_intake_session():

@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol, Sequence, runtime_checkable
 
+from ..intent import is_greeting
+
 __all__ = [
     "RoleHint",
     "RoleGuess",
@@ -28,9 +30,13 @@ __all__ = [
     "KIND_WAIT",
     "KIND_REMINDER",
     "InputIntent",
+    "IntentKind",
+    "IntentGuess",
     "read_intent",
     "query_shaped",
     "is_question_like",
+    "reconcile_intent",
+    "WRITING_INTENT_KINDS",
     "NOT_A_TASK_HINT",
     "CANNOT_MUTATE_HINT",
 ]
@@ -165,6 +171,45 @@ class InputIntent(str, Enum):
     MUTATE = "mutate"
 
 
+class IntentKind(str, Enum):
+    """开放说法的**粗分类**（P0.3 模型意图路由的闭集）。
+
+    比 :class:`InputIntent` 细：把「招呼」「提问」「记一件新事」「改已有」
+    「委派改代码」分开，拿不准落 ``unknown``，不许硬猜。
+
+    模型只挑这些格子，不写库、不补事务字段；落库形状仍由规则层守。
+    """
+
+    #: 纯招呼 / 确认在不在，不是一件事（「早上好」「在吗」）
+    GREETING = "greeting"
+    #: 在问信息（「今天该做什么」「周报进展」）
+    QUESTION = "question"
+    #: 要记一件新的事（「下周二交周报」）
+    RECORD = "record"
+    #: 要改动已有事务（目前不支持，如实拒绝）
+    UPDATE = "update"
+    #: 要求改代码 / 委派执行（「帮我改 OpenMOS 的登录」）
+    DELEGATION = "delegation"
+    #: 拿不准 / 模型没给意见。上层回落既有规则基线或澄清，不硬落库。
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class IntentGuess:
+    """一次意图粗分类的结果。
+
+    :param kind: 闭集类别；``UNKNOWN`` 表示没把握
+    :param confidence: 0..1；低置信上层转澄清，不硬落库
+    :param source: 意见来源 ``"rule"`` / ``"model"`` / ``"none"``
+    :param note: 给人看的备注（如降级原因），可为空
+    """
+
+    kind: IntentKind = IntentKind.UNKNOWN
+    confidence: float = 0.0
+    source: str = "none"
+    note: str | None = None
+
+
 #: 「够长就算有语境」的分界。短命令由动词信号兜住，带日期的长任务由时间信号
 #: 兜住，剩下的短句（你好 / ok / 在吗 / 收到）由这条挡掉。
 _RECORD_MIN_LEN = 10
@@ -209,6 +254,10 @@ def is_confidently_recordable(text: str) -> bool:
     """
     stripped = text.strip()
     if not stripped:
+        return False
+    # 纯招呼不是一件要记的事：时间标记里的「早上/下午/晚上」会误伤
+    # 「早上好」，这里先按招呼封闭集排除，不进后续信号判定。
+    if is_greeting(stripped):
         return False
     if stripped.startswith(_TASK_VERB_PREFIXES):
         return True
@@ -273,6 +322,65 @@ def query_shaped(text: str) -> bool:
     if _looks_like_mutation(text):
         return False
     return not any(verb in text for verb in _TASK_VERB_PREFIXES)
+
+
+#: 会动数据的意图格子。后置对账时，招呼 / 提问被模型判进这些格子必须压回。
+WRITING_INTENT_KINDS = frozenset(
+    {IntentKind.RECORD, IntentKind.UPDATE, IntentKind.DELEGATION}
+)
+
+
+def reconcile_intent(guess: IntentGuess, text: str) -> IntentGuess:
+    """模型意图意见过规则后置对账；冲突时保守回落规则基线。
+
+    **规则是已守闸门的事实判断**，模型只在规则不反对时采信。回落方向一律朝
+    只读 / 规则基线：宁可漏委派、漏记事，也不把招呼、提问落进会动数据的格子
+    （与 ``is_confidently_recordable`` 同一条代价不对称纪律）。
+
+    对账顺序（从强到弱）：
+
+    1. 规则判招呼 → 意见必须是 ``GREETING``，否则压回问候；
+    2. 规则判提问 → 意见不得进写格，否则压回 ``QUESTION``（只读不落库）；
+    3. 规则判改已有 → 模型新建 / 委派压回 ``UPDATE``；
+    4. 规则判记事 → 模型委派误判压回 ``RECORD``，不走委派追问。
+
+    回落时 ``source`` 标 ``"rule"``、置信度归零，并在 ``note`` 写明压回原因；
+    模型 ``UNKNOWN`` 原样保留（拿不准不是冲突，交给上层澄清 / 回落基线）。
+    """
+    if is_greeting(text):
+        if guess.kind is not IntentKind.GREETING:
+            return IntentGuess(
+                kind=IntentKind.GREETING, confidence=0.0, source="rule",
+                note="规则后置对账：招呼压回问候",
+            )
+        return guess
+
+    intent = read_intent(text)
+
+    if intent is InputIntent.QUESTION:
+        if guess.kind in WRITING_INTENT_KINDS:
+            return IntentGuess(
+                kind=IntentKind.QUESTION, confidence=0.0, source="rule",
+                note="规则后置对账：提问压回只读",
+            )
+        return guess
+
+    if intent is InputIntent.MUTATE:
+        if guess.kind in (IntentKind.RECORD, IntentKind.DELEGATION):
+            return IntentGuess(
+                kind=IntentKind.UPDATE, confidence=0.0, source="rule",
+                note="规则后置对账：改已有压回",
+            )
+        return guess
+
+    # 规则记事：模型误判改已有 / 委派，都压回记事（与规则 MUTATE 句压回 UPDATE 对称；
+    # 规则已排除明确改已有动词，模型在记事句上的 UPDATE 证据弱，保守回落规则基线）。
+    if guess.kind in (IntentKind.DELEGATION, IntentKind.UPDATE):
+        return IntentGuess(
+            kind=IntentKind.RECORD, confidence=0.0, source="rule",
+            note="规则后置对账：记事压回，不走改已有 / 委派",
+        )
+    return guess
 
 
 NOT_A_TASK_HINT = (
@@ -381,6 +489,29 @@ class LLMProvider(Protocol):
         - ``None`` 是**一等公民**，不是失败。用户问「你这周过得咋样」
           就该是 ``None``。若没有这个出口，模型会被迫挑一个，于是
           「不确定」就被渲染成了「自信地答错」。
+        """
+        ...
+
+    @property
+    def can_classify_intent(self) -> bool:
+        """这个实现**是否真的会在** ``classify_intent`` 上给出意见。
+
+        与 :attr:`can_select_view` 同一条道理：必须区分「看了没匹配上」
+        和「压根不做意图路由」。规则实现为 ``False``，真模型为 ``True``；
+        上层据此决定采信还是继续用规则基线。
+        """
+        ...
+
+    def classify_intent(self, text: str) -> IntentGuess:
+        """把一句话粗分类到 :class:`IntentKind` 闭集。
+
+        契约（实现必须遵守）：
+
+        - 只返回闭集里的类别；闭集外一律按 :attr:`IntentKind.UNKNOWN` 处理；
+        - 拿不准返回 ``UNKNOWN``（一等公民，不是失败）—— 不确定被渲染成
+          自信答错，比承认不知道代价大；
+        - 模型只判类别，不写库、不补事务字段，不产出事实；
+        - 异常 / 超时 / 离线由上层回落规则基线，行为与规则基线一致。
         """
         ...
 

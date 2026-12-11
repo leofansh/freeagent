@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
 from ..services.capture import capture_task
+from ..services.intent import GREETING_REPLY, is_greeting
 
 if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注里
     from .capability import CapabilityRouter, CapabilityView
@@ -416,6 +417,12 @@ class ChatService:
         stripped = text.strip()
         if not stripped:
             return ChatReply(ChatReplyKind.HELP, "说点什么吧。", suggestions=CAN_DO)
+        # 纯招呼兜底闸：能力路由没接（未注入 router）时，这里也不许把
+        # 寒暄滑进分类 / 落库。招呼唯一真源在 services.intent，三入口共用。
+        if is_greeting(stripped):
+            return ChatReply(
+                ChatReplyKind.ANSWER, GREETING_REPLY, suggestions=CAN_DO
+            )
         if self._is_help_request(stripped):
             return ChatReply(ChatReplyKind.HELP, self._help_text(), suggestions=CAN_DO)
 
@@ -444,7 +451,14 @@ class ChatService:
             return self._cannot_mutate(stripped)
 
         if intent is InputIntent.QUESTION:
-            return self._answer(stripped)
+            reply = self._answer(stripped)
+            # 与 :meth:`try_view` 同一把尺子：``inferred`` 代表「没命中、兜底
+            # 猜的」。这里若把猜出来的今日空视图当答案回出去，就等于用答非
+            # 所问掩盖「没听懂」（真机复现：入口卡后回一句「然后呢?」被答成
+            # 今日空清单）。判不出就回落中性追问，不替他决定要看什么。
+            if reply.inferred:
+                return self._clarify(stripped)
+            return reply
 
         # **到这儿是 RECORD，但 RECORD 需要一个正向信号才成立。**
         #

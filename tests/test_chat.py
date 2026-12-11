@@ -405,16 +405,19 @@ class TestGeneratedAt:
         assert chat.chat.respond("我在等什么").generated_at == ""
         assert chat.chat.respond("有什么提醒").generated_at == ""
 
-    def test_inferred_today_reply_also_carries_generated_at(self, chat):
-        """兵底（inferred=True）也走 ``_answer_today``，同样带日期。
+    def test_unknown_phrase_falls_back_to_clarify_without_date(self, chat):
+        """判不出意图的问句不再兜底今日空视图：回中性追问，也不带日期前缀。
 
-        「手上有什么活」是 ``test_routing_eval`` 里钉过的兵底用例
-        （keyword 表全不命中 → 兜底 today + inferred）。
+        原先「手上有什么活」关键词全不命中会兵底成 today + inferred，同样带
+        ``generated_at``。现在公开问答路径把 inferred 答复回落 ``_clarify``
+        （见 ``respond`` 的 QUESTION 分支），于是追问答复既不挂 today 视图、
+        也不带绝对日期。
         """
         reply = chat.chat.respond("手上有什么活")
-        assert reply.inferred is True
-        assert reply.route == "today"
-        assert reply.generated_at == "2026-09-26"
+        assert reply.kind.value == "clarify"
+        assert reply.inferred is False
+        assert reply.route == ""
+        assert reply.generated_at == ""
 
     def test_generated_at_follows_the_clock(self, chat):
         """跟着注入的时钟走 —— 不是 import 时冻死的常量。"""

@@ -231,15 +231,21 @@ class TestNoOpinionVsNoCapability:
         assert reply.route == "today", f"模型没意见时不该丢掉关键词表：{reply.route}"
         assert reply.inferred is False, "关键词表命中了，不该自报「猜的」"
 
-    def test_null_on_a_genuinely_unknown_question_still_gets_fallback_notice(
+    def test_null_on_a_genuinely_unknown_question_falls_to_clarify(
         self, tmp_path
     ):
-        """模型没意见**且**关键词表也没命中 → 兜底 + 自报家门。"""
+        """模型没意见**且**关键词表也没命中 → 中性追问，不硬答今日空视图。
+
+        原先这里兜底成 today + inferred 并在正文自报「没听懂」；现在公开问答
+        路径把判不出的 inferred 答复回落 ``_clarify``，给读写两类选项让用户
+        挑，而不是回一张不相干的只读清单。
+        """
         llm = StubLLM(pick=None, can=True)
         app = _app(tmp_path, llm)
         reply = app.chat.respond("接下来该关注什么")
-        assert reply.inferred is True
-        assert "没听懂" in reply.text
+        assert reply.kind.value == "clarify"
+        assert reply.inferred is False
+        assert "没把握" in reply.text
 
 
 # =============================================================================
