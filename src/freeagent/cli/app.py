@@ -46,7 +46,6 @@ from ..services.memory import (
 )
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
-    NOT_A_TASK_HINT,
     InputIntent,
     RoleHint,
     guess_to_input,
@@ -1146,30 +1145,43 @@ class Repl:
 
     def _handle_pending(self, line: str) -> bool:
         pending = self._pending
-        self._pending = None
         if line in ("/skip", "跳过"):
+            self._pending = None
             role = self._ensure_role("未分类")
             self._create(pending.text, pending.kind, [role.name])
             return True
+
         answer_intent = read_intent(line)
-        if answer_intent is not InputIntent.QUESTION:
-            # 关键：角色是**组织结构**，绝不能从一句完整的话里凭空变出来。
-            # 早先的 bug 是「问一句 → 被追问 → 下一句被建成同名角色」。
-            # 问句挡掉了，但「提醒我下午三点修窗户螺丝」这种**任务句**
-            # 照样会被建角色 —— 所以这里改成：只认**已存在**的角色，
-            # 新角色必须显式 /role-add。
-            role = self._match_role(line)
-            if role is None:
-                self._say(f"没有叫「{line.strip()}」的脉络，我没有擅自新建。")
-                self._say(
-                    "想开一条新脉络请用 /role-add <名字> [备注]；"
-                    "先跳过用 /skip（会归到「未分类」）。"
-                )
-                return True
-            self._create(pending.text, pending.kind, [role.name])
+        if answer_intent is InputIntent.QUESTION:
+            # 待答态下用户又问了一个问题：交正常问答路由回答，不能把问句
+            # 当成角色答案取消掉。原始那条仍在等角色答案，故把待答挂回，
+            # 不丢上下文（与 _natural 问句分支同一份 ChatService）。
+            reply = self.app.chat.respond(line, context_ids=self._last_items)
+            self._say(reply.text)
+            self._last_items = [item.task_id for item in reply.items]
+            self._last_choices = (
+                tuple(reply.suggestions)
+                if reply.kind is ChatReplyKind.CLARIFY
+                else ()
+            )
+            self._pending = pending
             return True
-        self._say("（这句不是角色名，这次追问已取消，什么也没建）")
-        self._say(NOT_A_TASK_HINT)
+
+        self._pending = None
+        # 关键：角色是**组织结构**，绝不能从一句完整的话里凭空变出来。
+        # 早先的 bug 是「问一句 → 被追问 → 下一句被建成同名角色」。
+        # 问句挡掉了，但「提醒我下午三点修窗户螺丝」这种**任务句**
+        # 照样会被建角色 —— 所以这里改成：只认**已存在**的角色，
+        # 新角色必须显式 /role-add。
+        role = self._match_role(line)
+        if role is None:
+            self._say(f"没有叫「{line.strip()}」的脉络，我没有擅自新建。")
+            self._say(
+                "想开一条新脉络请用 /role-add <名字> [备注]；"
+                "先跳过用 /skip（会归到「未分类」）。"
+            )
+            return True
+        self._create(pending.text, pending.kind, [role.name])
         return True
 
     def _match_role(self, name: str):

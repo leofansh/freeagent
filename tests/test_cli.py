@@ -96,6 +96,18 @@ def test_ambiguous_input_triggers_followup(repl):
     )
 
 
+def test_question_while_pending_is_answered_not_cancelled(repl):
+    """待答追问挂着时，用户又问了一个问题：要正常回答，不能把问句吞成
+    「不是角色名、追问已取消」。待答记录也不丢，仍在等角色答案。"""
+    r, buf = repl
+    _run(r, buf, "随便弄一下")
+    assert r._pending is not None
+    out = _run(r, buf, "今天该做什么")
+    assert "不是角色名" not in out
+    assert "已取消" not in out
+    assert r._pending is not None
+
+
 def test_skip_creates_uncategorized(repl):
     r, buf = repl
     _run(r, buf, "随便弄一下", "/skip")
