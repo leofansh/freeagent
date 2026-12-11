@@ -62,12 +62,19 @@ def _app(tmp_path, turns=None):
     曾经这里写的是普通 ``Lock``，结果 ``_turns`` 里再取一次就**死锁**：
     测试挂住、没有报错，看起来像「端点很慢」。这也正是真 ``App`` 的
     那个类型选择为什么值得在注释里留住。
+
+    默认把 ``tmp_path`` 放进委派策略：V1.254 起派发链路有硬闸，未授权
+    目录在起线程前就拒；要测「被闸拒」的用例另造一个空策略的 app。
     """
+    from freeagent.services.delegate import DelegationPolicy
+
+    policy = DelegationPolicy(projects=(str(tmp_path),))
     return types.SimpleNamespace(
         lock=threading.RLock(),
         engine=None,
         agent_turns=turns,
-        config=types.SimpleNamespace(home=str(tmp_path)),
+        config=types.SimpleNamespace(
+            home=str(tmp_path), delegate_policy=lambda: policy),
     )
 
 
@@ -290,6 +297,24 @@ class TestStart:
         assert turns.started == []
         assert endpoints_agent_workspace.load_prefs(app) == {}
 
+    def test_unauthorized_directory_is_refused_before_a_turn(self, tmp_path):
+        """V1.254：未授权目录在派发硬闸处被拒，不起线程、不落库。"""
+        from freeagent.services.delegate import DelegationPolicy
+
+        turns = _FakeTurns()
+        # 空策略（fail-closed）：白名单为空。
+        fresh = types.SimpleNamespace(
+            lock=threading.RLock(), engine=None, agent_turns=turns,
+            config=types.SimpleNamespace(
+                home=str(tmp_path),
+                delegate_policy=lambda: DelegationPolicy(projects=())),
+        )
+        with pytest.raises(FreeAgentError, match="委派未启用|白名单"):
+            endpoints_agent_workspace.agent_start(
+                fresh, {"text": "改一下里面的代码", "directory": str(tmp_path)},
+                turns)
+        assert turns.started == []
+
 
 class TestContextInjection:
     """上下文注入的端点这一半（21.5 / V1.115）。"""
@@ -339,8 +364,11 @@ class TestProjectNoteInjection:
     """选中项目的备注折进上下文（21.5.2 / V1.125）。"""
 
     def test_selected_project_note_is_carried(self, app, tmp_path):
+        import dataclasses
+
         turns = _FakeTurns()
         directory = str(tmp_path)
+        app.config = dataclasses.replace(app.config, delegate_projects=(directory,))
         row = app.project_repo.register(
             directory=directory, name="demo", note="先跑通再美化",
             now=app.clock.now())
@@ -354,8 +382,11 @@ class TestProjectNoteInjection:
 
     def test_archive_gone_note_is_absent(self, app, tmp_path):
         # 偏好指向已删档案：不带备注，也不许把「读不到」说成「没有备注」。
+        import dataclasses
+
         turns = _FakeTurns()
         directory = str(tmp_path)
+        app.config = dataclasses.replace(app.config, delegate_projects=(directory,))
         endpoints_agent_workspace.save_prefs(
             app, {"directory": directory, "project_id": "missing",
                   "mode": "ask"})

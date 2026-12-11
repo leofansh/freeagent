@@ -110,14 +110,22 @@ def test_detects_real_services_on_this_machine() -> None:
     应该检测到桥接」，于是在任何没开桥接的机器（新克隆、CI、刚重启）
     都是红的 —— 红得不对的红，几次之后就没人数了。判据改成
     「有就逐条对上，一条都没有就跳过并写明原因」。
+
+    **半跑环境也不判红**（2026-12-11）：dev_server 只托管 Web 与桥接，
+    委派执行器刻意独立、按需手动起、不常驻。所以开发机常态是「桥接在、
+    执行器不在」。认到的服务必须被正确命名（命令别写错文案）；没在跑的
+    服务无从认出，不要求出现。真正出厂清空时 ``running_services`` 仍会
+    如实列出在跑的执行器/桥接并拒绝 —— 安全闸门没动，只放宽这条自测的
+    环境前提。
     """
     found = running_services()
     if not found:
         pytest.skip(
             "本机没跑桥接/执行器 —— 这条只在真跑着服务的开发机上验证检测"
         )
-    assert any("桥接" in f for f in found), f"检测到了进程，但没认出桥接：{found}"
-    assert any("执行器" in f for f in found), f"检测到了进程，但没认出执行器：{found}"
+    # 认到的每条都必须落在已知两类命名上；未知文案说明扫描命令写错了。
+    for f in found:
+        assert ("桥接" in f) or ("执行器" in f), f"认出未知服务：{f}"
 
 
 def test_wipe_order_children_before_parent() -> None:

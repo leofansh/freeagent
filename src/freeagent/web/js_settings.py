@@ -13,6 +13,7 @@
 | 模型与引擎 | 服务商 / 地址 / 模型名 / Key / 测试连通 / 日常可选模型 |
 | 运行与排序 | 超时 / 失败退回 / 精力档位 |
 | 通道 | 飞书凭据（复用 js_feishu_config 那份表单，见那里的四条约束） |
+| 委派与项目 | 可委派目录白名单（三端共用，面板在 js_delegate_projects） |
 | 数据与备份 | 恢复出厂 + 备份时间（`settingsDataGroup`，见 js_settings_groups） |
 | 关于与位置 | config / Key / 数据目录（全只读） |
 
@@ -176,6 +177,9 @@ function renderSettings(d) {
 
   // ---------- 组 3：通道（飞书凭据，表单在 js_feishu_config） ----------
   f.appendChild(settingsChannelGroup());
+
+  // ---------- 组 4：委派与项目（三端共用的目录白名单，面板在 js_delegate_projects） ---
+  f.appendChild(delegateProjectsGroup());
 
   f.onsubmit = async (e) => {
     e.preventDefault();

@@ -28,8 +28,8 @@ async function loadServices() {
   }
   root.innerHTML = "";
   root.appendChild(el("div", "note",
-    "这里管两个后台进程的启停与重启。配置不在这里：飞书凭据与白名单在" +
-    "「飞书通道」页，委派白名单在终端的 config.json。"));
+    "这里管两个后台进程的启停与重启。配置不在这里：飞书凭据在" +
+    "「设置 → 通道」，可委派项目白名单在「设置 → 委派与项目」。"));
   data.items.forEach((s) => root.appendChild(serviceCard(s)));
   // 实时面板放在服务卡之后：它只在「执行器接的委派」进行中才说话，
   // 常态是一句空话；但它一有授权卡就必须看得见，所以不做折叠、不塞进弹层。

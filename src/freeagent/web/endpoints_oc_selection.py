@@ -39,8 +39,10 @@ from __future__ import annotations
 from typing import Any
 
 from ..app import App
+from ..config import load_config
 from ..services import oc_discovery as discovery
 from ..services import oc_selection as sel
+from .endpoints_delegate_projects import _norm
 from .endpoints_feishu import state_home_for
 
 
@@ -103,6 +105,8 @@ def oc_options(app: App) -> dict[str, Any]:
     home = state_home_for(app)
 
     current = sel.load_selection(home)
+    cfg = load_config(home)
+    allowed = {_norm(p) for p in cfg.delegate_projects}
     snap = discovery.snapshot()
     agent_rows = snap.agents or []
     # 执行世界（隔离实例）的工作模式。**只查一次**，缓存 10 分钟。
@@ -116,6 +120,11 @@ def oc_options(app: App) -> dict[str, Any]:
         # 若这里各自重查，一次抖动会被放大成四次起进程。
         options, note = discovery.stage_options(name, home=home, snap=snap)
         payload = {"options": _options_as_dict(options), "note": note}
+        if name == "project":
+            # 选择与授权已拆分（V1.254）：选项照列（看得见比看不见好排查），
+            # 但每项带 ``allowed``，前端分组、飞书卡标注；真正拦截在派发闸。
+            for item in payload["options"]:
+                item["allowed"] = _norm(item["value"]) in allowed
         if name == "agent":
             payload["exec_world_ok"] = exec_rows is not None
             if exec_rows is None:

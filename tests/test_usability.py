@@ -631,21 +631,39 @@ class TestSettingsGroups:
         assert "function settingsSetValue" in JS_SETTINGS_GROUPS
 
     def test_five_groups_in_order(self):
-        # 前三个有控件、挂进 form.set；后两个只读、挂 root（里面没有可提交的字段）。
+        # 前四个有控件、挂进 form.set；后两个只读、挂 root（里面没有可提交的字段）。
         g = JS_SETTINGS
         positions = [g.index(f'settingsGroup("{x}"') for x in ("模型与引擎", "运行与排序")]
         assert positions == sorted(positions), "可改的前两组顺序错乱"
         assert "f.appendChild(settingsGroup(" in g
-        # 第三组（通道）由 settingsChannelGroup() 建，名字不在这里写死 ——
-        # 它要等 /api/feishu/config 回来才知道现值，所以自己管自己。
+        # 通道组与委派组各自异步取数，名字不在这里写死 ——
+        # 它们要等各自接口回来才知道现值，所以自己管自己。
         assert "f.appendChild(settingsChannelGroup())" in g
-        assert g.index('settingsGroup("运行与排序"') < g.index("f.appendChild(settingsChannelGroup())")
+        assert "f.appendChild(delegateProjectsGroup())" in g
+        assert g.index("f.appendChild(settingsChannelGroup())") < \
+            g.index("f.appendChild(delegateProjectsGroup())")
         assert "root.appendChild(settingsDataGroup(d))" in g, (
             "只读两组必须在表单之外 —— 混进 form.set 会让「保存」看起来能保存「配置文件在哪」"
         )
         assert "root.appendChild(settingsAboutGroup(d))" in g
         assert 'settingsGroup("数据与备份"' in JS_SETTINGS_GROUPS
         assert 'settingsGroup("关于与位置"' in JS_SETTINGS_GROUPS
+
+    def test_delegate_whitelist_lives_in_settings(self):
+        """委派白名单是三端共用的准入边界，写入口只在设置页（V1.253）。
+
+        反守卫：飞书通道页不许再挂这块面板 —— 挂在状态页会被当成飞书专属
+        配置，也和该页「只读状态与日志」的定位冲突。
+        """
+        from freeagent.web.js_feishu import JS_FEISHU
+
+        assert "delegateProjectsGroup()" in JS_SETTINGS
+        assert "/api/delegate/projects" not in JS_FEISHU, (
+            "飞书通道页不该再拉委派白名单接口"
+        )
+        assert "delegateProjectsView" not in JS_FEISHU, (
+            "飞书通道页不该再挂委派白名单面板"
+        )
 
     def test_channel_group_has_one_write_entry(self):
         """凭据只许有一个写入口：设置页的通道组。

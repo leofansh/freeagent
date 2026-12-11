@@ -138,4 +138,28 @@ function settingsDataGroup(d) {
     "最近备份 " + settingsShortTime(d && d.last_backup), body);
   return g;
 }
+
+// 「委派与项目」组（V1.253）。白名单是终端 / Web / 飞书**三端共用**的准入边界，
+// 不是飞书通道配置 —— 所以从「飞书通道」状态页搬到设置页，与「通道」组平级。
+// 面板本体在 js_delegate_projects 的 delegateProjectsView；本组只负责分组外壳、
+// 异步取清单、摘要行回显「N / M 已授权」。授权 / 撤销后面板用端点回传的整份
+// 列表自绘重画（onChanged 回调即这里的 paint），不重拉整份 settings。
+function delegateProjectsGroup() {
+  const body = el("div");
+  const g = settingsGroup("委派与项目", "正在读取…", body);
+  body.appendChild(el("div", "hint", "正在读取可委派项目…"));
+  const paint = (dp) => {
+    body.replaceChildren();
+    const items = dp.items || [];
+    const n = items.filter((i) => i.allowed).length;
+    settingsSetValue(g, n + " / " + items.length + " 已授权");
+    body.appendChild(delegateProjectsView(dp, paint));
+  };
+  api("/api/delegate/projects").then(paint, (e) => {
+    body.replaceChildren(el("div", "note",
+      "读不到可委派项目清单：" + esc(e.message)));
+    settingsSetValue(g, "读不到");
+  });
+  return g;
+}
 """

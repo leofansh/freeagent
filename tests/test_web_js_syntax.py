@@ -59,11 +59,11 @@ def test_no_escaped_quotes_leaked_into_js(tmp_path):
 
 
 def test_new_views_are_actually_present():
-    """委派白名单那两个函数必须真的在页面里，而不是「代码写了没接上」。
+    """委派白名单那几个函数必须真的在页面里，而不是「代码写了没接上」。
 
     这是「断言落在错的通道上」的另一种形态：函数定义得再漂亮，没被拼进
     页面就是死代码，而 Python 测试不会告诉你。
     """
     for name in ("delegateProjectsView", "delegateRestartBanner",
-                 "paintDelegate"):
+                 "delegateProjectsGroup"):
         assert name in INDEX_HTML, f"{name} 不在页面里 —— 界面不会出现这块"

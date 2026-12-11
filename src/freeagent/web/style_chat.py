@@ -171,22 +171,20 @@ STYLE_CHAT_CSS = r"""
     display: flex; flex-direction: column; gap: 8px;
   }
   .chat-proj-menu input {
-    /* 覆盖全局 input[type=text] { flex: 1 1 260px }：面板是 flex column，
-       不覆盖的话搜索框沿主轴被撑到几百像素高（V1.166 实测）。 */
+    /* 覆盖全局 input 的 flex：面板是 flex column，否则搜索框被撑高（V1.166）。 */
     flex: none;
     width: 100%; box-sizing: border-box; padding: 7px 9px; font: inherit; font-size: 12px;
     color: var(--ink); background: var(--card-2);
     border: 1px solid var(--line); border-radius: 8px;
   }
   .chat-proj-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
-  .chat-proj-item {
-    text-align: left; padding: 7px 9px; font: inherit;
-    background: var(--card-2); border: 1px solid var(--line);
-    border-radius: 8px; cursor: pointer;
-  }
+  .chat-proj-item { text-align: left; padding: 7px 9px; font: inherit; background: var(--card-2); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
   .chat-proj-item:hover { border-color: var(--accent); }
   .chat-proj-name { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
   .chat-proj-dir { font-size: 11px; color: var(--ink-2); overflow-wrap: anywhere; }
+  .chat-proj-group { text-align: left; font: inherit; font-size: 11px; color: var(--ink-2); padding: 4px 2px; cursor: pointer; }
+  .chat-proj-denied { display: flex; flex-direction: column; gap: 4px; }
+  .chat-proj-denied[hidden] { display: none; }
   .chat-proj-acts { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 8px; }
   .chat-proj-act {
     text-align: left; padding: 7px 9px; font: inherit; font-size: 12px;

@@ -1,10 +1,6 @@
-"""对话页项目面板（V1.165；V1.167 简化入口）：豆包式「选项目 + 选本地文件夹建档」。
+"""对话页项目面板（V1.165；V1.167 简化入口）：选项目 + 选本地文件夹建档。
 
-另立模块而非塞进 js_chat_shell：面板含搜索 / 列表 / 目录浏览，
-会把 js_chat_shell 顶到 250 行上限（工作台选择器也是独立的 js_workbench_projects）。
-目录浏览自己画而不复用 wbBrowse：后者绑死 `#wb-dirs` 那套对话页没有的 DOM；
-能力在服务端 `/api/agent/dirs`（校验 / 跳重解析点 / 上限 300 都在那里），
-两个视图各画各的，共用同一端点与同一写入口 `project_save`，不是第二真源（12.1.1）。
+目录浏览复用 `/api/agent/dirs` 与同一写入口 `project_save`，不是第二真源（12.1.1）。
 """
 
 from __future__ import annotations
@@ -35,8 +31,7 @@ function chatProjToggle(force) {
   if (show) chatProjRender();
 }
 
-// 点外面 / Esc 关闭只绑一次，但回调里现查当前节点——
-// renderChatShell 每次 root.innerHTML='' 重建，捕获旧节点会永久失效（V1.160 教训）。
+// 点外面/Esc 关闭只绑一次；回调里现查节点（root.innerHTML 重建会让旧捕获失效，V1.160）。
 function chatProjBindClose() {
   if (chatProjBound) return;
   chatProjBound = true;
@@ -61,12 +56,8 @@ function chatProjMount(btn, projects, currentId) {
   wrap.appendChild(btn);
   const panel = el("div", "chat-proj-menu"); panel.id = "chat-proj-panel";
   panel.hidden = true;
-  // 面板内点击统一拦在这层，不冒泡到 document 的「点外面关闭」监听。
-  // 目录浏览每次重绘 area 都移除刚被点中的 chip / 目录行，等 click 冒泡到
-  // document 时 e.target 已脱离 DOM，wrap.contains(e.target) 返回 false →
-  // 把面板误关（真实鼠标点击才暴露，evaluate 合成点击不触发这条路径）。
-  // 同 V1.160 教训：重绘后旧节点失效；这次栽在 event.target 上。
-  // 面板内没有「点了要关闭」的交互，拦在这里不影响任何功能。
+  // 面板内点击拦在这层，不冒泡到 document 的「点外面关闭」；重绘后旧节点脱离
+  // DOM，wrap.contains 会误判（V1.160）。面板内无「点了关闭」交互。
   panel.addEventListener("click", (ev) => ev.stopPropagation());
   wrap.appendChild(panel);
   btn.onclick = (ev) => { ev.stopPropagation(); chatProjToggle(); };
@@ -88,16 +79,33 @@ function chatProjRender() {
     const hits = chatProjItems.filter((it) => !q ||
       (it.name || "").toLowerCase().includes(q) ||
       (it.directory || "").toLowerCase().includes(q));
-    if (!hits.length) list.appendChild(el("div", "note",
-      chatProjItems.length ? "没有匹配的项目" : "还没有项目档案"));
-    hits.forEach((it) => {
-      const row = el("button", "chat-proj-item");
-      row.appendChild(el("div", "chat-proj-name",
-        (it.id === chatProjId ? "✓ " : "") + esc(it.name || it.directory || "未命名")));
-      row.appendChild(el("div", "chat-proj-dir", esc(it.directory || "")));
-      row.onclick = () => chatProjSelect(it.id);
-      list.appendChild(row);
-    });
+    if (!hits.length) {
+      list.appendChild(el("div", "note",
+        chatProjItems.length ? "没有匹配的项目" : "还没有项目档案"));
+      return;
+    }
+    const row = (it) => {
+      const denied = it.allowed === false;
+      const r = el("button", "chat-proj-item");
+      const lock = denied ? " 🔒未授权" : "";
+      r.appendChild(el("div", "chat-proj-name",
+        (it.id === chatProjId ? "✓ " : "") + esc(it.name || it.directory || "未命名") + lock));
+      r.appendChild(el("div", "chat-proj-dir", esc(it.directory || "")));
+      // 未授权项不直接派发，先显式授权再选中（V1.254 选择/授权拆分）。
+      r.onclick = () => denied ? chatProjAuthorizeSelect(it) : chatProjSelect(it.id);
+      return r;
+    };
+    // 已授权置顶为主列表；未授权收进折叠组，不抢常用项的主路径。
+    hits.filter((it) => it.allowed !== false).forEach((it) => list.appendChild(row(it)));
+    const denied = hits.filter((it) => it.allowed === false);
+    if (denied.length) {
+      const head = el("button", "chat-proj-group",
+        "🔒 未授权项目（" + denied.length + "）");
+      const dbox = el("div", "chat-proj-denied"); dbox.hidden = true;
+      head.onclick = () => { dbox.hidden = !dbox.hidden; };
+      denied.forEach((it) => dbox.appendChild(row(it)));
+      list.appendChild(head); list.appendChild(dbox);
+    }
   };
   filter.oninput = drawList;
   drawList();
@@ -106,14 +114,11 @@ function chatProjRender() {
   const none = el("button", "chat-proj-act", "不使用项目");
   none.onclick = () => chatProjSelect("");
   acts.appendChild(none);
-  // 只留「选本地文件夹」一条建档入口（V1.167）：本仓项目本质是授权目录，
-  // 旧「＋创建新项目」表单最终也走 project_save，两者只是名字/备注之别，
-  // 删掉表单路径、名取目录末段，少一层交互（与工作台 wbBrowseImport 同语义）。
+  // 只留「选本地文件夹」建档入口（V1.167）：旧新建表单也走 project_save，只差名字/备注。
   const fromDir = el("button", "chat-proj-act", "📁 选择本地文件夹");
   fromDir.onclick = () => chatProjBrowse();
   acts.appendChild(fromDir);
-  // 改名 / 备注 / 移出（V1.185 从工作台档案搬来）：只对已选中的项目可用，
-  // 具体表单在 js_chat_project_edit（本文件已贴体积上限）。
+  // 改名/备注只对已选中项目可用，表单在 js_chat_project_edit（本文件已贴体积上限）。
   const edit = el("button", "chat-proj-act", "改名 / 备注");
   edit.onclick = () => chatProjEditOpen();
   acts.appendChild(edit);
@@ -134,13 +139,24 @@ async function chatProjSelect(id) {
   } catch (e) { toast("切换失败：" + e.message); }
 }
 
+// 未授权项目：先显式加白（授权是独立动作），再选中。授权失败不静默落到旧线。
+async function chatProjAuthorizeSelect(it) {
+  try {
+    await post("/api/delegate/projects", { allow_path: it.directory });
+    await chatProjSelect(it.id);
+  } catch (e) { toast("授权失败：" + e.message); }
+}
+
 // 建档写入口只此一个（V1.167 简化后只剩「选本地文件夹」一条路）：
 // 名留空取目录末段，与工作台 wbBrowseImport 同一语义，project_save 负责校验目录。
+// V1.254：新目录先显式授权再建档；已在白名单里的回执不挡选用。
 async function chatProjSave(dir) {
   try {
+    try { await post("/api/delegate/projects", { allow_path: dir }); }
+    catch (e) { if (!/已经在白名单/.test(e.message)) { toast("授权失败：" + e.message); return; } }
     const res = await post("/api/agent/project_save", { directory: dir, name: "", note: "" });
     if (res.project) chatProjId = res.project.id;
-    await chatProjReload(); chatProjToggle(false); toast("项目已建档");
+    await chatProjReload(); chatProjToggle(false); toast("已授权并选用");
   } catch (e) { toast("建档失败：" + e.message); }
 }
 
@@ -221,7 +237,7 @@ async function chatProjDirsLoad(path) {
   filter.oninput = draw; draw();
 
   const row = el("div", "chat-proj-formrow");
-  const use = el("button", "btn primary", "选用此目录");
+  const use = el("button", "btn primary", "授权并选用此目录");
   use.onclick = () => chatProjSave(data.path);
   const back = el("button", "btn", "返回项目列表");
   back.onclick = () => chatProjRender();

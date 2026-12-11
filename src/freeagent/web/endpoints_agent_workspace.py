@@ -14,7 +14,10 @@ from typing import Any
 
 from ..app import App
 from ..domain import FreeAgentError
-from ..services import agent_router, agent_turn, engine_host, oc_selection, workbench_context
+from ..services import (
+    agent_router, agent_turn, engine_host, oc_selection, workbench_context,
+)
+from ..services.delegate import check_project_allowed
 from .endpoints_feishu import state_home_for
 from .endpoints_agent_projects import (
     _leaf_name,
@@ -73,12 +76,7 @@ def _quick_places(home: pathlib.Path) -> list[dict[str, str]]:
 
 
 def agent_dirs(app: App, q: dict[str, list[str]]) -> dict[str, Any]:
-    """``GET /api/agent/dirs?path=`` —— 列出某个目录下的子目录。
-
-    工作目录的列举有两条通道，约束写在同一处：这条只列**目录**（回答
-    「往下该点哪个」），``endpoints_agent_files`` 那条连文件一起列（回答
-    「这个工作区里有什么」，根收紧到工作区目录）。两条都只一层、都不读内容。
-    """
+    """``GET /api/agent/dirs?path=`` 列出某目录下的子目录（只一层、不读内容）。"""
     raw = (q.get("path") or [""])[0].strip()
     if not raw:
         raw = str(load_prefs(app).get("directory") or pathlib.Path.home())
@@ -110,11 +108,7 @@ def agent_dirs(app: App, q: dict[str, list[str]]) -> dict[str, Any]:
 
 
 def _selected_project_note(app: App, resolved: str) -> str:
-    """选中项目的备注（只读）。
-
-    备注是附加偏好，读不到不该让一轮发不出去：仓储缺席 / 档案已删就返回空串。
-    优先按 ``project_id`` 取；缺选中关系时按目录兜底 —— 老偏好或手填目录也能带上。
-    """
+    """选中项目的备注（只读）；仓储缺席 / 档案已删返回空串，不挡这一轮。"""
     repo = getattr(app, "project_repo", None)
     if repo is None:
         return ""
@@ -169,12 +163,16 @@ def agent_start(app: App, body: dict[str, Any], turns: Any) -> dict[str, Any]:
         raise FreeAgentError("先选工作目录 —— 没有目录就不知道该在哪儿动手")
     if mode not in (engine_host.ENGINE_ASK, engine_host.ENGINE_AUTO_DIR):
         raise FreeAgentError(f"不认识的授权档：{mode!r}")
-    # 目录在起线程之前就挡住：坏目录先落库、再起一轮后台失败，人只会看到
-    # 一张失败的卡，却不知道是自己路径写错了。校验口径与宿主 ``ensure`` 同一份。
+    # 目录在起线程之前就挡住：坏目录先落库、再起一轮后台失败，人只会看到一张
+    # 失败的卡，却不知道是自己路径写错了。校验口径与宿主 ``ensure`` 同一份。
     try:
         resolved = engine_host.resolve_workdir(directory)
     except ValueError as exc:
         raise FreeAgentError(str(exc)) from exc
+
+    # 准入硬闸（V1.254）：与 /delegate 同一份 check_project_allowed；未授权目录
+    # 在起线程前拒，不进线程、不落库。策略取运行时 app.config，与 CLI/飞书同源。
+    check_project_allowed(app.config.delegate_policy(), resolved)
 
     # 可用性在这里**不判**：路由只回答「要不要」；引擎起不来会在那一轮留下原因，
     # 预判一次等于同一件事说两遍、还会说错（装没装、登没登录）。
