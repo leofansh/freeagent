@@ -27,6 +27,13 @@ from ..services.week import WeekView
 from ..services.care import CareDue
 from ..services.decision import Confrontation
 from ..services.weigh import WeighResult
+from ..services.advisor import (
+    SRC_PROMISE_OVERDUE,
+    SRC_WAIT_OVERDUE,
+    SRC_TODAY,
+    SRC_SLIP,
+    SRC_UNSCHEDULED,
+)
 
 __all__ = [
     "DISCLAIMER",
@@ -82,8 +89,52 @@ def _one_line(index: int, scored: ScoredTask, names: dict[str, str]) -> str:
     return f"{head}\n     {meta}  [{scored.total_weight} 分]  {_signal_text(scored)}"
 
 
+_ADVISOR_SOURCE_LABELS = {
+    SRC_PROMISE_OVERDUE: "承诺逾期",
+    SRC_WAIT_OVERDUE: "等候超时",
+    SRC_TODAY: "今天排期",
+    SRC_SLIP: "顺延",
+    SRC_UNSCHEDULED: "悬空",
+}
+
+
+def _advisor_lines(report) -> list[str]:
+    """参谋段纯文本（与 Web 参谋面板同口径，P2.1 / V1.258）。
+
+    只摆服务层给定的事实与分组，不在这里排序、不替取舍；``reason`` 是排序
+    信号给出的面向用户理由，原样附在条目后。
+    """
+    lines: list[str] = ["", "参谋 · 先看哪个"]
+    if report.top:
+        lines.append("建议先看")
+        for it in report.top:
+            label = _ADVISOR_SOURCE_LABELS.get(it.source, it.source)
+            reason = f"　{it.reason}" if it.reason else ""
+            lines.append(f"· 【{label}】{it.title} —— {it.fact}{reason}")
+    if report.watch:
+        lines.append("风险面（并列摆事实，不替你取舍）")
+        for it in report.watch:
+            label = _ADVISOR_SOURCE_LABELS.get(it.source, it.source)
+            lines.append(f"· 【{label}】{it.title} —— {it.fact}")
+    week: list[str] = []
+    if report.week_closed:
+        week.append(f"本周结束 {report.week_closed} 件")
+    if report.week_slips:
+        week.append(f"顺延 {report.week_slips} 次")
+    if report.week_next:
+        week.append(f"下周 {report.week_next} 件")
+    if report.week_unscheduled:
+        week.append(f"悬空 {report.week_unscheduled} 件")
+    if report.week_waiting:
+        week.append(f"在等 {report.week_waiting} 件")
+    if week:
+        lines.append("本周回顾：" + " · ".join(week))
+    return lines
+
+
 def render_today(
-    view: TodayView, names: dict[str, str], *, pending_count: int = 0
+    view: TodayView, names: dict[str, str], *, pending_count: int = 0,
+    advisor=None,
 ) -> str:
     summary = view.rollover.summary()
     rolled = view.rolled_over_ids
@@ -103,6 +154,8 @@ def render_today(
             extras.append(f"还有 {view.future_count} 条排在后面{when}")
         tail = "；" + "；".join(extras) if extras else ""
         lines.append(f"今天没有排进来的事务。{tail}直接说一句话就能新建。")
+        if advisor is not None:
+            lines.extend(_advisor_lines(advisor))
         return _with_pending_hint(lines, pending_count)
 
     lines.append("")
@@ -110,6 +163,8 @@ def render_today(
         mark = "  ⟲顺延" if scored.task.id in rolled else ""
         lines.append(_one_line(index, scored, names) + mark)
     lines.append("")
+    if advisor is not None:
+        lines.extend(_advisor_lines(advisor))
     lines.append("助手不替你决定先做哪个。用 /task <id> 打开某一条。")
     return _with_pending_hint(lines, pending_count)
 

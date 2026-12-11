@@ -213,6 +213,7 @@ async function load(next) {
       const data = await api("/api/today");
       if (superseded()) return;
       renderList(data, "今天没有排进来的事务。在上面记下一件事并填日期，就会排进来；已有事务打开后可排到今天。");
+      await mountAdvisor(root, () => !superseded());
     } else if (view === "roles") {
       const data = await api("/api/roles");
       if (superseded()) return;

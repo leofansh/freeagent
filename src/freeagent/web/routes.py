@@ -21,6 +21,7 @@ from . import (
     endpoints_agent_intake,
     endpoints_agent_sessions,
     endpoints_agent_workspace,
+    endpoints_advisor,
     endpoints_delegate_browse,
     endpoints_delegate_live,
     endpoints_delegate_projects,
@@ -162,6 +163,8 @@ READ_ROUTES: dict[str, Callable[..., Any]] = {
     "/api/nudge/draft": endpoints_nudge.nudge_draft,
     # 导航角标计数（V1.58）：只报数，不报内容，口径与对应端点一致。
     "/api/summary": endpoints_summary.summary,
+    # 综合参谋聚合（P2.1 / V1.258）：先看 / 风险面 + 本周回顾计数，只读。
+    "/api/advisor": endpoints_advisor.advisor,
     # 连续性个人模型（11.17 / V1.59）：节奏 / 关系 / 承诺 三面，只读聚合。
     "/api/model": endpoints_model.model,
     # Harness 一页（V1.143 / 21.7）：项目规矩 / 记忆 / 事务与承诺 / 能力与设置，

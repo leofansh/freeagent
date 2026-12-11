@@ -26,6 +26,7 @@ from .services.knowledge import KnowledgeService
 from .services.learning import LearningService
 from .services.memory import MemoryService
 from .services.nudge import NudgeService
+from .services.advisor import AdvisorService
 from .services.llm import LLMProvider, build_provider
 from .services.llm.vision import VisionProvider
 from .services.pending import PendingService
@@ -87,6 +88,8 @@ class App:
     #: 催办草稿（20.1.4）。**只读 + 拼文本**：不持有任何发送通道，
     #: 想代发的人找不到那条路 —— 见模块纪律 1。
     nudge: NudgeService
+    #: 综合参谋聚合（P2.1）：只读聚今日 / 等候承诺逾期 / 本周回顾，带出处不拍板。
+    advisor: AdvisorService
     #: 人生角色关注面（11.24）。给角色定义「该周期性关心的东西」，
     #: 到点并进每日总览提醒 —— 持续责任，不是待办。
     care: CareService
@@ -459,6 +462,9 @@ def build_app(
         # 之前建好（见上），越过后它们才可用。
         decisions=decision_repo, promises=promise_repo, turns=turn_repo,
     )
+    # 综合参谋聚合（P2.1）：只读复用 today / nudge / week 三个既有视图，
+    # 不建表、不写库；排在这三个服务之后构造。
+    advisor_service = AdvisorService(today_service, nudge_service, week_service)
     # 一把锁，两个入口共用（V1.237）：「找角色 + 建事务」是三步写入，
     # 而 Web 的请求是**多线程**的（ThreadingHTTPServer 每个请求一个线程），
     # 飞书桥接是另一个进程。这把锁只管进程内不交错 —— 跨进程仍靠 SQLite
@@ -507,6 +513,7 @@ def build_app(
         pending=pending_service,
         promise=promise_service,
         nudge=nudge_service,
+        advisor=advisor_service,
         care=care_service,
         decision=decision_service,
         restore=restore_service,

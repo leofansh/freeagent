@@ -63,3 +63,6 @@ tools/pack/.cache/
 # taskkill /F 硬杀过 —— 里面的 PID 是清理孤儿的唯一线索，所以别丢。
 .dev_server.pid
 .dev_bridge.pid
+
+# 意图路由探针离线复测落盘的统计快照（tools/probe_intent_routing.py 写，测试不读）。
+intent_routing_probe.json

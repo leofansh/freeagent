@@ -49,6 +49,7 @@ from .js_promises import JS_PROMISES
 from .js_pending import JS_PENDING
 from .js_nudge import JS_NUDGE
 from .js_model import JS_MODEL
+from .js_advisor import JS_ADVISOR
 from .js_week import JS_WEEK
 from .js_sessions import JS_SESSIONS
 from .js_harness import JS_HARNESS
@@ -78,6 +79,7 @@ from .style_usability import STYLE_USABILITY_CSS
 from .style_settings import STYLE_SETTINGS_CSS
 from .style_roles import STYLE_ROLES_CSS
 from .style_learning import STYLE_LEARNING_CSS
+from .style_advisor import STYLE_ADVISOR_CSS
 from .style_chat import STYLE_CHAT_CSS
 from .style_chat_start import STYLE_CHAT_START_CSS
 from .style_chat_bar import STYLE_CHAT_BAR_CSS
@@ -94,6 +96,7 @@ INDEX_HTML = (
     + "<style>\n" + STYLE_CSS + "\n" + STYLE_CONTRAST_CSS + "\n" + STYLE_LAYOUT_CSS + "\n" + STYLE_NAV_CSS + "\n"
     + STYLE_USABILITY_CSS + "\n" + STYLE_SETTINGS_CSS + "\n" + STYLE_ROLES_CSS + "\n"
     + STYLE_LEARNING_CSS + "\n"
+    + STYLE_ADVISOR_CSS + "\n"
     + STYLE_CHAT_CSS + "\n" + STYLE_CHAT_BAR_CSS + "\n" + STYLE_CHAT_FOLD_CSS + "\n" + STYLE_CHAT_RAIL_CSS + "\n" + STYLE_CHAT_ASK_CSS + "\n"
     + STYLE_CHAT_STEPS_CSS + "\n"
     # 首屏任务稿卡（V1.194）跟在 chat 之后：它们是 chat 欢迎区里的元素。
@@ -229,6 +232,10 @@ INDEX_HTML = (
             # 只用 JS_CORE 的 helper + js_contacts 的 openContact，必须在
             # JS_BOOT 之前进页面。
             JS_MODEL,
+            # advisor 提供 renderAdvisor/mountAdvisor（today 视图顶部参谋块，
+            # boot 的 today 分支调用）。只用 JS_CORE 的 el/esc/api + js_detail
+            # 的 openTask，必须在 JS_BOOT 之前进页面。
+            JS_ADVISOR,
             # week 提供 renderWeek（boot 分发 data-view=week 用）。只用 JS_CORE
             # 的 el/esc/api，但必须在 JS_BOOT 之前进页面。
             JS_WEEK,
@@ -253,9 +260,9 @@ INDEX_HTML = (
             JS_ARTIFACT,
             JS_FEISHU,
             JS_FEISHU_CONFIG,
-            # delegate_projects 只用 JS_FEISHU_* 里已有的 el/esc/api/toast，
-            # 但它自己提供 delegateProjectsView / delegateRestartBanner，
-            # 必须在 JS_BOOT 之前进页面 —— boot 里会调用它们。
+            # delegate_projects 提供 delegateProjectsView / delegateRestartBanner
+            # （设置页「委派与项目」组的面板本体，组外壳在 JS_SETTINGS_GROUPS 的
+            # delegateProjectsGroup）。函数声明提升，顺序无关；都必须在 JS_BOOT 前。
             JS_DELEGATE_PROJECTS,
             # V1.186：委派总览页整页删除（js_oc_cards / js_oc_selection 一并删）。
             # 那块实时面板（执行器接的委派：进度 / 授权卡 / 提问）还在，宿主

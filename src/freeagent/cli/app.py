@@ -35,6 +35,8 @@ from ..help_text import render_help
 from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
+from ..services.focus import Focus, FocusState, focus_of
+from ..services.intent import GREETING_REPLY, is_greeting
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
     DEFAULT_USAGE_DAYS,
@@ -673,6 +675,31 @@ class Repl:
         finally:
             self._report_degradation()
 
+    # -- 会话焦点（跨通道同一套枚举的只读视图）----------------------------- #
+    def focus(self) -> FocusState:
+        """本会话此刻的焦点：把内部半截状态归到与飞书同一套枚举。
+
+        映射口径（与 ``feishu.conversation.focus_of`` 同一把尺子）：
+
+        - ``_pending_delegate`` 非空 → :attr:`Focus.BRIEF`：委派要件待补全 /
+          待确认，下一句是交委派的输入；
+        - ``_pending`` 非空 → :attr:`Focus.ANSWER`：角色归属追问待答，
+          下一句是回答；
+        - Plan 模式 → :attr:`Focus.IDLE`：规划是工作模式，不是在等一道回答；
+        - 其余 → :attr:`Focus.IDLE`。
+
+        这里**只读数、不改状态**；分流行为仍由 ``_dispatch`` 既有顺序决定，
+        本方法是观测面与跨通道对齐口径，不接管路由。优先级 BRIEF > ANSWER
+        复用中性层 :func:`focus_of`，不在 Repl 里另写一份。
+        """
+        state = focus_of(
+            has_brief=self._pending_delegate is not None,
+            has_question=self._pending is not None,
+        )
+        if state.focus is Focus.IDLE and self._mode == MODE_PLAN:
+            return FocusState(Focus.IDLE, "Plan 规划模式：自由文本不落库")
+        return state
+
     # -- 「删掉这条会话」：给去处，不动手 ------------------------------------ #
     def _session_delete_asked(self, line: str) -> bool:
         """用户在聊天里要求删掉当前会话 —— 指到网页，**一句也不建**（V1.251）。
@@ -1019,6 +1046,13 @@ class Repl:
 
     # -- 追问状态 ----------------------------------------------------------- #
     def _natural(self, text: str) -> bool:
+        # 纯招呼在最前面接住：它不是一件要记的事，不该进视图、委派、
+        # 分类任何一道后续链路。唯一真源在 services.intent，与 Web / 飞书
+        # 共用同一道闸（此前 Repl 路径漏了这道，「早上好」被记成事务）。
+        if is_greeting(text):
+            self._say(GREETING_REPLY)
+            return True
+
         # 一句话到底想干什么，必须先分清「记事 / 提问 / 改已有事务」。
         # 不分的后果很具体：问一句会建一条垃圾事务，追问之后下一句还会
         # 被当成角色名建出角色 —— 角色是组织结构，污染代价最大。
@@ -1538,7 +1572,8 @@ class Repl:
         # 应该在你每天看的那块屏幕上露个面，而不是躺在目录里等你想起。
         self._say(
             render.render_today(
-                view, self._names(), pending_count=self.app.pending.count()
+                view, self._names(), pending_count=self.app.pending.count(),
+                advisor=self.app.advisor.report(),
             )
         )
         # 飞书侧：今天**最高优先那条**附一张动作卡（开始做 / 做完啦 / 等会再做）。
@@ -3077,22 +3112,30 @@ class Repl:
                 self._usage("/session use <序号>")
                 return
             target = args[1].strip()
+            conv = None
+            # **先试序号，超界再试 id 前缀**，不靠 ``isdigit()`` 抢先分流
+            # （与 :meth:`_cmd_nudge` 同一条坑）：会话 id 是纯 hex，可能整段
+            # 都是数字，``isdigit()`` 判真后直接当序号，就会把合法 id 判成越界
+            # 的第 N 条，走不到 id 前缀分支。判据是试过之后哪种解释成立。
             if target.isdigit():
                 rows = self._scope_rows(log)
-                idx = int(target)
-                if idx < 1 or idx > len(rows):
-                    self._say(
-                        f"没有第 {idx} 条（现在这一屏一共 {len(rows)} 条）。"
-                        "/session list 看一遍再敲。"
-                    )
-                    return
-                conv = rows[idx - 1]
-            else:
+                number = int(target)
+                if 1 <= number <= len(rows):
+                    conv = rows[number - 1]
+            if conv is None:
                 # 看着不像 id 前缀（太短 / 不是十六进制）→ 仍是用法提示。
                 # 「甲」这类输入给一句「没有 id 以 甲 开头的会话」会把人引到
                 # 一个不存在的方向上 —— 他其实是想敲序号。
                 if len(target) < 4 or _SESSION_ID_RE.match(target) is None:
-                    self._usage("/session use <序号>")
+                    if target.isdigit():
+                        # 纯数字但序号超界：报序号越界，而不是丢一句用法。
+                        self._say(
+                            f"没有第 {target} 条（现在这一屏一共 "
+                            f"{len(self._scope_rows(log))} 条）。"
+                            "/session list 看一遍再敲。"
+                        )
+                    else:
+                        self._usage("/session use <序号>")
                     return
                 # 会话 id 前缀（V1.251）。卡片按钮带的是 id 而不是序号 ——
                 # 卡片发出去到点下来之间列表可能已经变了，序号会指到别人
@@ -3103,7 +3146,16 @@ class Repl:
                     if c.id.startswith(target)
                 ]
                 if not hits:
-                    self._say(f"没有 id 以 {target} 开头的会话。/session 看一遍。")
+                    if target.isdigit():
+                        self._say(
+                            f"没有第 {target} 条（现在这一屏一共 "
+                            f"{len(self._scope_rows(log))} 条），"
+                            "也不匹配任何会话 id。/session list 看一遍再敲。"
+                        )
+                    else:
+                        self._say(
+                            f"没有 id 以 {target} 开头的会话。/session 看一遍。"
+                        )
                     return
                 if len(hits) > 1:
                     # 前缀撞上了多条：**不猜**。猜错就是把用户扔到另一条线上，
