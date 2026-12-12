@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
@@ -51,6 +52,7 @@ from ..services.context import (
     context_digest,
     render_context,
     resolve_speaker,
+    turns_text,
 )
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
@@ -104,6 +106,8 @@ _SESSION_DELETE_WHOLE = frozenset({
 
 #: 整句比较前裁掉的标点与空白（与招呼那套同一组思路：裁语气、不裁字）。
 _SESSION_DELETE_TRIM = "，。！？!?.,~～、 　\t\r\n"
+
+log = logging.getLogger(__name__)
 
 _USAGE: dict[str, str] = {
     "/session": "/session    最近 8 条会话（新→旧，标出「现在」这条）\n"
@@ -2736,6 +2740,25 @@ class Repl:
                 mark = "（主）" if ln.alias_id == u.primary_alias else ""
                 self._say(f"    · {ln.alias_id}{mark}")
 
+    def _ask_turns(self, question: str) -> str:
+        """``/ask`` 带的那段流水（V1.294）；空则空串。
+
+        为什么 ``/ask`` 也要对话流水：一句「它用的是哪个框架」里的「它」，
+        在这个进程里指的是**上一轮说过的话**。此前 ``/ask`` 只带记忆，
+        执行器对「它」一无所知，只能反问或者猜 —— 猜错的那次，用户会以为
+        是它不懂代码，其实是没把上下文给它。
+
+        为什么只带流水：``/ask`` 问一句就走、不落库、不问审批。把焦点、
+        待归属、事务标题一起塞过去，等于告诉它「你正在办这些事」，而它办不了
+        也不该办。抬头由 :func:`turns_text` 写明「只用来理解指代，不是待办」。
+        """
+        try:
+            snapshot = self._context_snapshot(question)
+        except Exception as exc:  # noqa: BLE001 - 上下文读不到不该拦着问答
+            log.info("【/ask】上下文读不出来，按不带流水处理：%s", exc)
+            return ""
+        return turns_text(snapshot)
+
     def _cmd_ask(self, args: list[str]) -> None:
         """``/ask [hermes] <问题>`` —— 把一句话交给执行器，把答复拿回来（设计文档 11.10.6）。
 
@@ -2797,6 +2820,7 @@ class Repl:
         # 「什么都没记」不存在被误当作「注入了」的余地。
         # V1.99：把问题本身当查询词 —— 注入集按相关度选，不一律取最新。
         block = self.app.memory.core_block(consumer="/ask", query=question)
+        turns = self._ask_turns(question)
         if block.text:
             # 三种 leg 三种说法：选法不同，告诉用户的话就不同 ——
             # 「按相关度选的」与「只是最近写的」混成一句，等于让自己猜。
@@ -2818,6 +2842,11 @@ class Repl:
             if block.truncated:
                 note += f"；还有 {block.extra} 条未带上，用 /memory list 看全部"
             self._say(note + "）")
+        if turns:
+            # 带了流水就要说：否则「它怎么知道我指的是哪个」这件事无迹可查，
+            # 而这条正是 /ask 之前最常被误解的一处。
+            carried = len([ln for ln in turns.splitlines()[1:] if ln.strip()])
+            self._say(f"（带上了最近 {carried} 句对话，只用来理解指代，不是待办）")
         outcome = ask_executor(
             question,
             project=project,
@@ -2826,7 +2855,9 @@ class Repl:
             model=(self.app.config.model if self.app.config else None),
             # 只把文本交给执行器 —— CoreBlock 的 leg/selected 是给我们自己
             # 看的（措辞与日志），执行器不需要知道这批是怎么选出来的。
-            context=block.text,
+            # V1.294：再带上最近几句对话（只取流水，不带记忆 / 焦点 / 待归属 /
+            # 事务 —— 那几样是「办事」的语境，而 /ask 只问一句、不改任何东西）。
+            context="\n\n".join(part for part in (block.text, turns) if part),
         )
         if outcome.ok:
             self._say("")

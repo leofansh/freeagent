@@ -62,6 +62,7 @@ __all__ = [
     "render_context",
     "resolve_items",
     "snapshot_weight",
+    "turns_text",
 ]
 
 #: 最近带几句进上下文。一问一答两句，6 句 ≈ 3 轮；再多上下文会腐烂、也烧 token。
@@ -641,3 +642,22 @@ def render_context(snapshot: ContextSnapshot) -> str:
         who = "我" if t.role == "user" else "助手"
         lines.append(f"{who}：{t.text}")
     return "近期对话：\n" + "\n".join(lines)
+
+
+def turns_text(snapshot: ContextSnapshot) -> str:
+    """**只**渲染对话流水；空则返回空串（V1.294）。
+
+    给 ``/ask`` 用：那条路要的是「上一句说的是什么」——没有它，一句
+    「它用的是哪个框架」里的「它」就只能靠猜。但记忆、焦点、待归属、事务
+    都不该跟过去：``/ask`` 只问一句、不改任何东西，把待办清单塞进它的提示
+    等于让它以为自己在办事。
+
+    抬头明写「只用来理解指代，不是待办」：这句话是给执行器读的，不是装饰 ——
+    否则它会拿前几轮的闲聊当任务上下文。
+    """
+    if not snapshot.turns:
+        return ""
+    lines = [
+        ("我" if t.role == "user" else "助手") + f"：{t.text}" for t in snapshot.turns
+    ]
+    return "近期对话（只用来理解指代，不是待办）：\n" + "\n".join(lines)
