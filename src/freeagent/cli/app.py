@@ -19,6 +19,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 
 from ..app import App, build_app
+from .. import subject
 from ..domain import (
     DEFAULT_ROLE_NAME,
     ORIGIN_SELF,
@@ -151,9 +152,9 @@ _USAGE: dict[str, str] = {
         "review [天数]|review confirm <id> [<id>...]|"
         "edit <id> <新内容>|del <id>]"
     ),
-    # 刻意与 /note 分开成两条：/note 无校验，而这条要挡三种不许重派的情形。
-    # 合成一条就等于把「用错入口静默无效」又请回来（见 _cmd_redispatch）。
     "/redispatch": "/redispatch <id> [原因]",
+    # 服务对象（V1.289）：只报告，不切换 —— 切换要换库，得重启进程。
+    "/subject": "/subject    现在服务的是谁、这台机器上还有谁、怎么切",
     # 简报是派发给执行器的唯一输入，此前人看不到它（/brief 预览，V1.103）。
     "/brief": "/brief <id>    看这条委派实发的简报与协作象限",
     # 配对码**只能由桥接签发**（它看得见发消息的人），终端只负责核销。
@@ -1577,6 +1578,10 @@ class Repl:
             # 记忆（设计文档 3.7）。/remember 是 /memory add 偏好 的快捷方式。
             "/remember": self._cmd_remember,
             "/memory": self._cmd_memory,
+            # 服务对象（V1.289）。只报告「现在是谁、还有谁、怎么切」，
+            # **不提供切换**：切换换的是库，进程里的连接与已装配的服务都得重建，
+            # 在这里假装切过去只会得到「界面上换了、数据还是老库」这种最坏的假象。
+            "/subject": self._cmd_subject,
             # 委派恢复入口。与 /note 分开：那条无校验，这条要挡三种不许重派。
             "/redispatch": self._cmd_redispatch,
             "/brief": self._cmd_brief,
@@ -3974,6 +3979,46 @@ class Repl:
             return
         entry = self.app.memory.add(" ".join(args), kind="偏好", source_ref="user")
         self._say(f"记住了（偏好）：{entry.content}")
+
+    # ---- 服务对象（设计文档 3.4 / 〇.10.46，V1.289）---- #
+    def _cmd_subject(self, args: list[str]) -> None:
+        """``/subject`` —— 现在服务的是谁、这台机器上还有谁、怎么切。
+
+        只报告，不切换。切换换的是**库**：进程里的连接、已装配的服务、
+        缓存都指在旧库上，在这里改个内存变量只会得到「界面说换了、数据还是
+        老库」——那是最坏的一种假象，比不支持切换坏得多。所以这里给的是
+        **操作路径**（设环境变量 + 重启），不是假装能切。
+        """
+        # 库路径以**正在用的连接**为准，不以环境变量为准：真跑着的这份数据
+        # 在哪个文件上，才是用户问这个问题时想知道的事。
+        from ..services.reset import db_path_of  # 局部导入：只这条命令用
+
+        try:
+            current_db = db_path_of(self.app.conn)
+        except Exception:  # noqa: BLE001 - 拿不到就当未知，不编一个路径出来
+            current_db = None
+        home = current_db.parent if current_db is not None else None
+        name = subject.current()
+        self._say(f"当前对象：{name}")
+        if current_db is not None:
+            self._say(f"数据文件：{current_db}")
+        known: tuple[str, ...] = ()
+        if home is not None:
+            try:
+                known = subject.list_subjects(home)
+            except OSError:
+                known = ()
+        others = [k for k in known if k != name]
+        if others:
+            self._say("这台机器上还有：" + "、".join(others))
+        elif known:
+            self._say("这台机器上只服务过这一个对象。")
+        else:
+            # 库不在「默认对象」的位置上（例如 --db 指到别处），说不出还有谁
+            self._say("这台机器上没有别的对象目录。")
+        self._say("")
+        self._say("切换：设环境变量 STEWARD_SUBJECT=<名字> 后重启，不设 = 默认对象。")
+        self._say("新对象从空库开始，旧账仍在原库 —— 切回去就看得见，没有删。")
 
     def _cmd_memory(self, args: list[str]) -> None:
         """``/memory`` 命令族。子命令：list / add / add-role / search / stats /

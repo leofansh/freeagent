@@ -142,6 +142,15 @@ HELP_SECTIONS: tuple[Section, ...] = (
         ),
     ),
     Section(
+        title="服务对象（设计文档 3.4 / 〇.10.46）",
+        heading="  ── 服务对象（设计文档 3.4 / 〇.10.46）──",
+        lines=(
+            "  /subject            现在服务的是谁、这台机器上还有谁、怎么切过去",
+            "  切换靠环境变量：设 STEWARD_SUBJECT=名字 再重启；不设=默认对象（老库）",
+            "  换对象换的是库：新对象从空库开始，旧账仍在原库，切回去就看得见",
+        ),
+    ),
+    Section(
         title="角色归属",
         heading="  ── 角色归属 ──",
         lines=(
