@@ -37,7 +37,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from .chat import ChatReply, ChatReplyKind
-from .intent import is_greeting
+from .intent import GREETING_REPLY, is_greeting
 
 __all__ = [
     "CAPABILITY_TOPICS",
@@ -331,41 +331,15 @@ class CapabilityRouter:
             "can_do": self._can_do,
         }.get(topic, self._can_do)(view)
 
-    def _phrase(self, facts: Sequence[str], *, tone: str = "") -> str | None:
-        """表达层：让模型把规则算死的事实卡片说成人话。
-
-        模型给不出（离线 / 出错 / 没这个方法 / 空串）一律回 ``None``，
-        上层回退模板 —— 不猜、不编。替身 provider 可能没实现 ``phrase``，
-        所以用 ``getattr`` 探测，不假定协议方法都在。
-        """
-        llm = self._llm
-        if llm is None:
-            return None
-        phrase = getattr(llm, "phrase", None)
-        if phrase is None:
-            return None
-        try:
-            out = phrase(facts, tone=tone)
-        except Exception:
-            return None
-        return out if isinstance(out, str) and out.strip() else None
-
     def _greeting(self, view: CapabilityView) -> ChatReply:
-        """招呼只承接 + 给出路，不摆工程清单。
+        """招呼只接起，不摆能力清单。
 
-        事实卡片由规则给死，表达层只负责把它说自然。授权项目是
-        「有哪些项目」话题的明细，寒暄时摆出来既和当下这句话无关，
-        又把内部目录名直接上屏；清单留在 ``_projects`` / ``_can_do``。
-        模型给不出合格措辞时回退下面这句模板。
+        招呼是封闭说法：回执走固定秘书口吻，不再交模型润色——事实卡片
+        （能记什么、能问什么）由建议项承载，让模型编一句招呼反而容易
+        退回自助机提示腔。授权项目是「有哪些项目」话题的明细，寒暄时
+        摆出来既和当下这句话无关，又把内部目录名直接上屏。
         """
-        facts = (
-            "可以直接说一件事，我帮你记下来",
-            "问「今天」，我给你今天的清单",
-        )
-        text = self._phrase(facts, tone="招呼") or (
-            "在的。有要我记下来、跟进的，说一声就行。"
-        )
-        return ChatReply(ChatReplyKind.ANSWER, text)
+        return ChatReply(ChatReplyKind.ANSWER, GREETING_REPLY)
 
     def _projects(self, view: CapabilityView) -> ChatReply:
         if not view.projects:

@@ -90,20 +90,19 @@ def test_在吗被当招呼_不是待办(view: CapabilityView) -> None:
     assert "/delegate" not in reply.text
 
 
-def test_招呼走表达层_模型措辞优先(view: CapabilityView) -> None:
-    """表达层给得出措辞时，上屏用模型那句；事实卡片由规则喂进去。"""
+def test_招呼固定回执_不走模型措辞(view: CapabilityView) -> None:
+    """招呼是封闭说法：回执固定秘书口吻，不再交模型润色；能力清单由建议项承载。"""
     llm = StubLLM("greeting", phrase_text="你好，今天想记点什么？")
     reply = CapabilityRouter(llm).try_route("你好", view)
     assert reply is not None
-    assert reply.text == "你好，今天想记点什么？"
-    assert llm.phrase_calls, "问候没走表达层"
-    facts, _tone = llm.phrase_calls[0]
-    # 事实卡片里也不许带授权项目名 —— 清单留在能力话题里
-    assert not any(label in " ".join(facts) for label in view.labels())
+    assert reply.text == GREETING_REPLY
+    assert llm.phrase_calls == [], "招呼不该再问模型要措辞"
+    for label in (*view.labels(), *view.projects):
+        assert label not in reply.text
 
 
-def test_表达层给不出_回退规则模板(view: CapabilityView) -> None:
-    """模型返回 None（离线/降级/空串）时回退模板，不编一句出来。"""
+def test_招呼离线也回固定回执(view: CapabilityView) -> None:
+    """无模型 / 模型给不出措辞时，招呼仍是固定回执，不编一句出来。"""
     reply = CapabilityRouter(
         StubLLM("greeting", phrase_text=None)
     ).try_route("在吗?", view)
