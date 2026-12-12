@@ -107,7 +107,11 @@ __all__ = [
 #:      「用户不想再看见它」。两者不是一回事（可以不再用、但还想留着看）。
 #:      空串 = 没归档；时间戳 = 那一刻收起来的。归档**不改** `updated_at`
 #:      —— 归档是「收进抽屉」，不是「又聊了一句」，不该把它顶到列表最上面。
-SCHEMA_VERSION = 44
+#: 45 → user_name_events（显示名变更留痕，V1.278）。
+#:      append-only 事件表：记 old / new / 依据 / 谁改的 / 时间，不覆盖旧值。
+#:      与 link / merge 的 evidence 同款纪律：「这个人叫什么」也是断言，
+#:      将来要能回指「当初凭什么这么叫」。
+SCHEMA_VERSION = 45
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -830,6 +834,19 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         # 空串 = 没归档（不用 NULL：本仓所有「没有」都用空串表达，
         # 免得读到的地方要同时判 `None` 与 `''` 两种空）。
         "ALTER TABLE conversations ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "44 → 45：user_name_events（显示名变更留痕，V1.278）",
+        # 整表新建，CREATE TABLE IF NOT EXISTS 幂等。append-only：只追加事件，
+        # 不改写历史；old/new/evidence 都留，将来能回指当初凭什么这么叫。
+        "CREATE TABLE IF NOT EXISTS user_name_events ("
+        "id TEXT PRIMARY KEY NOT NULL, "
+        "user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+        "old_name TEXT NOT NULL DEFAULT '', "
+        "new_name TEXT NOT NULL, "
+        "evidence TEXT NOT NULL, "
+        "linked_by TEXT NOT NULL DEFAULT '', "
+        "created_at TEXT NOT NULL)",
     ),
 )
 

@@ -186,4 +186,5 @@ class TestMigration:
         # 会话 id（session_key）—— 状态属于「线」而不是「位置」；改列名**写不出
         # 幂等 SQL**（SQLite 没有条件 DDL），故走新开的 _PY_STEPS 通道。
         # v44（V1.248）：conversations.archived_at —— 归档（收起来，一句不删）。
-        assert SCHEMA_VERSION == 44
+        # v45（V1.278）：user_name_events 显示名变更留痕。
+        assert SCHEMA_VERSION == 45

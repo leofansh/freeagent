@@ -259,6 +259,78 @@ class PrincipalService:
             return existing, False
         return self.create(display_name, alias, evidence=evidence), True
 
+    def rename(
+        self,
+        user_id: str,
+        display_name: str,
+        *,
+        evidence: str,
+        linked_by: str = "",
+    ) -> User:
+        """补录 / 更正一个人的显示名，留一条 append-only 事件。
+
+        与 link / merge 同款：「这个人叫什么」也是断言，依据必填，
+        事件记 old / new / 谁改的 / 时间，不覆盖旧值。系统执行者的
+        标识在创建时定死，不接受改名。
+        """
+
+        target = self.get(user_id)
+        if target.kind == "system":
+            raise ValidationError(
+                f"{user_id} 是系统执行者；系统标识在创建时定死，不接受改名"
+            )
+        new_name = (display_name or "").strip()
+        if not new_name:
+            raise ValidationError("显示名不能为空；要清空名字请先确认是不是建错了人")
+        reason = _require_evidence(evidence, "rename")
+        now = self._clock.now().isoformat(timespec="seconds")
+        event_id = str(uuid.uuid4())
+
+        with transaction(self._conn):
+            self._conn.execute(
+                "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?",
+                (new_name, now, user_id),
+            )
+            self._conn.execute(
+                "INSERT INTO user_name_events (id, user_id, old_name, new_name, "
+                "evidence, linked_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event_id,
+                    user_id,
+                    target.display_name,
+                    new_name,
+                    reason,
+                    linked_by,
+                    now,
+                ),
+            )
+        return self.get(user_id)
+
+    def rename_by_alias(
+        self,
+        alias: str,
+        display_name: str,
+        *,
+        evidence: str,
+        linked_by: str = "",
+    ) -> User:
+        """按一张脸找到这个人再改名；没登记过就报 NotFoundError，不建人。"""
+
+        user = self.resolve(alias)
+        if user is None:
+            raise NotFoundError("alias", alias)
+        return self.rename(user.id, display_name, evidence=evidence, linked_by=linked_by)
+
+    def name_events(self, user_id: str) -> tuple[dict, ...]:
+        """列出一个人的改名留痕（按时间正序）。排查「当初凭什么这么叫」时用。"""
+
+        rows = self._conn.execute(
+            "SELECT old_name, new_name, evidence, linked_by, created_at "
+            "FROM user_name_events WHERE user_id = ? ORDER BY created_at, id",
+            (user_id,),
+        ).fetchall()
+        return tuple(dict(r) for r in rows)
+
     def link(
         self,
         user_id: str,

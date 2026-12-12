@@ -229,3 +229,51 @@ class TestSchema:
             )
         }
         assert {"users", "user_links"} <= names
+
+    def test_v45_name_events_table_exists(self, app: App) -> None:
+        names = {
+            r["name"]
+            for r in app.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "user_name_events" in names
+
+
+class TestRename:
+    def test_rename_by_alias_updates_display_name(self, app: App) -> None:
+        app.principal.ensure("feishu:ou_zhang", evidence="飞书白名单")
+        user = app.principal.rename_by_alias(
+            "feishu:ou_zhang", "范里", evidence="本人自报"
+        )
+        assert user.display_name == "范里"
+        assert app.principal.resolve("feishu:ou_zhang").display_name == "范里"
+
+    def test_event_keeps_old_and_new(self, app: App) -> None:
+        user = app.principal.create("张三", "feishu:ou_zhang")
+        app.principal.rename(user.id, "李四", evidence="更正为登记名")
+        events = app.principal.name_events(user.id)
+        assert len(events) == 1
+        assert events[0]["old_name"] == "张三"
+        assert events[0]["new_name"] == "李四"
+        assert "更正为登记名" in events[0]["evidence"]
+
+    def test_rename_requires_evidence(self, app: App) -> None:
+        user = app.principal.create("张三", "feishu:ou_zhang")
+        with pytest.raises(ValidationError):
+            app.principal.rename(user.id, "李四", evidence="   ")
+
+    def test_rename_rejects_empty_name(self, app: App) -> None:
+        user = app.principal.create("张三", "feishu:ou_zhang")
+        with pytest.raises(ValidationError):
+            app.principal.rename(user.id, "  ", evidence="空名不算")
+
+    def test_rename_rejects_system_actor(self, app: App) -> None:
+        bot = app.principal.create("引擎", "cli:engine", kind="system")
+        with pytest.raises(ValidationError):
+            app.principal.rename(bot.id, "机器人", evidence="给引擎改名")
+
+    def test_unknown_alias_is_not_created(self, app: App) -> None:
+        with pytest.raises(NotFoundError):
+            app.principal.rename_by_alias("feishu:ou_nobody", "范里", evidence="自报")
+        assert app.principal.everyone() == ()

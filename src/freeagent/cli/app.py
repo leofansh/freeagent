@@ -208,6 +208,11 @@ _USAGE: dict[str, str] = {
         "       例：/link feishu:ou_xxx mos:49 飞书 open_id 与 OpenMOS 的 users.id=49 同名\n"
         "       /link 不带参数 = 列出所有人和他们的脸"
     ),
+    "/name": (
+        "/name <脸> <显示名> <依据>   补录 / 更正这个人怎么称呼\n"
+        "       例：/name feishu:ou_xxx 范里 本人自报\n"
+        "       留一条改名记录，不改绑脸；只认已经在表里的脸"
+    ),
     "/ask": "/ask <问题>    问执行器一句（只读：不改文件、不建事务、不问审批；会带上你记下的记忆）",
     "/help": "/help",
     "/quit": "/quit",
@@ -1581,6 +1586,7 @@ class Repl:
             # 与 /agents 同一类：只看不派，且只读一次目录、不查业务数据。
             "/openmos": self._cmd_openmos,
         "/link": self._cmd_link,
+        "/name": self._cmd_name,
             # 问一句（设计文档 11.10.6）。刻意放在委派**旁边**而不是混进
             # 委派那张表：它不建事务、不落库，混进去会让人以为它能存东西。
             "/ask": self._cmd_ask,
@@ -2597,6 +2603,55 @@ class Repl:
             self._say(f"  · {ln.alias_id}{mark}")
         self._say(f"依据：{evidence}")
         self._say("要拆开可以让我 unlink；两个人被并错要分开，得先看当初的依据。")
+
+    def _cmd_name(self, args: list[str]) -> None:
+        """``/name`` —— 补录 / 更正一个人的显示名。
+
+        绑脸（``/link``）回答「哪几张脸是同一个人」；本命令回答「这个人
+        怎么称呼」。显示名留在身份表，答话时优先用它认对面；没登记过的
+        脸不建人，依据必填，改名留一条可追溯记录。
+        """
+
+        principal = self.app.principal
+        if principal is None:  # 理论上 build_app 一定装配；显式挡住而不是 AttributeError
+            self._say("身份表没装配，这条命令用不了。")
+            return
+
+        argv = [a for a in args if a.strip()]
+        if len(argv) < 3:
+            self._say("用法：/name <脸> <显示名> <依据>")
+            self._say("  /name feishu:ou_xxx 范里 本人自报")
+            self._say("  先 /link 把脸登记进表；只认已经在表里的脸")
+            return
+
+        alias, display_name = argv[0], argv[1]
+        evidence = " ".join(argv[2:]).strip()
+        try:
+            user = principal.rename_by_alias(
+                alias,
+                display_name,
+                evidence=evidence,
+                linked_by="cli:/name",
+            )
+        except ConflictError as exc:
+            self._say(f"改不了：{exc}")
+            return
+        except NotFoundError as exc:
+            self._say(f"找不到：{exc}")
+            self._say("  这张脸还没登记进身份表，先 /link 绑进来；这里不替你建人。")
+            return
+        except (ValidationError, FreeAgentError) as exc:
+            self._say(f"没改成：{exc}")
+            if isinstance(exc, ValidationError) and "kind:value" in str(exc):
+                self._say("  脸要带通道前缀：feishu:ou_xxx / mos:49 / phone:138xxxx")
+            return
+
+        self._say(f"已记为：{user.display_name}")
+        for ln in principal.aliases(user.id):
+            mark = "（主标识）" if ln.alias_id == user.primary_alias else ""
+            self._say(f"  · {ln.alias_id}{mark}")
+        self._say(f"依据：{evidence}")
+        self._say("改名留了记录；要再改一次，直接给新称呼和依据即可。")
 
     def _who_is(self, alias: str) -> str:
         """把 ``mos:49`` 翻成「（范里）」。没登记就返回空串 —— **不编名字**。
