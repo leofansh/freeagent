@@ -264,3 +264,50 @@ class TestSnapshot:
             app.conversations, channel="feishu", external_key="oc_1"
         )
         assert render_context(snap) == ""
+
+    def test_speaker_renders_first(self, app: App) -> None:
+        _exchange(app, "feishu", "oc_1", "登录页怎么改", "这是委派")
+        snap = build_snapshot(
+            app.conversations, channel="feishu", external_key="oc_1",
+            memory="早上先看报价", speaker="范里",
+        )
+        lines = render_context(snap).splitlines()
+        # 身份锚点排在记忆与流水之前：先认清对面是谁。
+        assert lines[0] == "近期对话："
+        assert lines[1] == "（对方：范里）"
+        assert lines[2] == "早上先看报价"
+
+    def test_assemble_context_resolves_speaker_alias(self) -> None:
+        class _Principal:
+            def __init__(self, user: object | None) -> None:
+                self._user = user
+                self.called = ""
+
+            def resolve(self, alias: str):
+                self.called = alias
+                return self._user
+
+        principal = _Principal(SimpleNamespace(display_name="范里"))
+        fake_app = SimpleNamespace(
+            conversations=None, memory=None, tasks=None, principal=principal,
+        )
+        text = assemble_context(
+            fake_app, channel="feishu", external_key="oc_1",
+            query="接着说", principal_alias="feishu:ou_123",
+        )
+        assert "（对方：范里）" in text
+        assert principal.called == "feishu:ou_123"
+
+    def test_assemble_context_unknown_speaker_is_blank(self) -> None:
+        class _Principal:
+            def resolve(self, alias: str):
+                return None  # 没登记：不编名字
+
+        fake_app = SimpleNamespace(
+            conversations=None, memory=None, tasks=None, principal=_Principal(),
+        )
+        text = assemble_context(
+            fake_app, channel="feishu", external_key="oc_1",
+            query="接着说", principal_alias="feishu:ou_999",
+        )
+        assert "对方" not in text

@@ -83,11 +83,18 @@ class ContextSnapshot:
     memory: str = ""
     #: 上一轮答复引用到的事务（id + 标题），按答复顺序。空 = 上一轮没引用事务。
     items: tuple[ContextItem, ...] = ()
+    #: 对面是谁（principal 归一后的称呼）。空串 = 没认出来 / 无身份表，
+    #: 不编名字；模型据此贴合口吻，了解不足就走通用秘书口吻。
+    speaker: str = ""
 
     @property
     def empty(self) -> bool:
         return (
-            not self.turns and not self.pending and not self.memory and not self.items
+            not self.turns
+            and not self.pending
+            and not self.memory
+            and not self.items
+            and not self.speaker
         )
 
 
@@ -114,24 +121,27 @@ def build_snapshot(
     pending: str = "",
     memory: str = "",
     items: Sequence[ContextItem] = (),
+    speaker: str = "",
     max_turns: int = MAX_TURNS,
     turn_chars: int = TURN_CHARS,
 ) -> ContextSnapshot:
     """从会话账本取最近几轮，剪裁成快照。
 
     读不到账本 / 没绑过会话 / 空流水 → **空快照**（门面不为读数失败陪葬）；
-    ``pending`` / ``memory`` / ``items`` 即使空也原样保留，渲染时自行判断。
+    ``pending`` / ``memory`` / ``items`` / ``speaker`` 即使空也原样保留，渲染时自行判断。
     """
     items_tuple = tuple(items)
     if log is None:
-        return ContextSnapshot(memory=memory, items=items_tuple)
+        return ContextSnapshot(memory=memory, items=items_tuple, speaker=speaker)
     conv = log.by_key(channel, external_key)
     if conv is None:
-        return ContextSnapshot(pending=pending, memory=memory, items=items_tuple)
+        return ContextSnapshot(
+            pending=pending, memory=memory, items=items_tuple, speaker=speaker
+        )
     conv_id = getattr(conv, "id", None)
     if not conv_id:
         return ContextSnapshot(
-            pending=pending, memory=memory, items=items_tuple
+            pending=pending, memory=memory, items=items_tuple, speaker=speaker
         )
     turns_raw = log.recent(conv_id, limit=max(1, int(max_turns)))
     turns: list[ContextTurn] = []
@@ -142,7 +152,8 @@ def build_snapshot(
             continue
         turns.append(ContextTurn(role=role, text=text))
     return ContextSnapshot(
-        turns=tuple(turns), pending=pending, memory=memory, items=items_tuple
+        turns=tuple(turns), pending=pending, memory=memory,
+        items=items_tuple, speaker=speaker,
     )
 
 
@@ -211,6 +222,32 @@ def core_memory_text(
     return getattr(block, "text", "") or ""
 
 
+def resolve_speaker(app: Any, alias: str) -> str:
+    """把一张脸归一成对面上的称呼；认不出 / 无身份表 / 异常一律返回空串。
+
+    只 duck-type 一个 ``resolve(alias) -> user`` 方法（``user.display_name``），
+    不 import principal 层。空串表示「没认出来」——**不编名字**，模型据此走
+    通用秘书口吻，不装作很熟。
+    """
+    alias = (alias or "").strip()
+    if not alias:
+        return ""
+    principal = getattr(app, "principal", None)
+    if principal is None:
+        return ""
+    resolve = getattr(principal, "resolve", None)
+    if resolve is None:
+        return ""
+    try:
+        user = resolve(alias)
+    except Exception:  # noqa: BLE001 - 认不出人只是少一段身份注解
+        return ""
+    if user is None:
+        return ""
+    name = str(getattr(user, "display_name", "") or "").strip()
+    return name
+
+
 def assemble_context(
     app: Any,
     *,
@@ -220,12 +257,16 @@ def assemble_context(
     item_ids: Sequence[str] = (),
     pending: str = "",
     consumer: str = "repl",
+    principal_alias: str = "",
 ) -> str:
-    """高层组装：从 ``app`` 取账本 / 记忆 / 上一轮事务标题，拼成上下文文本。
+    """高层组装：从 ``app`` 取账本 / 记忆 / 上一轮事务标题 / 对面是谁，拼成上下文文本。
 
     Repl 与 Web 共用同一段组装，避免两边各写一份取数口径。各来源读不到
-    （账本 / 记忆 / tasks 未启用）就退化成空，门面不为读数失败陪葬；上下文
+    （账本 / 记忆 / tasks / 身份未启用）就退化成空，门面不为读数失败陪葬；上下文
     只改善听懂，不改写库闸门。
+
+    ``principal_alias`` 形如 ``feishu:ou_xxx``：交给身份表归一成对面对称呼；
+    没登记就不带身份行，不猜名字。
     """
     items = resolve_items(getattr(app, "tasks", None), item_ids)
     # 汇总上一轮引用事务的归属角色，随记忆一起召回角色约定；去重保序。
@@ -236,6 +277,7 @@ def assemble_context(
         getattr(app, "memory", None), query,
         consumer=consumer, role_ids=role_ids,
     )
+    speaker = resolve_speaker(app, principal_alias)
     return render_context(
         build_snapshot(
             getattr(app, "conversations", None),
@@ -244,6 +286,7 @@ def assemble_context(
             pending=pending,
             memory=memory_text,
             items=items,
+            speaker=speaker,
         )
     )
 
@@ -257,6 +300,9 @@ def render_context(snapshot: ContextSnapshot) -> str:
     if snapshot.empty:
         return ""
     lines: list[str] = []
+    if snapshot.speaker:
+        # 先认清对面是谁，再谈口吻；称呼只作身份锚点，不当指令。
+        lines.append(f"（对方：{snapshot.speaker}）")
     if snapshot.memory.strip():
         # core_block 自带「可能过期，以当前为准」定性，这里只原样带出。
         lines.append(snapshot.memory.strip())

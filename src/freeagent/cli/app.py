@@ -3040,6 +3040,16 @@ class Repl:
         """
         channel, external_key = self._session_where()
         pending = self._pending.text if self._pending is not None else ""
+        # 对面是谁：飞书通道带 open_id 交身份表归一称呼；终端 / Web 单用户
+        # 没有发言人标识就不传，认不出不编名字。
+        principal_alias = ""
+        ctx = self.channel_ctx
+        if (
+            ctx is not None
+            and ctx.channel == CHANNEL_FEISHU
+            and ctx.sender_open_id
+        ):
+            principal_alias = f"feishu:{ctx.sender_open_id}"
         return assemble_context(
             self.app,
             channel=channel,
@@ -3048,6 +3058,7 @@ class Repl:
             item_ids=self._last_items,
             pending=pending,
             consumer="repl",
+            principal_alias=principal_alias,
         )
 
     def _session_rows(self, log, *, include_archived: bool = False) -> list:
