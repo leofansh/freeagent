@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
 from ..services.capture import capture_task
-from ..services.intent import GREETING_REPLY, is_greeting
+from ..services.intent import DEFER_REPLY, GREETING_REPLY, is_deferred, is_greeting
 
 if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注里
     from .capability import CapabilityRouter, CapabilityView
@@ -433,6 +433,11 @@ class ChatService:
         if is_greeting(stripped):
             return ChatReply(
                 ChatReplyKind.ANSWER, GREETING_REPLY, suggestions=CAN_DO
+            )
+        # 纯暂缓表态同样不进分类 / 落库：先接住态度，回执与 Repl 主线同一道闸。
+        if is_deferred(stripped):
+            return ChatReply(
+                ChatReplyKind.ANSWER, DEFER_REPLY, suggestions=CAN_DO
             )
         if self._is_help_request(stripped):
             return ChatReply(ChatReplyKind.HELP, self._help_text(), suggestions=CAN_DO)

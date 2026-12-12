@@ -155,3 +155,59 @@ def test_repl_real_task_still_records(repl):
     out = buf.getvalue()
     assert "已记下" in out
     assert len(r.app.task_repo.list_all()) == 1
+
+
+# --------------------------------------------------------------------------- #
+# 暂缓表态闸（V1.272）：「先放一放 / 还没想好」不是一件要办的事
+# --------------------------------------------------------------------------- #
+from freeagent.services.intent import DEFER_REPLY, is_deferred  # noqa: E402
+
+
+@pytest.mark.parametrize("text", [
+    "这个再说吧", "看情况", "我先想想", "再想想", "先放放", "放一放",
+    "先放着", "不急", "缓缓", "待定", "回头再说", "以后再说", "到时候再说",
+    "先不弄了", "先不做了", "等等看",
+])
+def test_pure_deferred_recognized(text):
+    assert is_deferred(text) is True, f"纯暂缓表态被漏掉：{text}"
+
+
+@pytest.mark.parametrize("text", [
+    "想想下周怎么交周报", "看情况再联系", "先把窗户螺丝修好",
+    "我先想想晚上吃什么再说", "再想想还有没有别的办法",
+    "下周二要交的销售周报初稿", "", "   ",
+])
+def test_non_deferred_pass_through(text):
+    assert is_deferred(text) is False, f"夹带正事 / 非暂缓被误判成表态：{text}"
+
+
+@pytest.mark.parametrize("text", ["这个再说吧", "看情况", "我先想想", "再想想"])
+def test_deferred_is_not_confidently_recordable(text):
+    assert is_confidently_recordable(text) is False, f"暂缓表态被当成可记事：{text}"
+
+
+@pytest.mark.parametrize("text", ["这个再说吧", "看情况", "我先想想", "再想想"])
+def test_web_deferred_answers_without_recording(chat, text):
+    before_tasks = len(chat.tasks.list_all())
+    before_roles = len(chat.roles.list_roles(include_inactive=True))
+
+    reply = chat.chat.respond(text)
+
+    assert DEFER_REPLY in reply.text, f"Web 没回暂缓承接：{reply.text}"
+    assert len(chat.tasks.list_all()) == before_tasks, "暂缓表态建出了事务"
+    assert len(chat.roles.list_roles(include_inactive=True)) == before_roles, (
+        "暂缓表态建出了角色"
+    )
+
+
+@pytest.mark.parametrize("text", ["这个再说吧", "看情况", "我先想想", "再想想"])
+def test_repl_deferred_answers_without_recording(repl, text):
+    r, buf = repl
+    before_tasks = len(r.app.task_repo.list_all())
+
+    r.handle(text)
+
+    out = buf.getvalue()
+    assert DEFER_REPLY in out, f"Repl 没回暂缓承接：{out}"
+    assert len(r.app.task_repo.list_all()) == before_tasks, "Repl 暂缓表态建出了事务"
+    assert r._pending is None, "暂缓表态挂起了归属追问"

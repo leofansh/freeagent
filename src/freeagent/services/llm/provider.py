@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol, Sequence, runtime_checkable
 
-from ..intent import is_greeting
+from ..intent import is_deferred, is_greeting
 
 __all__ = [
     "RoleHint",
@@ -263,6 +263,9 @@ def is_confidently_recordable(text: str) -> bool:
     # 纯招呼不是一件要记的事：时间标记里的「早上/下午/晚上」会误伤
     # 「早上好」，这里先按招呼封闭集排除，不进后续信号判定。
     if is_greeting(stripped):
+        return False
+    # 纯暂缓表态同样不是要记的事：不进归属追问、不落库（与招呼对称）。
+    if is_deferred(stripped):
         return False
     if stripped.startswith(_TASK_VERB_PREFIXES):
         return True

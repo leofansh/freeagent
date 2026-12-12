@@ -17,10 +17,14 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["is_greeting", "GREETING_TRIM", "GREETING_REPLY"]
+__all__ = ["is_greeting", "GREETING_TRIM", "GREETING_REPLY", "is_deferred", "DEFER_REPLY"]
 
 #: 纯招呼的兜底回话。能力路由接模型措辞时可优先用模型意见，给不出就回这句模板。
 GREETING_REPLY = "你好！说一件事我就记下来；问「今天」我给你清单。"
+
+#: 暂缓表态的兜底回话。老板说「先放一放」时，秘书不追着记、也不逼归属，
+#: 先接住这个态度；等他定了再招呼一句，照常记。
+DEFER_REPLY = "好，先不急；你定了招呼我，我再记下来。"
 
 #: 中文纯招呼封闭集。只认「招呼词 + 语气词 / 标点」变体；整句去掉语气词后
 #: 必须仍在集合里，夹带正事不算（见 :func:`is_greeting`）。
@@ -68,3 +72,50 @@ def is_greeting(text: str) -> bool:
         return True
     cjk = stripped.strip(GREETING_TRIM)
     return cjk in _GREETING_CJK
+
+
+#: 暂缓表态句允许剥掉的前导指代 / 人称（「这个再说吧」「我先想想」）。
+_DEFER_HEADS = ("这个", "那个", "这事", "那事", "它", "我", "我们", "咱们")
+
+#: 窄剥集：只去空白与标点，**不剥语气词** —— 复用 GREETING_TRIM 会把
+#: 「再说吧」尾部的「吧」剥成「再说」，表态短语就对不上了。
+_DEFER_TRIM = " 　，。！？!?~～、,."
+
+#: 纯暂缓表态短语。只认「先不推进 / 还没想好」的态度；夹带动作、对象或时间
+#: 的句子（「想想下周怎么交周报」「看情况再联系」）不在此列，必须放行到理解层。
+_DEFER_PHRASES = frozenset({
+    "再说吧", "回头说", "回头再说", "以后再说", "看情况", "先想想", "我先想想",
+    "再想想", "想想再说", "先放放", "放一放", "先放着", "不急", "缓缓", "待定",
+    "到时候再说", "过段时间", "等等看", "先不弄", "先不做", "先不弄了", "先不做了",
+})
+
+#: 短句以表态短语结尾才认；超过这个长度，句子大概率夹带了正事，放行到理解层。
+_DEFER_SHORT_MAX = 7
+
+
+def is_deferred(text: str) -> bool:
+    """这句话是不是**纯粹**在暂缓表态（先放一放 / 还没想好）。
+
+    判定与招呼同一条纪律：封闭优先，夹带正事一律返回 ``False``，交回上层走
+    理解层。暂缓表态不是一件要办的事，不该进分类、归属追问或落库 —— 此前
+    「这个再说吧」「看情况」「我先想想」被当成记事挂起归属追问，秘书追着老板
+    要脉络，正是这道闸缺失的症状。
+
+    两步：先剥前导指代 / 人称再整句比对；短句（≤ :data:`_DEFER_SHORT_MAX`）
+    以表态短语结尾也算。长句一律放行，宁可多走一次理解，不把表态误记成事务。
+    """
+    if not text or not text.strip():
+        return False
+    stripped = text.strip().strip(_DEFER_TRIM)
+    if not stripped:
+        return False
+    core = stripped
+    for head in _DEFER_HEADS:
+        if core.startswith(head):
+            core = core[len(head):].strip(_DEFER_TRIM)
+            break
+    if core in _DEFER_PHRASES:
+        return True
+    if len(stripped) <= _DEFER_SHORT_MAX:
+        return any(stripped.endswith(phrase) for phrase in _DEFER_PHRASES)
+    return False

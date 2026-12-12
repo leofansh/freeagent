@@ -36,7 +36,7 @@ from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
 from ..services.focus import Focus, FocusState, focus_of
-from ..services.intent import GREETING_REPLY, is_greeting
+from ..services.intent import DEFER_REPLY, GREETING_REPLY, is_deferred, is_greeting
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
     DEFAULT_USAGE_DAYS,
@@ -1054,6 +1054,13 @@ class Repl:
         # 共用同一道闸（此前 Repl 路径漏了这道，「早上好」被记成事务）。
         if is_greeting(text):
             self._say(GREETING_REPLY)
+            return True
+
+        # 纯暂缓表态（「这个再说吧」「看情况」「我先想想」）也不是一件要记的事：
+        # 不进归属追问、不落库，先接住态度，等他定了再招呼一句。唯一真源在
+        # services.intent，与 Web / 飞书共用同一道闸。
+        if is_deferred(text):
+            self._say(DEFER_REPLY)
             return True
 
         # 一句话到底想干什么，必须先分清「记事 / 提问 / 改已有事务」。
