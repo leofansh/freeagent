@@ -46,7 +46,12 @@ from ..services.memory import (
     MemoryMinimalPair,
     role_scope,
 )
-from ..services.context import assemble_context, resolve_speaker
+from ..services.context import (
+    assemble_snapshot,
+    context_digest,
+    render_context,
+    resolve_speaker,
+)
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
     InputIntent,
@@ -157,6 +162,8 @@ _USAGE: dict[str, str] = {
     # 服务对象（V1.289）：只报告，不切换 —— 切换要换库，得重启进程。
     "/subject": "/subject    现在服务的是谁、这台机器上还有谁、怎么切",
     "/subject archive": "/subject archive <名字> [confirm]    把不再用的对象的库挪进 archive/（不删）",
+    # 上下文可观测（V1.293）：看这一轮真送进模型的是什么、裁掉了什么。
+    "/context": "/context    这一轮送进模型的上下文（同样一次组装，先说裁了什么）",
     # 简报是派发给执行器的唯一输入，此前人看不到它（/brief 预览，V1.103）。
     "/brief": "/brief <id>    看这条委派实发的简报与协作象限",
     # 配对码**只能由桥接签发**（它看得见发消息的人），终端只负责核销。
@@ -1584,6 +1591,9 @@ class Repl:
             # **不提供切换**：切换换的是库，进程里的连接与已装配的服务都得重建，
             # 在这里假装切过去只会得到「界面上换了、数据还是老库」这种最坏的假象。
             "/subject": self._cmd_subject,
+            # 上下文可观测（V1.293）：真机「它没接住上一句」时，先看这里分清
+            # 「没送进去」与「送进去了没用上」。
+            "/context": self._cmd_context,
             # 委派恢复入口。与 /note 分开：那条无校验，这条要挡三种不许重派。
             "/redispatch": self._cmd_redispatch,
             "/brief": self._cmd_brief,
@@ -3112,6 +3122,15 @@ class Repl:
         上下文只改善「听懂」，不改写库闸门；账本没启用 / 没绑会话 /
         流水为空都返回空串，门面不为读数失败陪葬。
 
+        V1.293 起取数抽到 :meth:`_context_snapshot`，这里只负责渲染 ——
+        `/context` 看的是**同一次组装**的结果，不另拼一份给人看的版本
+        （两份渲染一漂，人看到的那份就成了摆设）。
+        """
+        return render_context(self._context_snapshot(text))
+
+    def _context_snapshot(self, text: str = "") -> Any:
+        """这一轮会送进模型的上下文快照（含裁剪痕迹），取数口径只有这一处。
+
         - ``pending`` 是这条线当前待归属的那句（等角色答案的记事原句）；
         - ``focus`` 是「现在在等什么」的状态注解（V1.283）：同一句「工作」在等
           归属答复时是答案、空闲时是一条新事务。**状态先于内容**，不靠模型从
@@ -3124,7 +3143,7 @@ class Repl:
         # 对面是谁：飞书通道带 open_id 交身份表归一称呼；终端 / Web 单用户
         # 没有发言人标识就不传，认不出不编名字。
         principal_alias = self._principal_alias()
-        return assemble_context(
+        return assemble_snapshot(
             self.app,
             channel=channel,
             external_key=external_key,
@@ -4093,6 +4112,38 @@ class Repl:
         src.rename(final)
         self._say(f"已归档「{name}」：{final}")
         self._say("旧账还在那个文件里，没有删；要恢复就把它挪回原位置。")
+
+    def _cmd_context(self, args: list[str]) -> None:
+        """``/context`` —— 这一轮到底送了什么进模型（V1.293）。
+
+        回答的是真机上最常见的那句疑问：「它怎么没接住我上一句」。V1.282 把
+        裁剪记进了 ``【上下文】`` 日志，但用户看不到日志，于是只能猜 —— 是模型
+        不行，还是那句话压根没送进去。
+
+        三条口径：**同一次组装**（走 :meth:`_context_snapshot`，不另拼一份
+        给人看的版本 —— 两份渲染一漂，看到的就是假的）、**先说裁了什么再说
+        全文**（裁剪才是解释「没接住」的那条线索）、**原样输出**（这里不走
+        ``_say`` 之外的加工，看到什么就是模型收到什么）。
+        """
+        if args:
+            self._usage("/context")
+            return
+        snapshot = self._context_snapshot()
+        digest = context_digest(snapshot)
+        if not digest:
+            self._say(
+                "这一轮不送上下文 —— 这条线还没有对话流水，或账本没启用。"
+                "（上下文只改善「听懂」，不影响记账。）"
+            )
+            return
+        self._say(digest)
+        self._say("")
+        self._say(render_context(snapshot))
+        self._say("")
+        self._say(
+            "以上是这一轮**真会**送进模型的文字（同一份组装）。"
+            "裁剪只说明句子没带上，不说明模型用不好 —— 两件事分开看。"
+        )
 
     def _cmd_memory(self, args: list[str]) -> None:
         """``/memory`` 命令族。子命令：list / add / add-role / search / stats /
