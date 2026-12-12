@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -1603,6 +1604,7 @@ def migrate(conn: sqlite3.Connection, target: int | None = None) -> None:
     定义去删列，删出来的东西既不是 v15 也不是当前版（还原脚本还得处理
     删列留下的悬空逗号）。现在「某个旧库长什么样」由迁移链本身回答。
     """
+    reconcile = target is None
     if target is None:
         target = SCHEMA_VERSION
     current = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -1636,6 +1638,35 @@ def migrate(conn: sqlite3.Connection, target: int | None = None) -> None:
                 step(conn)
         conn.execute(f"PRAGMA user_version = {source + 1}")
         conn.commit()
+
+    # 终态对账：版本号可能在中途迁移未落表的库里被抬上去（进程中断、WAL
+    # 未 checkpoint 等），表现为「user_version 已是最新、某张终态表却缺」。
+    # 单语句迁移里的 CREATE TABLE IF NOT EXISTS 都可安全幂等重放，这里按
+    # 终态补齐，让版本号与对象终态一致，而不是把缺表留给上层服务炸在写库点。
+    # 显式停在旧版（target 给定）是为了精确还原历史库，不能提前补终态表。
+    if reconcile:
+        _reconcile_migration_tables(conn)
+
+
+_CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)", re.IGNORECASE
+)
+
+
+def _reconcile_migration_tables(conn: sqlite3.Connection) -> None:
+    """补齐单语句迁移链里建了、但当前库缺的终态表。"""
+    present = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    for _label, sql in _MIGRATIONS:
+        match = _CREATE_TABLE_RE.search(sql)
+        if match and match.group(1) not in present:
+            _run_idempotent(conn, sql)
+            present.add(match.group(1))
+    conn.commit()
 
 
 def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:

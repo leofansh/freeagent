@@ -17,6 +17,7 @@ import pytest
 from freeagent.app import App
 from freeagent.domain import ConflictError, NotFoundError, ValidationError
 from freeagent.services.principal import split_alias
+from freeagent.storage import db
 
 
 class TestAliasFormat:
@@ -238,6 +239,24 @@ class TestSchema:
             )
         }
         assert "user_name_events" in names
+
+    def test_reconcile_restores_missing_final_table(self, tmp_path) -> None:
+        """版本号已最新、中途迁移未落表导致缺终态表时，migrate 对账补回。"""
+        conn = db.connect(tmp_path / "agent.db")
+        db.migrate(conn)
+        conn.execute("DROP TABLE user_name_events")
+        conn.commit()
+
+        # 版本号仍停在 45，再跑一次 migrate（循环空转，靠对账兜底）。
+        db.migrate(conn)
+        names = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "user_name_events" in names
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
 
 
 class TestRename:
