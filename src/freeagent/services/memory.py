@@ -354,6 +354,7 @@ class MemoryReviewReport:
     #: 候选：窗口内没被检索/注入/确认过，且写下来也超过窗口。
     candidates: tuple[MemoryReviewRow, ...] = ()
     #: 内容相近的对子（与候选资格无关 —— 刚记的记忆也可能记重了）。
+    #: 一对的两条都在窗口内被确认过「还留着」时，这一对不在这里（V1.299）。
     near_duplicates: tuple[MemoryNearDuplicate, ...] = ()
     #: 只差一处的对子（V1.102）。两组**互斥**：Jaccard 已达相近阈值的对子
     #: 只在上面那组出现，不在这里重复第二遍（同一对摆两次，两个标签会让
@@ -1202,7 +1203,9 @@ class MemoryService:
           改口最可能长的样子（:class:`MemoryMinimalPair`）。
 
         后两组只看条目正文，**与留痕无关**：所以留痕读不出来时它们照摆，
-        只有第一组降级（见 ``degraded_reason``）。
+        只有第一组降级（见 ``degraded_reason``）。但它们**与确认记录有关**
+        （V1.299）：一对的两条都在窗口内被确认过「还留着」，这一对也退出
+        一个窗口 —— 否则「都留着」永远没有出口，天天被同一对再问一遍。
 
         动作只有两个且都由人发起：:meth:`confirm`（还留着）与既有的
         :meth:`delete`。3.7.5 的不自动 consolidation 在此原样成立 ——
@@ -1266,6 +1269,7 @@ class MemoryService:
             key=lambda r: (r.last_attention_at, r.entry.id),
         )
         near, minimal = self._pair_groups([r.entry for r in rows])
+        near, minimal = self._drop_acknowledged(near, minimal, confirmed, since)
         return MemoryReviewReport(
             days=window,
             candidates=tuple(candidates),
@@ -1274,10 +1278,54 @@ class MemoryService:
             total=len(rows),
         )
 
+    @staticmethod
+    def _drop_acknowledged(
+        near: tuple[MemoryNearDuplicate, ...],
+        minimal: tuple[MemoryMinimalPair, ...],
+        confirmed: dict[str, datetime],
+        since: datetime,
+    ) -> tuple[tuple[MemoryNearDuplicate, ...], tuple[MemoryMinimalPair, ...]]:
+        """两边都在窗口内被确认过「还留着」的对子，先不催（V1.299）。
+
+        在此之前的出处只有一半：``confirm`` 只让条目退出**第一组**
+        （好久没动静），而「内容相近 / 只差一处」只看正文 —— 于是
+        **一对两条都说过「都留着」的人，第二天照样被同一对再问一遍**，
+        而且 ``/today`` 那行计数天天挂着，越确认越不掉。发现问题的那一半
+        给了出口，另外两组没给，这是本版补的缺口。
+
+        判据与第一组同一条纪律：**两边各自在窗口内说过「还留着」**，
+        这一对退出一个窗口。三条边界：
+
+        * **只认两边都确认**：只确认一条说明另一条还没表态 —— 可能正是要
+          改口的那条，此时闭嘴就等于替人做了判断。
+        * **不是永久静音**：窗口过后若仍没有别的动静，它还会回来（同
+          ``confirm`` 的既有口径）。
+        * **确认记录读不出来时不做这件事**：调用方那两条降级分支根本没走到
+          这里（它们没法知道谁确认过），**宁可不静音，也不能把「不知道」
+          当默认值**。
+        """
+
+        def acknowledged(entry: MemoryEntry) -> bool:
+            at = confirmed.get(entry.id)
+            return at is not None and at >= since
+
+        return (
+            tuple(
+                p for p in near if not (acknowledged(p.left) and acknowledged(p.right))
+            ),
+            tuple(
+                p
+                for p in minimal
+                if not (acknowledged(p.left) and acknowledged(p.right))
+            ),
+        )
+
     def confirm(self, entry_id: str) -> MemoryEntry | None:
         """确认这条记忆还有效 —— review 队列的「留」。
 
-        写一条 ``memory_reviews`` 行，该条退出**一个窗口**的候选。返回
+        写一条 ``memory_reviews`` 行，该条退出**一个窗口**的候选。若它与
+        另一条的记忆构成「内容相近 / 只差一处」的对子，而**对面那条也在
+        窗口内被确认过**，那一对同样不再出现（V1.299）。返回
         确认后的条目；id 不存在返回 ``None``（调用方报错）。
 
         **不碰内容、不碰 ``updated_at``**：「我看过它，它还作数」与
