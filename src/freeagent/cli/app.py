@@ -150,7 +150,7 @@ _USAGE: dict[str, str] = {
         "/memory [list [global|角色]|add <偏好|约定|修正|目标> <内容>|"
         "add-role <角色> <类别> <内容>|search <关键词>|stats [天数]|"
         "review [天数]|review confirm <id> [<id>...]|"
-        "edit <id> <新内容>|del <id>]"
+        "edit <id> <新内容>|del <id>|merge <保留id> <id>... [confirm]]"
     ),
     "/redispatch": "/redispatch <id> [原因]",
     # 服务对象（V1.289）：只报告，不切换 —— 切换要换库，得重启进程。
@@ -4046,6 +4046,8 @@ class Repl:
             return self._memory_edit(rest)
         if sub == "del":
             return self._memory_del(rest)
+        if sub == "merge":
+            return self._memory_merge(rest)
         self._usage("/memory")
 
     def _memory_list(self, args: list[str]) -> None:
@@ -4343,6 +4345,46 @@ class Repl:
         if entry is None:
             raise FreeAgentError(f"没找到这条记忆：{args[0]}")
         self._say(f"改好了：{entry.content}")
+
+    def _memory_merge(self, args: list[str]) -> None:
+        """``/memory merge <保留id> <id>... [confirm]`` —— 把近义记忆收拢成一条。
+
+        为什么必须有 ``confirm``：这是**不可逆的删除**（内容并进来、其余行没了），
+        而 ``/memory review`` 列出的候选里，近义不等于重复。不带 confirm 时
+        **只摆后果**：会并成一句什么、删掉哪几条 —— 让人看完再决定。
+        """
+        if len(args) < 2:
+            self._usage("/memory")
+            return
+        confirmed = args[-1].lower() == "confirm"
+        ids = args[:-1] if confirmed else args
+        keep_id, drop_ids = ids[0], ids[1:]
+        if not drop_ids:
+            self._usage("/memory")
+            return
+        keep = self.app.memory.get(keep_id)
+        if keep is None:
+            raise FreeAgentError(f"没找到这条记忆：{keep_id}")
+        drops = []
+        for drop_id in drop_ids:
+            entry = self.app.memory.get(drop_id)
+            if entry is None:
+                raise FreeAgentError(f"没找到这条记忆：{drop_id}")
+            drops.append(entry)
+        if not confirmed:
+            self._say("要收拢成一条：")
+            self._say(f"  留 「{keep.kind}·{self._memory_scope_name(keep.scope)}」"
+                      f" {keep.content}  ({keep.id[:8]})")
+            for entry in drops:
+                self._say(f"  删 「{entry.kind}·{self._memory_scope_name(entry.scope)}」"
+                          f" {entry.content}  ({entry.id[:8]})")
+            self._say("")
+            self._say("确认就这么办，再发一次并在末尾加 confirm。")
+            return
+        merged = self.app.memory.merge(keep_id, [e.id for e in drops])
+        if merged is None:  # 理论上不会：上面已经查过存在
+            raise FreeAgentError(f"没找到这条记忆：{keep_id}")
+        self._say(f"收拢好了（{len(drops) + 1} 条并成 1 条）：{merged.content}")
 
     def _memory_del(self, args: list[str]) -> None:
         if not args:

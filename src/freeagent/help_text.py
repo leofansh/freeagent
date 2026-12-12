@@ -139,6 +139,7 @@ HELP_SECTIONS: tuple[Section, ...] = (
             "  /memory review confirm <id>...  确认这条还留着（可一次多条；删仍用 /memory del）",
             "  /memory edit <id> <新内容> 改内容（类别与范围不可改）",
             "  /memory del <id>          删掉这条",
+            "  /memory merge <留> <并>  把近义条目收拢成一条（不带 confirm 只列后果）",
         ),
     ),
     Section(

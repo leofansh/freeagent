@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import dataclasses
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Callable, Literal
 
@@ -551,6 +552,68 @@ class MemoryService:
         if deleted:
             self._conn.commit()      # 同 add：不提交 = 回滚（V1.98）
         return deleted
+
+    def merge(
+        self,
+        keep_id: str,
+        drop_ids: Sequence[str],
+        *,
+        content: str | None = None,
+    ) -> MemoryEntry | None:
+        """把几条近义记忆收拢成一条（V1.290）。保留项不存在返回 ``None``。
+
+        收拢 = 让**保留项**承载收拢后的内容，其余删掉，**一次事务**完成。
+        为什么不写成「先 add 一条再删旧的」：那会在中途留一个窗口，内容重复
+        出现两条，而并发的注入（一次组装）可能正好读见两份 —— 收拢本来就
+        是为了去重，结果先制造一次重复。
+
+        三条硬约束：
+
+        - **同 kind 同 scope 才能合并**。跨类别合并等于改了这条记忆的身份，
+          而 :meth:`edit` 刻意不许改 kind / scope；从这里绕过去就等于给那条
+          禁令开了后门（「偏好」被并进「目标」，下回检索它就被当目标用了）。
+        - **保留项不能出现在待删列表里**。``merge(a, [a])`` 的意图无法判断，
+          与其猜，不如直接拒。
+        - 内容取 ``content``，不给就沿用保留项原文。**不做自动改写** ——
+          总结几条记忆的语义是模型的活，服务层自己拼一句就成了「服务层替
+          用户改写他记下的原话」。
+        """
+        stripped = (content or "").strip()
+        keep = self.get(keep_id)
+        if keep is None:
+            return None
+        drops: list[MemoryEntry] = []
+        for drop_id in dict.fromkeys(drop_ids):   # 去重且保序
+            if drop_id == keep_id:
+                raise ValueError("保留项不能同时出现在待删列表里")
+            entry = self.get(drop_id)
+            if entry is None:
+                raise ValueError(f"要合并的记忆不存在：{drop_id}")
+            if entry.kind != keep.kind:
+                raise ValueError(
+                    f"只能合并同一类别：{keep_id} 是「{keep.kind}」，"
+                    f"{drop_id} 是「{entry.kind}」"
+                )
+            if entry.scope != keep.scope:
+                raise ValueError(
+                    f"只能合并同一范围：{keep_id} 是「{scope_label(keep.scope)}」，"
+                    f"{drop_id} 是「{scope_label(entry.scope)}」"
+                )
+            drops.append(entry)
+        if not drops:
+            raise ValueError("没有要合并的记忆")
+
+        now = self._clock.now().isoformat()
+        final = stripped or keep.content
+        self._conn.execute(
+            "UPDATE memory SET content=?, search_text=?, updated_at=? WHERE id=?",
+            (final, index_text(final), now, keep_id),
+        )
+        self._conn.executemany(
+            "DELETE FROM memory WHERE id=?", [(e.id,) for e in drops]
+        )
+        self._conn.commit()      # 同 add：不提交 = 回滚（V1.98）
+        return self.get(keep_id)
 
     # -- 读 ------------------------------------------------------------------ #
     def get(self, entry_id: str) -> MemoryEntry | None:
