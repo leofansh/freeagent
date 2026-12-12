@@ -363,7 +363,7 @@ class CapabilityRouter:
             "问「今天」，我给你今天的清单",
         )
         text = self._phrase(facts, tone="招呼") or (
-            "你好！说一件事我就记下来；问「今天」我给你清单。"
+            "在的。有要我记下来、跟进的，说一声就行。"
         )
         return ChatReply(ChatReplyKind.ANSWER, text)
 

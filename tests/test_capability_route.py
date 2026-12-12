@@ -34,6 +34,7 @@ from freeagent.services.capability import (
     CapabilityRouter,
     CapabilityView,
 )
+from freeagent.services.intent import GREETING_REPLY
 
 
 @pytest.fixture
@@ -82,7 +83,7 @@ def test_在吗被当招呼_不是待办(view: CapabilityView) -> None:
     """「在吗?」曾拿到一张 /delegate 模板。"""
     reply = CapabilityRouter(StubLLM("greeting")).try_route("在吗?", view)
     assert reply is not None
-    assert "你好" in reply.text
+    assert GREETING_REPLY in reply.text
     # 问候不摆授权项目：项目名/目录名上屏既无关又暴露内部路径
     for label in (*view.labels(), *view.projects):
         assert label not in reply.text
@@ -107,7 +108,7 @@ def test_表达层给不出_回退规则模板(view: CapabilityView) -> None:
         StubLLM("greeting", phrase_text=None)
     ).try_route("在吗?", view)
     assert reply is not None
-    assert "你好" in reply.text
+    assert GREETING_REPLY in reply.text
     for label in (*view.labels(), *view.projects):
         assert label not in reply.text
 
