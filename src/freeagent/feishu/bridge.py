@@ -576,21 +576,6 @@ class FeishuBridge:
         """名词性的「菜单／帮助／怎么用」：整句匹配（见 :attr:`_MENU_RE_NOUN`）。"""
         return cls._MENU_RE_NOUN.match(text.strip()) is not None
 
-    @classmethod
-    def _is_greeting(cls, text: str) -> bool:
-        """这句话是不是**纯粹**在打招呼。
-
-        封闭匹配，没有一处包含匹配：招呼词集合的唯一真源在
-        :mod:`freeagent.services.intent`（Web 与飞书共用）。
-
-        **夹带正事一律不接** —— 那句话交回 ``channel.handle`` 走 LLM 理解层。
-        规则层多认一句，就多一类「静默吞掉真任务」的坑；少认一句只是
-        多走一次正常理解，代价不对称。
-        """
-        from ..services.intent import is_greeting
-
-        return is_greeting(text)
-
     def _send_entry_menu(self, msg) -> None:
         """把入口菜单卡发进聊天窗口。发卡失败只记日志，不抛。
 
@@ -672,8 +657,6 @@ class FeishuBridge:
             return "roles"
         if cls._is_menu_noun(text):
             return "menu"
-        if cls._is_greeting(low):
-            return "menu"
         return None
 
     def _focus_of(self, msg) -> FocusState:
@@ -721,11 +704,12 @@ class FeishuBridge:
         实测踩到的：用户说「你有什么角色？」，而当时挂着一条待答的提问，
         于是这句话被 :meth:`_route_answer` **当成答案吃掉**了 ——
         用户问的是「有哪些角色」，系统收到的是「答案：你有什么角色？」。
-        而「你好」则落到 ``channel.handle``，被判成「请补充角色」，
-        把角色名做成按钮发出去，像在填一张它从没申请过的表。
+        这类「我没在派发」的菜单／角色查询，菜单先给一个明确落点。
 
-        也就是说这两句用户**没有一次是在派发**，却都被派发 machinery 处理了。
-        菜单的第一职责就是给「我没在派发」一个明确的落点。
+        **招呼不在此拦截**：寒暄放行到 ``channel.handle``，由能力路由的模型
+        主路径接起（认得才带上对面称呼）。历史上「你好」曾落进角色澄清，
+        那是主路径未修时的止血；如今主路径已修好，菜单不再前置把寒暄短路
+        成一张卡片 —— 否则模型压根没看到这句话，又退回规则应答的老路。
 
         ## 白名单与去重：菜单插在前面，所以这两道闸门要自己补
 
@@ -913,6 +897,13 @@ class FeishuBridge:
         entry = brief_pending.peek(who)
         if entry is None:
             return None                      # 不在待填态：一个字都不记
+
+        # 纯招呼不消费成简报：人在第 5 步随口打个招呼，不该被写进委派正文
+        # （那是"看着成功"的最坏失败形状）。放行给主路径接起，待填态保留，
+        # 下一句正经简报照常填。这里只是流程内不吞寒暄的窄保护，措辞仍由模型。
+        from ..services.intent import is_greeting
+        if is_greeting(text):
+            return None
 
         # 确认卡已经发过（简报已填）：此刻这句不是在交简报，而是卡等点
         # 确认期间插进来的一句话。**不覆盖待定点的委派快照**，放行给正常
@@ -1364,14 +1355,13 @@ class FeishuBridge:
             return
 
         # 再问：这句话要不要走菜单。**必须在 channel.handle 之前** ——
-        # 「你好」「你有什么角色」都不是派发；让派发 machinery 去处理，
-        # 换来的就是一张用户从没申请过的表（详见 :meth:`_route_menu`）。
+        # 「你有什么角色」这类菜单／角色查询不是派发；让派发 machinery 去
+        # 处理，换来的就是一张用户从没申请过的表（详见 :meth:`_route_menu`）。
         #
-        # 菜单**不受焦点影响**，这是刻意的（V1.230）：待填态下发「你好」
-        # 是打招呼、不是要建一条叫「你好」的委派，菜单必须先拦下（这条
-        # 行为有测试钉着）。焦点值在下面两处才生效 —— 它与菜单不是同一
-        # 个判断维度：菜单管「这句是不是在跟我寒暄/查能力」，焦点管
-        # 「这句要不要改事务状态」。两条各管各的，不能互斥。
+        # **招呼不在菜单这一刀拦**：寒暄放行进主路径，由模型接起。待填简报
+        # 态下随口一句，由 :meth:`_route_brief` 按流程状态判断（焦点维度），
+        # 不靠菜单前置截胡。菜单管「是不是在查能力/角色」，焦点管「这句要
+        # 不要改事务状态」，两条各管各的，不能互斥。
         menu = self._route_menu(msg)
         if menu is not None:
             if menu:

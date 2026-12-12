@@ -223,7 +223,7 @@ def wired(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # The ordering, which is the actual fix
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("text", ["你好", "/menu", "你能做什么", "你有什么角色？"])
+@pytest.mark.parametrize("text", ["/menu", "你能做什么", "你有什么角色？"])
 def test_menu_short_circuits_before_dispatch(wired, text):
     bridge, sender, cards, channel, _ = wired
     bridge._process(_Msg(text))
@@ -284,9 +284,17 @@ def test_pending_question_outranks_the_menu(wired):
 
 def test_menu_works_when_no_question_is_pending(wired):
     bridge, sender, cards, channel, app = wired
-    bridge._process(_Msg("你好"))
+    bridge._process(_Msg("你能做什么"))
     assert len(cards.calls) == 1
     assert not channel.calls
+
+
+def test_greeting_reaches_model_path_without_menu_card(wired):
+    """纯招呼不放行进菜单：交给 channel.handle 的模型主路径接起，不发卡。"""
+    bridge, sender, cards, channel, app = wired
+    bridge._process(_Msg("你好"))
+    assert channel.calls == ["你好"], "招呼应到达 handle，而不是被菜单短路"
+    assert not cards.calls
 
 
 def test_deduplicated_event_is_not_reprocessed(wired):

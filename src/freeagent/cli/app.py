@@ -36,7 +36,7 @@ from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
 from ..services.focus import Focus, FocusState, focus_of
-from ..services.intent import DEFER_REPLY, GREETING_REPLY, is_deferred, is_greeting
+from ..services.intent import DEFER_REPLY, is_deferred
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
     DEFAULT_USAGE_DAYS,
@@ -1054,12 +1054,22 @@ class Repl:
 
     # -- 追问状态 ----------------------------------------------------------- #
     def _natural(self, text: str) -> bool:
-        # 纯招呼在最前面接住：它不是一件要记的事，不该进视图、委派、
-        # 分类任何一道后续链路。唯一真源在 services.intent，与 Web / 飞书
-        # 共用同一道闸（此前 Repl 路径漏了这道，「早上好」被记成事务）。
-        if is_greeting(text):
-            self._say(GREETING_REPLY)
-            return True
+        # 能力类与招呼先走 ChatService 同一道模型路由（与 Web / 飞书对齐）：
+        # 接住就回，措辞由模型组织；接不住再进下面的意图分流。不在此用规则
+        # 词表写死招呼话术 —— 那是退回规则应答的老路。
+        router = self.app.chat.capability_router
+        caps = self.app.chat.capabilities
+        if router is not None and caps is not None:
+            cap = router.try_route(text, caps, speaker=self._speaker())
+            if cap is not None:
+                self._say(cap.text)
+                self._last_items = [item.task_id for item in cap.items]
+                self._last_choices = (
+                    tuple(cap.suggestions)
+                    if cap.kind is ChatReplyKind.CLARIFY
+                    else ()
+                )
+                return True
 
         # 纯暂缓表态（「这个再说吧」「看情况」「我先想想」）也不是一件要记的事：
         # 不进归属追问、不落库，先接住态度，等他定了再招呼一句。唯一真源在

@@ -387,16 +387,18 @@ def test_slash_command_clears_pending_state(wired):
 # 问候语仍归菜单
 # --------------------------------------------------------------------------- #
 def test_greeting_is_not_taken_as_brief(wired):
-    """待填态下发「你好」→ 不该被当成简报。
+    """待填态下发「你好」→ 不被当成简报，也不被菜单/确认卡截胡。
 
-    ``_route_brief`` 插在 ``_route_menu`` **之后**，所以问候语先被菜单拦下。
-    这里证明插入点没排错：菜单仍然优先。
+    招呼放行给 channel.handle 的模型主路径；待填简报态保留，下一句正经简报
+    照常填。这里只验证流程内不吞寒暄，不验证主路径的措辞（那由 capability 层
+    与真机冒烟覆盖）。
     """
     _app, _channel, sender, bridge, _values = wired
     _click_four_stages(sender, _values)
+    before = len(sender.cards)
 
     bridge._process(_msg("你好"))
 
     armed = brief_pending.peek(WHO)
     assert armed is not None and armed.brief == "", "「你好」被当成简报吞了"
-    assert sender.cards, "菜单应当回了入口卡"
+    assert len(sender.cards) == before, "待填态招呼不该再发确认卡/菜单卡"

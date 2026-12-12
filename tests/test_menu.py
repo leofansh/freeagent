@@ -215,14 +215,24 @@ def test_menu_card_rejects_empty_items():
 # Text routing: what must NOT reach the dispatch machinery
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("text", [
-    "/menu", "/菜单", "你好", "您好", "hi", "hello", "在吗", "你能做什么", "怎么用",
-    "你好啊", "您好呀", "在不在", "你好吗", "嗨",   # 封闭招呼词 + 语气词
+    "/menu", "/菜单", "你能做什么", "怎么用",
 ])
-def test_greetings_and_menu_commands_land_on_the_menu(wired, text):
+def test_menu_commands_and_nouns_land_on_the_menu(wired, text):
     bridge, sender, cards, _ = wired
     assert bridge._route_menu(_Msg(text)) == ""
     assert len(cards.calls) == 1
     assert not sender.sent, "卡已经说明一切，不该再补一句文字"
+
+
+@pytest.mark.parametrize("text", [
+    "你好", "您好", "hi", "hello", "在吗", "你好啊", "您好呀", "在不在", "你好吗", "嗨",
+])
+def test_greetings_pass_through_to_model_path(wired, text):
+    """纯招呼不在菜单短路：放行给主路径，由模型接起，不发卡、不发文字。"""
+    bridge, sender, cards, _ = wired
+    assert bridge._route_menu(_Msg(text)) is None
+    assert not cards.calls
+    assert not sender.sent
 
 
 @pytest.mark.parametrize("text", [
