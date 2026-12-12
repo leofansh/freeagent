@@ -148,6 +148,14 @@ DEFAULT_USAGE_DAYS = 90
 #: 窗口可由 ``/memory review <天数>`` 改，改的只是看法，不是数据。
 DEFAULT_REVIEW_DAYS = 90
 
+#: 注入时给「上了年纪」的条目加一句年龄（V1.295）。**只看是否超线，不改选法**。
+#:
+#: 30 天的取法：一个月内记下的偏好，用户自己还记得说过什么，标年龄只是噪音；
+#: 超过一个月，人对自己「什么时候说过这句」的记忆就开始不可靠 —— 而记忆被
+#: 念错的代价，是助手拿旧偏好当现行指令，且用户看不出它在念旧账
+#: （整段末尾那句「可能过期」太泛，一百条记忆共用一句定性等于没说）。
+STALE_MARK_DAYS = 30
+
 #: 「内容相近」的判定阈值：``search_text`` 的 bigram 集合 **Jaccard 系数**。
 #:
 #: 0.5 是「一半以上的二元组重合」—— 到这个程度的两条短句几乎不可能只是
@@ -928,9 +936,7 @@ class MemoryService:
         if not shown:
             return CoreBlock()
         extra = max(0, total - len(shown))
-        lines = [
-            f"- [{e.kind}] {e.content}" for e in shown
-        ]
+        lines = [self._inject_line(e) for e in shown]
         body = "\n".join(lines)
         text = (
             "以下是关于这个人的偏好、习惯、约定和目标（可能过期，与当前状态冲突时以当前为准）：\n"
@@ -1010,7 +1016,8 @@ class MemoryService:
         shown = [e for e in shown if e.id not in excluded][: int(budget)]
         if not shown:
             return CoreBlock()
-        lines = [f"- [{e.kind}] {e.content}" for e in shown]
+        # 与常驻层同一份渲染（含年龄标记）—— 两层各写一次格式，迟早会漂。
+        lines = [self._inject_line(e) for e in shown]
         text = (
             "另外想起几条之前记下的（较旧、未必还用得上，与当前冲突时以当前为准）：\n"
             + "\n".join(lines)
@@ -1036,6 +1043,27 @@ class MemoryService:
             degraded_reason=degraded_reason,
             ids=tuple(e.id for e in shown),
         )
+
+    def _inject_line(self, entry: MemoryEntry, *, now: datetime | None = None) -> str:
+        """一条记忆在注入文本里的样子；**上了年纪的**多一句年龄（V1.295）。
+
+        为什么只标年龄、不改选法：选哪几条是相关度与预算的事（V1.99 / V1.287），
+        这一句只回答「它是哪年哪月说的」—— 那是模型和人都没法自己算出来的东西。
+
+        用 ``created_at`` 而不是 ``updated_at``：要标的是「这句话多久以前说的」，
+        改过错别字的条目并没有因此变新。
+
+        超线才标：一个月内的条目标上「记于 12 天前」，除了加长提示没有信息量。
+        """
+        line = f"- [{entry.kind}] {entry.content}"
+        stamp = entry.created_at
+        if stamp is None:
+            return line
+        moment = now or self._clock.now()
+        age = (moment.date() - stamp.date()).days
+        if age < STALE_MARK_DAYS:
+            return line
+        return f"{line}（记于 {age} 天前）"
 
     def _select_for_injection(
         self, query: str, scopes: tuple[str, ...], budget: int
