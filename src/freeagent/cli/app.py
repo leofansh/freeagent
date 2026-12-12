@@ -44,7 +44,7 @@ from ..services.memory import (
     MemoryMinimalPair,
     role_scope,
 )
-from ..services.context import assemble_context
+from ..services.context import assemble_context, resolve_speaker
 from ..services.llm import (
     CANNOT_MUTATE_HINT,
     InputIntent,
@@ -1103,7 +1103,8 @@ class Repl:
         if guess.kind is IntentKind.UNKNOWN:
             # 模型拿不准：交同一份 ChatService 出中性澄清，不强行记一条事务。
             reply = self.app.chat.respond(
-                text, context_ids=self._last_items, context=ctx
+                text, context_ids=self._last_items, context=ctx,
+                speaker=self._speaker(),
             )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
@@ -1130,7 +1131,8 @@ class Repl:
             # ChatService：一份逻辑服务两个入口，才不会再次分叉。顺带
             # 拿到 suggestions 之外的多轮指代（「第二个」）。
             reply = self.app.chat.respond(
-                text, context_ids=self._last_items, context=ctx
+                text, context_ids=self._last_items, context=ctx,
+                speaker=self._speaker(),
             )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
@@ -1187,7 +1189,8 @@ class Repl:
             # 当成角色答案取消掉。原始那条仍在等角色答案，故把待答挂回，
             # 不丢上下文（与 _natural 问句分支同一份 ChatService）。
             reply = self.app.chat.respond(
-                line, context_ids=self._last_items, context=self._build_context(line)
+                line, context_ids=self._last_items,
+                context=self._build_context(line), speaker=self._speaker(),
             )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
@@ -3097,14 +3100,7 @@ class Repl:
         pending = self._pending.text if self._pending is not None else ""
         # 对面是谁：飞书通道带 open_id 交身份表归一称呼；终端 / Web 单用户
         # 没有发言人标识就不传，认不出不编名字。
-        principal_alias = ""
-        ctx = self.channel_ctx
-        if (
-            ctx is not None
-            and ctx.channel == CHANNEL_FEISHU
-            and ctx.sender_open_id
-        ):
-            principal_alias = f"feishu:{ctx.sender_open_id}"
+        principal_alias = self._principal_alias()
         return assemble_context(
             self.app,
             channel=channel,
@@ -3115,6 +3111,24 @@ class Repl:
             consumer="repl",
             principal_alias=principal_alias,
         )
+
+    def _principal_alias(self) -> str:
+        """这条消息对面的身份脸；终端 / Web 单用户返回空串。"""
+        ctx = self.channel_ctx
+        if (
+            ctx is not None
+            and ctx.channel == CHANNEL_FEISHU
+            and ctx.sender_open_id
+        ):
+            return f"feishu:{ctx.sender_open_id}"
+        return ""
+
+    def _speaker(self) -> str:
+        """对面的已知称呼；认不出返回空串，不编名字。供招呼接起带上身份。"""
+        alias = self._principal_alias()
+        if not alias:
+            return ""
+        return resolve_speaker(self.app, alias)
 
     def _session_rows(self, log, *, include_archived: bool = False) -> list:
         """最近看得到的几条会话（新→旧，最多 :data:`SESSION_LIST`）。

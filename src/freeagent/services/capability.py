@@ -161,15 +161,21 @@ class CapabilityRouter:
         # provider（如测试替身）视为可用，由调用方自己保证。
         return bool(getattr(self._llm, "can_select_view", True))
 
-    def try_route(self, text: str, view: CapabilityView) -> ChatReply | None:
-        """这句话在问能力吗？是就答，不是就闭嘴（返回 ``None``）。"""
+    def try_route(
+        self, text: str, view: CapabilityView, *, speaker: str = ""
+    ) -> ChatReply | None:
+        """这句话在问能力吗？是就答，不是就闭嘴（返回 ``None``）。
+
+        ``speaker`` 是这条消息对面的已知称呼（空串 = 认不出，不编）。
+        动态身份走参数，不挂到共享的 ``view`` 实例上，避免上一条污染下一条。
+        """
         stripped = text.strip()
         if not stripped or view is None:
             return None
         # 寒暄先走规则封闭集：离线 / 规则层也能回一句招呼，不至于把
         # 「你好」落进澄清卡。除招呼外的话题仍要过下面的 ``llm_available`` 闸。
         if self._is_greeting(stripped):
-            return self._greeting(view)
+            return self._greeting(view, speaker)
         if not self.llm_available:
             return None
         picked = self._ask_llm(stripped)
@@ -350,15 +356,20 @@ class CapabilityRouter:
             return None
         return out if isinstance(out, str) and out.strip() else None
 
-    def _greeting(self, view: CapabilityView) -> ChatReply:
+    def _greeting(self, view: CapabilityView, speaker: str = "") -> ChatReply:
         """招呼走模型主路径接起；模型给不出才回固定兜底。
 
         招呼由模型按秘书口吻组织，事实要点只给「接住对方、留个口子」，
         不把功能清单 / 授权项目摆进寒暄（清单是「能做什么」话题的明细，
         既和当下这句无关，又会把内部目录名上屏）。模型离线 / 报错 / 空串
         时回 :data:`GREETING_REPLY` —— 规则是最后兜底，不是主路径。
+
+        ``speaker`` 是对面的已知称呼：认得才作为事实喂给模型，由它决定
+        叫不叫出口；认不出（空串）就不喂，模型走通用口吻，不替他编名字。
         """
-        facts = ("接住对方，表示在、留个口子",)
+        facts: list[str] = ["接住对方，表示在、留个口子"]
+        if speaker:
+            facts.append(f"对面的称呼：{speaker}")
         text = self._phrase(facts, tone="招呼") or GREETING_REPLY
         return ChatReply(ChatReplyKind.ANSWER, text)
 

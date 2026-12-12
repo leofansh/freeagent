@@ -102,6 +102,24 @@ def test_招呼走模型主路径_模型措辞优先(view: CapabilityView) -> No
     assert not any(label in " ".join(facts) for label in view.labels())
 
 
+def test_招呼带上对面称呼(view: CapabilityView) -> None:
+    """认得对面时，称呼作为事实要点喂给表达层，由模型决定叫不叫出口。"""
+    llm = StubLLM("greeting", phrase_text="在的，范里，你说。")
+    reply = CapabilityRouter(llm).try_route("你好", view, speaker="范里")
+    assert reply is not None
+    facts, _tone = llm.phrase_calls[0]
+    assert any("范里" in f for f in facts)
+
+
+def test_招呼认不出对面_不编称呼(view: CapabilityView) -> None:
+    """认不出（空称呼）就不喂身份，事实卡片只有接起要点，不编名字。"""
+    llm = StubLLM("greeting", phrase_text="在的，你说。")
+    CapabilityRouter(llm).try_route("你好", view, speaker="")
+    facts, _tone = llm.phrase_calls[0]
+    assert len(facts) == 1
+    assert "称呼" not in facts[0]
+
+
 def test_招呼离线给不出_回固定兜底(view: CapabilityView) -> None:
     """模型返回 None（离线/降级/空串）时回兜底模板，不编一句出来。"""
     reply = CapabilityRouter(

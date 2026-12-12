@@ -440,7 +440,7 @@ class TestProgressQueryYieldsToTransactions:
         def __init__(self):
             self.called = False
 
-        def try_route(self, text, capabilities):
+        def try_route(self, text, capabilities, *, speaker=""):
             self.called = True
             # 非 None 哨兵：若让路失效就会命中它、被当成能力答复返回。
             return ChatReply(ChatReplyKind.ANSWER, "哨兵：被能力路由接走了")

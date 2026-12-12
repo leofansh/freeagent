@@ -395,6 +395,7 @@ class ChatService:
         *,
         context_ids: Sequence[str] = (),
         context: str = "",
+        speaker: str = "",
     ) -> ChatReply:
         """回一句话。
 
@@ -422,7 +423,7 @@ class ChatService:
         # （_QUESTION_WORDS 含「进度」），不会建垃圾事务。
         progress_query = any(w in text for w in _PROGRESS_WORDS)
         if router is not None and not progress_query:
-            cap = router.try_route(text, self._capabilities)
+            cap = router.try_route(text, self._capabilities, speaker=speaker)
             if cap is not None:
                 return cap
         stripped = text.strip()
