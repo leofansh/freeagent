@@ -1675,6 +1675,41 @@ class Repl:
             self._last_task_action = (
                 top.id, top.title, STATE_LABELS[top.state],
             )
+        hint = self._stale_memory_hint()
+        if hint:
+            self._say(hint)
+
+    def _stale_memory_hint(self) -> str:
+        """今天视图末尾那一行「有 N 条记忆好久没确认」，没有就空串（V1.296）。
+
+        ``/memory review`` 的 docstring 早就写着「候选要自己找上门」，可它此前
+        **只在人主动敲这条命令时才露面** —— 没有人会无缘无故去翻一个诊断命令，
+        于是「该整理了」这件事永远不会被它自己说出来。这里把它挂到每天都会看的
+        那块屏上，一行，且只报数、不给动作。
+
+        三条边界：**只读**（渲染视图时顺带一算，不改任何数据）、**超时才报**
+        （零候选不占一行，否则每天一句「0 条」就成了噪音）、**报坏也说**
+        （统计本身读不出来时明说判不了，而不是安静地显示「没有」—— 后者会让人
+        以为记忆很干净）。异常一律吞掉：今天视图不该因为记忆统计而开不出来。
+        """
+        try:
+            report = self.app.memory.review_candidates()
+        except Exception as exc:  # noqa: BLE001 - 视图不为统计陪葬
+            log.info("【今天】记忆整理候选读不出来：%s", exc)
+            return "记忆：判断不了哪些该整理（统计读不出来），/memory review 可手动看"
+        if report.degraded_reason:
+            return f"记忆：判断不了哪些该整理（{report.degraded_reason}），/memory review 可手动看"
+        count = (
+            len(report.candidates)
+            + len(report.near_duplicates)
+            + len(report.minimal_pairs)
+        )
+        if not count:
+            return ""
+        return (
+            f"记忆：{count} 处待整理（{report.days} 天没动静 / 内容相近 / 只差一处）"
+            " —— 看一眼：/memory review"
+        )
 
     def _cmd_weigh(self, args: list[str]) -> None:
         """代价对照（设计文档 7.5 / 20.1.14）。
