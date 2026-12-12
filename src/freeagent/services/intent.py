@@ -82,6 +82,10 @@ _DEFER_HEADS = ("这个", "那个", "这事", "那事", "它", "我", "我们", 
 #: 「再说吧」尾部的「吧」剥成「再说」，表态短语就对不上了。
 _DEFER_TRIM = " 　，。！？!?~～、,."
 
+#: 短句结尾匹配时允许剥掉的尾部语气词；仅用于「以短语结尾」这条路，
+#: 整句比对仍不剥（避免把「再说吧」剥成「再说」而漏掉封闭短语）。
+_DEFER_TAIL = "吧啊呀呢哦嘛"
+
 #: 纯暂缓表态短语。只认「先不推进 / 还没想好」的态度；夹带动作、对象或时间
 #: 的句子（「想想下周怎么交周报」「看情况再联系」）不在此列，必须放行到理解层。
 _DEFER_PHRASES = frozenset({
@@ -118,5 +122,9 @@ def is_deferred(text: str) -> bool:
     if core in _DEFER_PHRASES:
         return True
     if len(stripped) <= _DEFER_SHORT_MAX:
-        return any(stripped.endswith(phrase) for phrase in _DEFER_PHRASES)
+        tail = stripped.rstrip(_DEFER_TAIL)
+        return any(
+            stripped.endswith(phrase) or tail.endswith(phrase)
+            for phrase in _DEFER_PHRASES
+        )
     return False

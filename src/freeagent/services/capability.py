@@ -331,15 +331,36 @@ class CapabilityRouter:
             "can_do": self._can_do,
         }.get(topic, self._can_do)(view)
 
-    def _greeting(self, view: CapabilityView) -> ChatReply:
-        """招呼只接起，不摆能力清单。
+    def _phrase(self, facts: Sequence[str], *, tone: str = "") -> str | None:
+        """表达层：让模型把规则算死的事实卡片说成人话。
 
-        招呼是封闭说法：回执走固定秘书口吻，不再交模型润色——事实卡片
-        （能记什么、能问什么）由建议项承载，让模型编一句招呼反而容易
-        退回自助机提示腔。授权项目是「有哪些项目」话题的明细，寒暄时
-        摆出来既和当下这句话无关，又把内部目录名直接上屏。
+        模型给不出（离线 / 出错 / 没这个方法 / 空串）一律回 ``None``，
+        上层回退规则模板 —— 不猜、不编。替身 provider 可能没实现 ``phrase``，
+        所以用 ``getattr`` 探测，不假定协议方法都在。
         """
-        return ChatReply(ChatReplyKind.ANSWER, GREETING_REPLY)
+        llm = self._llm
+        if llm is None:
+            return None
+        phrase = getattr(llm, "phrase", None)
+        if phrase is None:
+            return None
+        try:
+            out = phrase(facts, tone=tone)
+        except Exception:
+            return None
+        return out if isinstance(out, str) and out.strip() else None
+
+    def _greeting(self, view: CapabilityView) -> ChatReply:
+        """招呼走模型主路径接起；模型给不出才回固定兜底。
+
+        招呼由模型按秘书口吻组织，事实要点只给「接住对方、留个口子」，
+        不把功能清单 / 授权项目摆进寒暄（清单是「能做什么」话题的明细，
+        既和当下这句无关，又会把内部目录名上屏）。模型离线 / 报错 / 空串
+        时回 :data:`GREETING_REPLY` —— 规则是最后兜底，不是主路径。
+        """
+        facts = ("接住对方，表示在、留个口子",)
+        text = self._phrase(facts, tone="招呼") or GREETING_REPLY
+        return ChatReply(ChatReplyKind.ANSWER, text)
 
     def _projects(self, view: CapabilityView) -> ChatReply:
         if not view.projects:

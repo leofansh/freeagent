@@ -164,7 +164,7 @@ from freeagent.services.intent import DEFER_REPLY, is_deferred  # noqa: E402
 
 
 @pytest.mark.parametrize("text", [
-    "这个再说吧", "看情况", "我先想想", "再想想", "先放放", "放一放",
+    "这个再说吧", "看情况", "看情况吧", "我先想想", "再想想", "先放放", "放一放",
     "先放着", "不急", "缓缓", "待定", "回头再说", "以后再说", "到时候再说",
     "先不弄了", "先不做了", "等等看",
 ])
