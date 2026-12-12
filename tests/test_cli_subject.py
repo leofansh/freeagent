@@ -11,9 +11,12 @@ import io
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from freeagent import subject
 from freeagent.app import App, build_app
 from freeagent.cli.app import Repl
+from freeagent.domain import FreeAgentError
 from freeagent.services.clock import FrozenClock
 from freeagent.services.sorting import EnergyWindows
 
@@ -95,3 +98,98 @@ class TestSubjectCommand:
         assert subject.db_path(tmp_path, "boss-b") == (
             tmp_path / "subjects" / "boss-b" / "agent.db"
         )
+
+
+class TestSubjectArchive:
+    """``/subject archive``（V1.292）：重置路径 —— 挪走，不烧掉。"""
+
+    def _with_other(self, home: Path) -> Path:
+        """造一个「别的对象」的库，返回它的路径。"""
+        other = home / "subjects" / "boss-b" / "agent.db"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        sqlite3.connect(other).close()
+        return other
+
+    def test_dry_run_moves_nothing(self, tmp_path: Path, clock: FrozenClock) -> None:
+        home = tmp_path / "home"
+        other = self._with_other(home)
+        app, repl, buf = _repl(home / "agent.db", clock)
+        try:
+            text = _run(repl, buf, "/subject archive boss-b")
+            assert "archive" in text and "boss-b" in text
+            assert "confirm" in text
+            assert other.exists()          # 只摆后果，文件一步没动
+            assert not (home / "archive").exists()
+        finally:
+            app.close()
+
+    def test_confirm_moves_to_archive_and_keeps_file(
+        self, tmp_path: Path, clock: FrozenClock
+    ) -> None:
+        home = tmp_path / "home"
+        other = self._with_other(home)
+        app, repl, buf = _repl(home / "agent.db", clock)
+        try:
+            text = _run(repl, buf, "/subject archive boss-b confirm")
+            assert "已归档" in text
+            assert not other.exists()      # 挪走了
+            moved = list((home / "archive").glob("boss-b-*.db"))
+            assert len(moved) == 1         # 文件还在，只是换了位置
+            # 清单里不再算这个对象
+            assert "boss-b" not in subject.list_subjects(home)
+        finally:
+            app.close()
+
+    def test_refuses_current_subject(
+        self, tmp_path: Path, clock: FrozenClock
+    ) -> None:
+        """进程还开着当前对象的库，挪它等于「界面正常、写入全丢」。"""
+        app, repl, buf = _repl(tmp_path / "agent.db", clock)
+        try:
+            with pytest.raises(FreeAgentError):
+                repl._command("/subject archive default confirm")
+            assert (tmp_path / "agent.db").exists()
+        finally:
+            app.close()
+
+    def test_refuses_unknown_subject(
+        self, tmp_path: Path, clock: FrozenClock
+    ) -> None:
+        app, repl, buf = _repl(tmp_path / "agent.db", clock)
+        try:
+            with pytest.raises(FreeAgentError):
+                repl._command("/subject archive nobody confirm")
+        finally:
+            app.close()
+
+    def test_refuses_bad_shape_before_touching_files(
+        self, tmp_path: Path, clock: FrozenClock
+    ) -> None:
+        app, repl, buf = _repl(tmp_path / "agent.db", clock)
+        try:
+            with pytest.raises(FreeAgentError):
+                repl._command("/subject archive ../escape confirm")
+        finally:
+            app.close()
+
+    def test_second_archive_same_minute_does_not_overwrite(
+        self, tmp_path: Path, clock: FrozenClock
+    ) -> None:
+        """冻结时钟下同一秒归档两次：加序，不覆盖前一份。"""
+        home = tmp_path / "home"
+        for name in ("a1", "a2"):
+            p = home / "subjects" / name / "agent.db"
+            p.parent.mkdir(parents=True)
+            sqlite3.connect(p).close()
+        app, repl, buf = _repl(home / "agent.db", clock)
+        try:
+            _run(repl, buf, "/subject archive a1 confirm")
+            _run(repl, buf, "/subject archive a2 confirm")
+            assert len(list((home / "archive").glob("*.db"))) == 2
+        finally:
+            app.close()
+
+    def test_registered_in_usage_and_help(self) -> None:
+        from freeagent.cli.app import _USAGE
+
+        assert "/subject archive" in _USAGE

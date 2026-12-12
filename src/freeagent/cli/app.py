@@ -156,6 +156,7 @@ _USAGE: dict[str, str] = {
     "/redispatch": "/redispatch <id> [原因]",
     # 服务对象（V1.289）：只报告，不切换 —— 切换要换库，得重启进程。
     "/subject": "/subject    现在服务的是谁、这台机器上还有谁、怎么切",
+    "/subject archive": "/subject archive <名字> [confirm]    把不再用的对象的库挪进 archive/（不删）",
     # 简报是派发给执行器的唯一输入，此前人看不到它（/brief 预览，V1.103）。
     "/brief": "/brief <id>    看这条委派实发的简报与协作象限",
     # 配对码**只能由桥接签发**（它看得见发消息的人），终端只负责核销。
@@ -3990,6 +3991,8 @@ class Repl:
         老库」——那是最坏的一种假象，比不支持切换坏得多。所以这里给的是
         **操作路径**（设环境变量 + 重启），不是假装能切。
         """
+        if args and args[0] == "archive":
+            return self._cmd_subject_archive(args[1:])
         # 库路径以**正在用的连接**为准，不以环境变量为准：真跑着的这份数据
         # 在哪个文件上，才是用户问这个问题时想知道的事。
         from ..services.reset import db_path_of  # 局部导入：只这条命令用
@@ -4020,6 +4023,76 @@ class Repl:
         self._say("")
         self._say("切换：设环境变量 STEWARD_SUBJECT=<名字> 后重启，不设 = 默认对象。")
         self._say("新对象从空库开始，旧账仍在原库 —— 切回去就看得见，没有删。")
+        self._say("归档不再用的对象：/subject archive <名字>（先看一眼后果再加 confirm）。")
+
+    def _cmd_subject_archive(self, args: list[str]) -> None:
+        """``/subject archive <名字> [confirm]`` —— 把旧对象的库挪进 ``archive/``。
+
+        《秘书成长演进路线》3.4 列的三件事里，「隔离」V1.288 做了、「切换」V1.289
+        给了操作路径，**「重置」一直缺**：``subject.archive_path`` 写完就没人调
+        过，是个悬空能力。这一刀把它接上。
+
+        三条边界，每条都踩在「不可逆」上：
+
+        - **不能归档当前对象**：进程正连着那份库（Windows 上还开着文件句柄），
+          强挪会得到「界面正常、写入全丢」这种最坏的结果。要归档就先切走。
+        - **归档不是删除**：挪到 ``<home>/archive/<对象>-<时间戳>.db``，文件还在，
+          想回头挖老账时它就在那儿。真正删档该是文件管理器里的事，不该由一条
+          聊天命令代劳。
+        - **不带 ``confirm`` 只摆后果**：说清哪个文件会挪到哪儿、清单会少谁、
+          旧账没删。挪一个库是「一次操作的不可逆」，只摆不做的成本几乎为零。
+        """
+        if not args:
+            self._usage("/subject")
+            return
+        raw = args[0]
+        confirm = len(args) > 1 and args[1] == "confirm"
+        try:
+            name = subject.normalize(raw)
+        except ValueError as exc:
+            raise FreeAgentError(str(exc)) from exc
+
+        from ..services.reset import db_path_of  # 局部导入：同 `/subject`
+
+        try:
+            current_db = db_path_of(self.app.conn)
+        except Exception as exc:  # noqa: BLE001 - 拿不到库就不敢动文件
+            raise FreeAgentError(f"读不出当前数据文件，先不动：{exc}") from exc
+        home = current_db.parent
+        live = subject.current()
+        if name == live:
+            raise FreeAgentError(
+                f"「{name}」正是现在服务着的对象，进程还开着它的库 —— 先切走"
+                "（设 STEWARD_SUBJECT 后重启）再归档它"
+            )
+        known = subject.list_subjects(home)
+        if name not in known:
+            listed = "、".join(known) if known else "（没有）"
+            raise FreeAgentError(
+                f"这台机器上没有叫「{name}」的对象库 —— 现有：{listed}"
+            )
+        src = subject.db_path(home, name)
+        stamp = self.app.clock.now().strftime("%Y%m%d-%H%M%S")
+        dest = subject.archive_path(home, name, stamp)
+        if not confirm:
+            self._say(
+                f"会把 {src} 挪到 {dest}；之后本机对象清单里没有「{name}」了"
+                "（现在还有：" + "、".join(known) + "）"
+            )
+            self._say(
+                "文件不删，只是挪走 —— 想再让这个对象上岗，把它挪回去即可。"
+                "确认就再敲一遍并在末尾加 confirm。"
+            )
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        final = dest
+        seq = 2
+        while final.exists():  # 同一分钟内归档两次：加序不覆盖
+            final = dest.with_name(f"{dest.stem}-{seq}{dest.suffix}")
+            seq += 1
+        src.rename(final)
+        self._say(f"已归档「{name}」：{final}")
+        self._say("旧账还在那个文件里，没有删；要恢复就把它挪回原位置。")
 
     def _cmd_memory(self, args: list[str]) -> None:
         """``/memory`` 命令族。子命令：list / add / add-role / search / stats /
