@@ -105,6 +105,25 @@ class TestHappyPath:
         assert "工作项目A" in system and "家庭" in system
         assert "不得自创" in system
 
+    def test_system_carries_persona_before_task_rules(self):
+        """全局身份锚点在最前；任务专属格式/闭集规则仍在、且优先级不被覆盖。"""
+        p, t = _p(
+            _reply(
+                '{"kind":"action","role_guesses":[],"need_clarification":true,'
+                '"clarifying_question":null}'
+            )
+        )
+        p.classify("下周二交周报", HINTS)
+        system = t.last_system
+        assert system.startswith("你是老板身边的总裁秘书副手")
+        split = system.index("\n\n")
+        persona_part, task_part = system[:split], system[split:]
+        # 六段骨架：身份 / 职责 / 工作规则 / 上下文与记忆 / 输出契约 / 禁区 / 优先
+        for section in ("身份", "职责", "工作规则", "上下文与记忆", "输出契约", "禁区", "优先"):
+            assert section in persona_part, f"persona 缺 {section}"
+        assert "职责" in persona_part and "禁区" in persona_part
+        assert "可选角色列表" in task_part and "不得自创" in task_part
+
     def test_key_travels_in_headers_not_payload(self):
         p, t = _p(_reply("标题"))
         p.refine_title("帮我记一下 周报")
