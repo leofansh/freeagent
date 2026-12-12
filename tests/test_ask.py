@@ -287,7 +287,7 @@ class TestMemoryContext:
     """
 
     def test_context_is_prepended_to_the_question(self):
-        block = "以下是你之前让我记住的东西（可能过期，以当前为准）：\n- [约定] 回复先给结论"
+        block = "以下是关于这个人的偏好、习惯、约定和目标（可能过期，与当前状态冲突时以当前为准）：\n- [约定] 回复先给结论"
         out, srv = _ask([IDLE], context=block)
         assert out.ok is True
         _, sent = srv.prompts[0]

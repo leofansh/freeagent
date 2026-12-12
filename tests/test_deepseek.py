@@ -122,6 +122,9 @@ class TestHappyPath:
         for section in ("身份", "职责", "工作规则", "上下文与记忆", "输出契约", "禁区", "优先"):
             assert section in persona_part, f"persona 缺 {section}"
         assert "职责" in persona_part and "禁区" in persona_part
+        # 答话前先锚定对话对象；画像不足走通用口吻，不装作很熟。
+        assert "认清对面是谁" in persona_part
+        assert "不装作很熟" in persona_part
         assert "可选角色列表" in task_part and "不得自创" in task_part
 
     def test_key_travels_in_headers_not_payload(self):
