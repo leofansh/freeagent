@@ -117,6 +117,30 @@ def test_skip_creates_uncategorized(repl):
     )
 
 
+def test_new_task_while_pending_old_goes_uncategorized_and_new_is_kept(repl):
+    """#34 口径 A：待答追问挂着时，老板转去说一件新事。
+
+    旧那条先兜底归到「未分类」（归属可兜底、事后可改，不丢），新句交正常
+    记事链路接住；不得像早先那样两句一起被拒掉、静默吞掉。
+    """
+    r, buf = repl
+    _run(r, buf, "随便弄一下")
+    assert r._pending is not None
+    assert r.app.task_repo.list_all() == []
+
+    out = _run(r, buf, "下周二要交的销售周报初稿，先理一版")
+
+    assert "没有叫" not in out, "不得再把新句当不存在的角色名拒掉"
+    tasks = r.app.task_repo.list_all()
+    assert len(tasks) == 2, "旧事项兜底归档 + 新事项接住，两条都不能丢"
+    uncategorized = r.app.roles.get_by_name("未分类").id
+    old = [t for t in tasks if uncategorized in t.role_ids]
+    assert len(old) == 1, "旧事项应落到未分类兜底"
+    new = [t for t in tasks if uncategorized not in t.role_ids]
+    assert len(new) == 1
+    assert "周报" in new[0].title
+
+
 def test_new_command_skips_inference(repl):
     r, buf = repl
     out = _run(r, buf, "/new 家庭 明天要交的材料")

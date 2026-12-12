@@ -1187,22 +1187,22 @@ class Repl:
             self._pending = pending
             return True
 
-        self._pending = None
-        # 关键：角色是**组织结构**，绝不能从一句完整的话里凭空变出来。
-        # 早先的 bug 是「问一句 → 被追问 → 下一句被建成同名角色」。
-        # 问句挡掉了，但「提醒我下午三点修窗户螺丝」这种**任务句**
-        # 照样会被建角色 —— 所以这里改成：只认**已存在**的角色，
-        # 新角色必须显式 /role-add。
+        # 先认已存在的角色：角色是**组织结构**，绝不能从一句完整的话里凭空
+        # 变出来。早先的 bug 是「问一句 → 被追问 → 下一句被建成同名角色」。
+        # 问句已在上面挡掉；这里仍只认**已存在**的角色，新角色必须显式 /role-add。
         role = self._match_role(line)
-        if role is None:
-            self._say(f"没有叫「{line.strip()}」的脉络，我没有擅自新建。")
-            self._say(
-                "想开一条新脉络请用 /role-add <名字> [备注]；"
-                "先跳过用 /skip（会归到「未分类」）。"
-            )
+        if role is not None:
+            self._pending = None
+            self._create(pending.text, pending.kind, [role.name])
             return True
-        self._create(pending.text, pending.kind, [role.name])
-        return True
+
+        # 既不是问句、也不是已有角色名：老板多半转去交代另一件新事。旧那条
+        # 先稳妥归档到「未分类」（归属可兜底、事后可改，不丢），新句交正常记事
+        # 链路接住 —— 不能像早先那样两句一起被拒掉、静默吞掉（#34 口径 A）。
+        self._pending = None
+        fallback = self._ensure_role("未分类")
+        self._create(pending.text, pending.kind, [fallback.name])
+        return self._natural(line)
 
     def _match_role(self, name: str):
         """按名字/id 前缀找**可操作**的角色：排除已合并的，包含静置的。

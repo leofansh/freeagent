@@ -149,27 +149,38 @@ class TestCliRejectsQuestions:
         assert _role_names(app) == before
 
     def test_task_sentence_never_becomes_a_role(self, repl_with_roles):
-        """同一个 bug 的**第二条路径**，问句守卫挡不住。
+        """口径 A（V1.271）：待答态转新事，任务句也不许被建成同名业务角色。
 
-        任务句同样是 RECORD 意图，所以第一版修复漏了它：
-        提醒句没命中角色 → 追问 → 下一句任务句被 ``_ensure_role`` 建成角色。
+        旧事故：追问挂着时下一句被 ``_ensure_role`` 建成角色。口径 A 改为旧事项
+        兜底归档到「未分类」、新句交正常记事链路；允许新建的只有兜底角色
+        「未分类」，业务角色不得凭一句话凭空长出来。
         """
         r, app, _out = repl_with_roles
         before = _role_names(app)
         r._dispatch("提醒我下午三点修窗户螺丝")   # 不命中角色 → 追问
         assert r._pending is not None, "应当追问"
-        r._dispatch("等客户法务回复合同")          # 旧代码：这里建出同名角色
-        assert _role_names(app) == before, (
-            f"任务句被建成了角色：{_role_names(app) - before}"
-        )
+        r._dispatch("等客户法务回复合同")          # 口径 A：兜底归档 + 接住新句
+        new_roles = _role_names(app) - before
+        assert new_roles <= {"未分类"}, f"业务角色被凭空建出来：{new_roles}"
 
-    def test_unknown_role_answer_tells_you_how_to_make_one(self, repl_with_roles):
+    def test_pending_new_task_archives_old_and_keeps_new(self, repl_with_roles):
+        """口径 A（V1.271）：待答态转说新事，旧事项兜底未分类、新事项接住。
+
+        早先这里未命中角色就拒绝并清掉 pending，两句一起被吞。现在旧那条先
+        归档到「未分类」（可改归属），新句走正常记事；新角色只允许是兜底的
+        「未分类」，业务角色仍须显式 /role-add，不凭短名新建。
+        """
         r, app, out = repl_with_roles
         r._dispatch("提醒我下午三点修窗户螺丝")
         r._dispatch("等客户法务回复合同")
-        text = out.getvalue()
-        assert "/role-add" in text, "应告诉用户怎么显式建角色"
-        assert "/skip" in text, "也该给出跳过方式"
+        tasks = app.tasks.list_all()
+        assert len(tasks) == 2, "旧事项兜底归档 + 新事项接住，两条都不能丢"
+        roles = _role_names(app)
+        assert "未分类" in roles, "旧事项应兜底落到未分类"
+        assert roles - {"工作项目A", "家庭"} <= {"未分类"}, (
+            f"业务角色被凭空建出来：{roles}"
+        )
+        assert "没有叫" not in out.getvalue(), "不得再把新句当不存在的角色名拒掉"
 
     def test_question_is_answered_not_deflected(self, repl_with_roles):
         """问句要**答上来**，而不是把人打发去敲命令。
