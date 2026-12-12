@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
+from typing import Any
 
 from ..app import App, build_app
 from .. import subject
@@ -4207,6 +4208,8 @@ class Repl:
         **只摆不动**：不自动删、不自动 consolidation（3.7.5 纪律在此原样
         成立）。动作只有两个且都由人发起：``/memory review confirm <id>``
         与既有的 ``/memory del``（一份能力一份实现，不另造删的口子）。
+        V1.291 起每组相近 / 只差一处之后另给一行**干跑版** ``/memory merge``
+        （见 ``_merge_hint``）：摆动作不等于做动作，敲下去仍一条不删。
         """
         if args and args[0] == "confirm":
             return self._memory_review_confirm(args[1:])
@@ -4284,6 +4287,9 @@ class Repl:
                     f"    —— 相近度 {pair.similarity:.0%}（bigram 重合），"
                     "留哪条、怎么改，你定"
                 )
+                hint = self._merge_hint(pair.left, pair.right)
+                if hint:
+                    self._say(hint)
         if report.minimal_pairs:
             self._say(
                 f"只差一处的（{len(report.minimal_pairs)} 对）—— 同一个框架、"
@@ -4299,9 +4305,44 @@ class Repl:
                     f"    —— 只差{self._minimal_diff_label(pair)}，"
                     f"首尾重合 {pair.overlap:.0%}；哪条算数、要不要合，你定"
                 )
+                hint = self._merge_hint(pair.left, pair.right)
+                if hint:
+                    self._say(hint)
         self._say(
             "确认还留着：/memory review confirm <id>（可一次多条）"
-            "；删掉：/memory del <id>。候选只是摆出来 —— 绝不自动删。"
+            "；删掉：/memory del <id>；收拢：照上面那行合并命令敲一遍。"
+            "候选只是摆出来 —— 绝不自动删。"
+        )
+
+    def _merge_hint(self, left: Any, right: Any) -> str:
+        """给一对相近记忆配一行**可以照着敲**的合并命令（V1.291）。
+
+        为什么要配这一行：V1.290 做了 ``/memory merge``，但 review 屏上只有
+        「留哪条、你定」—— 看得见问题、拿不到动作，中间隔着一长串 id 手抄。
+        发现与处理之间每多一步手动搬运，实际处理率就掉一截。
+
+        两个刻意的选择：
+
+        - 摆的是**不带 confirm 的那一版**：它是只列后果的干跑，敲下去不会
+          删任何东西。摆「带 confirm 的完整命令」等于把一个不可逆操作做成
+          复制粘贴就能执行 —— 那正是 3.7.5 担心的「自动 consolidation」。
+        - **保留项取较新的那条**（``updated_at`` 晚者）：用户后记的通常是他
+          修正后的说法；当然仍要他看一眼 —— 这行只是草稿。
+        - 类别或范围不同时**不给命令**，只说明为什么不能合（``merge`` 会拒），
+          否则摆一条敲下去必然报错的命令，比不给更糟。
+        """
+        if left.kind != right.kind or left.scope != right.scope:
+            return "    （两条的类别或归属不同，不能合并 —— 只能改或删其中一条）"
+        keep, drop = (
+            (left, right)
+            if (left.updated_at or left.created_at)
+            >= (right.updated_at or right.created_at)
+            else (right, left)
+        )
+        return (
+            f"    合并试算（不会删任何东西）："
+            f"/memory merge {keep.id} {drop.id}\n"
+            f"    确认就这么办，在末尾加 confirm"
         )
 
     def _memory_review_confirm(self, args: list[str]) -> None:

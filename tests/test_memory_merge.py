@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,8 @@ from freeagent.cli.app import Repl
 from freeagent.domain import FreeAgentError
 from freeagent.services.clock import FrozenClock
 from freeagent.services.sorting import EnergyWindows
+
+ONE_HOUR = timedelta(hours=1)
 
 
 @pytest.fixture()
@@ -107,3 +111,44 @@ class TestCliMerge:
         a = app.memory.add("周三下午不看会", kind="偏好")
         with pytest.raises(FreeAgentError):
             repl._command(f"/memory merge {a.id} deadbeef")
+
+
+class TestReviewHints:
+    """review 屏要给「照着敲」的合并命令（V1.291）。
+
+    要守两条：摆出来的是**干跑**版本（敲下去不删东西），以及不同类别 /
+    不同归属的对子**不给命令**——摆一条必然报错的命令比不摆更糟。
+    """
+
+    def test_hint_is_dry_run_only(self, env) -> None:
+        app, repl, buf = env
+        a = app.memory.add("周三下午不看会", kind="偏好")
+        b = app.memory.add("周三下午不看会议", kind="偏好")
+        repl._command("/memory review")
+        text = buf.getvalue()
+        assert "/memory merge" in text, text
+        # 摆出来的那行**不能已经带 confirm**，否则复制粘贴就删了东西
+        for line in text.splitlines():
+            if "/memory merge" in line:
+                assert "confirm" not in line.split("/memory merge", 1)[1]
+        assert app.memory.get(a.id) is not None and app.memory.get(b.id) is not None
+
+    def test_keeps_the_newer_one(self, env) -> None:
+        app, repl, _buf = env
+        older = app.memory.add("周三下午不看会", kind="偏好")
+        later = app.memory.add("周三下午不看会议", kind="偏好")
+        # 冻结时钟让两条时间戳相同，这里直接换掉 updated_at 再比。
+        older = dataclasses.replace(older, updated_at=older.updated_at - ONE_HOUR)
+        hint = repl._merge_hint(older, later)
+        tail = hint.split("/memory merge", 1)[1].split()
+        assert tail[0] == later.id
+        assert tail[1] == older.id
+
+    def test_no_hint_across_kinds(self, env) -> None:
+        """不同类别不给命令 —— merge 会拒，摆一条必然报错的命令是负价值。"""
+        app, repl, _buf = env
+        a = app.memory.add("周三下午不看会", kind="偏好")
+        b = app.memory.add("六月前把周报自动化", kind="目标")
+        hint = repl._merge_hint(a, b)
+        assert "/memory merge" not in hint
+        assert "不能合并" in hint
