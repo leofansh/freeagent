@@ -600,6 +600,9 @@ class Repl:
         self._say("值守 · 输入 /help 看命令，直接说话也行。")
         if self.app.llm_name != "RuleBasedProvider":
             self._say(f"智能层：{self.app.llm_name}（模型失败会自动退回规则推断）")
+        report = self._startup_report()
+        if report:
+            self._say(report)
         while True:
             try:
                 line = input("> ").strip()
@@ -610,6 +613,42 @@ class Repl:
                 continue
             if not self.handle(line):
                 break
+
+    def _startup_report(self) -> str:
+        """开机第一屏主动报一句「有东西在拖」（V1.300）。
+
+        《秘书级演进任务分解》P1.2 的留项是「主动上门汇报」：等候超时、承诺
+        逾期这些事**不该等被问**。但后台常驻推送在本仓是明确不做的事（9.2：
+        系统不运行时就没有通知，不假装有），所以这一版只做**看得见的那一半**
+        —— 每次开工（终端启动）时先说一句，而不是默默等主人想起 /today。
+
+        四条边界：
+
+        * **只报逾期类**（``nudge.targets`` 那两条口径）：今天到期不是「上门」
+          级别的事，那是 `/today` 的本职。
+        * **只说最久的那一件**：件数 + 最久一件的出处，其余留给 `/today`。
+          开机屏不是报表，报三行就会被顺手划过 —— 划过一次就会划过每一次。
+        * **零候选不说话**：没有在拖的事就只留「值守」一行。
+        * **读不出来要说**：统计坏了时明说判不了，而不是安静地当成「没事」。
+
+        **与提醒（``reminders.due``）不重叠**：提醒是按点触发的、带占坑去重；
+        这里是**开机简报**，不落库、不占坑、不改任何状态 —— 所以每次启动都
+        会再说一遍，这是刻意的（每次开工都是新的一天）。
+        """
+        try:
+            targets = self.app.nudge.targets()
+        except Exception as exc:  # noqa: BLE001 - 开机屏不为统计陪葬
+            log.info("【启动】跟进候选读不出来：%s", exc)
+            return "先报一句：跟进情况这次读不出来（统计出错），/today 可手动看。"
+        if not targets:
+            return ""
+        first = targets[0]
+        doing = "我在等对方" if first.direction == "wait" else "我答应对方的还欠着"
+        tail = "（另有的看 /today）" if len(targets) > 1 else "（明细：/today）"
+        return (
+            f"先报一句（没问我也说）：{len(targets)} 件在拖 —— 最久的是"
+            f"「{first.task.title}」，{doing}，{first.elapsed}{tail}。"
+        )
 
     def handle(self, line: str, *, check_reminders: bool = True) -> bool:
         """处理一行输入。返回 ``False`` 表示应退出循环。
