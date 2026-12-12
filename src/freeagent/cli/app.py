@@ -4478,6 +4478,7 @@ class Repl:
                     f"    —— 最后一次动静"
                     f" {row.last_attention_at.strftime('%m-%d')}，"
                     f"{report.days} 天没被检索/注入/确认"
+                    f"\n    —— 还留着：/memory review confirm {e.id}"
                 )
         if report.near_duplicates:
             self._say(
