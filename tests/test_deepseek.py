@@ -118,10 +118,14 @@ class TestHappyPath:
         assert system.startswith("你是老板身边的总裁秘书副手")
         split = system.index("\n\n")
         persona_part, task_part = system[:split], system[split:]
-        # 六段骨架：身份 / 职责 / 工作规则 / 上下文与记忆 / 输出契约 / 禁区 / 优先
-        for section in ("身份", "职责", "工作规则", "上下文与记忆", "输出契约", "禁区", "优先"):
+        # 五段骨架（V1.286 精简后）：身份 / 做事 / 上下文与记忆 / 禁区 / 输出契约。
+        # 原【职责】段已删 —— 能力清单的唯一真源是技能注册表，persona 不再另抄一份；
+        # 原【优先】段并入【输出契约】，同一条优先级只说一次。
+        for section in ("身份", "做事", "上下文与记忆", "输出契约", "禁区"):
             assert section in persona_part, f"persona 缺 {section}"
-        assert "职责" in persona_part and "禁区" in persona_part
+        # 能力清单由注册表挂上来，persona 里不许再出现第二份「你能做的…」
+        assert "你能做的" not in persona_part
+        assert "【你的能力（只这些）】" in persona_part
         # 答话前先锚定对话对象；画像不足走通用口吻，不装作很熟。
         assert "认清对面是谁" in persona_part
         assert "不装作很熟" in persona_part

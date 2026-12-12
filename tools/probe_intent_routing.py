@@ -44,6 +44,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from freeagent.app import build_app                          # noqa: E402
 from freeagent.config import Config                          # noqa: E402
 from freeagent.services.clock import FrozenClock             # noqa: E402
+from freeagent.services.evals import passes, report_lines, score_cases  # noqa: E402
 from freeagent.services.llm import build_provider           # noqa: E402
 from freeagent.services.llm.rules import RuleBasedProvider  # noqa: E402
 from freeagent.services.intent import is_greeting            # noqa: E402
@@ -159,73 +160,63 @@ def main() -> int:
             f" 对账 {mark(rc == case.expect)}{rc.value}"
         )
 
-    def score(actual):
-        return sum(1 for c in GOLDEN if actual[c.text] == c.expect)
+    # 打分口径与测试**同一个内核**（`services/evals.py`）：探针里再算一遍
+    # 准确率 / 分项 / 误记，就是三把尺子量同一件事，改了一处另一处不会跟着变。
+    scored = {
+        name: score_cases(
+            GOLDEN, actual, label=name,
+            writing_ok=WRITING_KINDS, non_writing=NON_WRITING_KINDS,
+            unknown_mark=IntentKind.UNKNOWN,
+        )
+        for name, actual in (
+            ("规则基线", rules_actual),
+            ("模型原始", llm_raw),
+            ("对账后", llm_reconciled),
+        )
+    }
+    for name, sc in scored.items():
+        print()
+        for line in report_lines(sc):
+            print("  " + line if not line.startswith("【") else line)
 
-    r_ok = score(rules_actual)
-    l_ok = score(llm_raw)
-    rc_ok = score(llm_reconciled)
-    print(f"\n  规则基线：{r_ok}/{n} = {r_ok / n:.0%}")
-    print(f"  模型原始：{l_ok}/{n} = {l_ok / n:.0%}")
-    print(f"  对账后  ：{rc_ok}/{n} = {rc_ok / n:.0%}")
-    print(f"  原始差值：{l_ok - r_ok:+d}　对账差值：{rc_ok - r_ok:+d}")
+    r_ok = scored["规则基线"].correct
+    l_ok = scored["模型原始"].correct
+    rc_ok = scored["对账后"].correct
+    print(f"\n  原始差值：{l_ok - r_ok:+d}　对账差值：{rc_ok - r_ok:+d}")
 
-    #: 分项准确率：看清模型赢在哪一格、规则输在哪一格。总准确率只给一个
+    #: 分项对账表：看清模型赢在哪一格、规则输在哪一格。总准确率只给一个
     #: 平均数，掩盖「委派全输 / 提问不输」这类结构差异；分项是翻默认决策的依据。
-    CATEGORIES = [
-        IntentKind.GREETING, IntentKind.QUESTION, IntentKind.RECORD,
-        IntentKind.UPDATE, IntentKind.DELEGATION, IntentKind.UNKNOWN,
-    ]
-
-    def per_category(actual):
-        rows: dict[str, str] = {}
-        for cat in CATEGORIES:
-            cases = [c for c in GOLDEN if c.expect is cat]
-            if not cases:
-                continue
-            ok = sum(1 for c in cases if actual[c.text] == cat)
-            rows[cat.value] = f"{ok}/{len(cases)}"
-        return rows
-
-    r_cat, l_cat, rc_cat = (
-        per_category(rules_actual), per_category(llm_raw),
-        per_category(llm_reconciled),
-    )
+    cats = sorted(set().union(*(set(s.per_category) for s in scored.values())))
     print("\n=== 分项准确率（规则 / 模型 / 对账）===")
-    for cat in CATEGORIES:
-        key = cat.value
-        if key not in r_cat:
-            continue
-        print(f"  {key:11} 规则 {r_cat[key]:>5}  模型 {l_cat[key]:>5}  对账 {rc_cat[key]:>5}")
+    for cat in cats:
+        cells = []
+        for name in ("规则基线", "模型原始", "对账后"):
+            ok, n = scored[name].per_category.get(cat, (0, 0))
+            cells.append(f"{ok}/{n}" if n else "-")
+        print(f"  {cat:11} 规则 {cells[0]:>5}  模型 {cells[1]:>5}  对账 {cells[2]:>5}")
 
-    def misrecord(actual):
-        return [
-            c.text for c in GOLDEN
-            if c.expect in NON_WRITING_KINDS and actual[c.text] in WRITING_KINDS
-        ]
+    # 误记是唯一不给下界、必须恒为 0 的指标；用内核的 passes 判，不再靠肉眼看打印。
+    print("\n=== 误记闸门（必须三套都过）===")
+    for name, sc in scored.items():
+        ok, reasons = passes(sc)
+        print(f"  {name}：{'通过' if ok else '不通过 —— ' + '；'.join(reasons)}")
 
-    print("\n=== 误记（必须三套都是 0）===")
-    print(f"  规则基线：{misrecord(rules_actual) or '无'}")
-    print(f"  模型原始：{misrecord(llm_raw) or '无'}")
-    print(f"  对账后  ：{misrecord(llm_reconciled) or '无'}")
-
-    null_ratio = sum(
-        1 for c in GOLDEN if llm_raw[c.text] is IntentKind.UNKNOWN
-    ) / n
-    print(f"\n  模型返回 unknown 比例：{null_ratio:.0%}")
+    print(f"\n  模型返回 unknown 比例：{scored['模型原始'].unknown_ratio:.0%}")
 
     json.dump(
         {
             "accuracy": {
-                "rules": r_ok, "llm": l_ok, "reconciled": rc_ok, "total": n,
+                "rules": r_ok, "llm": l_ok, "reconciled": rc_ok, "total": len(GOLDEN),
             },
             "per_category": {
-                "rules": r_cat, "llm": l_cat, "reconciled": rc_cat,
+                "rules": {k: f"{a}/{b}" for k, (a, b) in scored["规则基线"].per_category.items()},
+                "llm": {k: f"{a}/{b}" for k, (a, b) in scored["模型原始"].per_category.items()},
+                "reconciled": {k: f"{a}/{b}" for k, (a, b) in scored["对账后"].per_category.items()},
             },
-            "rules_misrecord": misrecord(rules_actual),
-            "llm_misrecord": misrecord(llm_raw),
-            "reconciled_misrecord": misrecord(llm_reconciled),
-            "llm_unknown_ratio": null_ratio,
+            "rules_misrecord": list(scored["规则基线"].misrecord),
+            "llm_misrecord": list(scored["模型原始"].misrecord),
+            "reconciled_misrecord": list(scored["对账后"].misrecord),
+            "llm_unknown_ratio": scored["模型原始"].unknown_ratio,
         },
         open(ROOT / "intent_routing_probe.json", "w", encoding="utf-8"),
         ensure_ascii=False, indent=2,

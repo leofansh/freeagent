@@ -38,6 +38,7 @@ from collections.abc import Sequence
 
 from .chat import ChatReply, ChatReplyKind
 from .intent import GREETING_REPLY, is_greeting
+from .skills import SKILLS
 
 __all__ = [
     "CAPABILITY_TOPICS",
@@ -391,16 +392,19 @@ class CapabilityRouter:
         )
 
     def _can_do(self, view: CapabilityView) -> ChatReply:
-        lines = [
-            "我能做三件事：",
-            "  记事 —— 直接说一句就行（「下周二交周报」）",
-            "  查 —— 问我「今天」「在等什么」「提醒」「某条为什么排在这」",
-            "  改代码 —— 交给引擎做，它每动一次都问你批不批",
-        ]
+        """「你能做什么」—— **从技能注册表渲染**，不在这里另写一份清单。
+
+        原先这里是三行硬编码（记事 / 查 / 改代码），而实际能力早就不止三项：
+        用户拿到的是一份比真实能力**更窄**的清单，且没有任何断言会失败。
+        现在说法只有一处（:data:`freeagent.services.skills.SKILLS`），
+        加一项技能就同时改到这里 —— 说到的与做到的同一个来源。
+        """
+        lines = [f"我能做这 {len(SKILLS.all())} 件事："]
+        lines.extend(f"  {line}" for line in SKILLS.can_do_lines())
         if view.enabled:
-            lines.append(f"    现在授权的是：{'、'.join(view.labels())}")
+            lines.append(f"现在授权给我改代码的是：{'、'.join(view.labels())}")
         else:
-            lines.append("    （还没授权项目，暂时不能改代码）")
+            lines.append("（还没授权项目，暂时不能改代码）")
         lines.append("改代码的说法：「让它改 <项目> “要做的事”」。")
         return ChatReply(ChatReplyKind.ANSWER, "\n".join(lines))
 

@@ -384,6 +384,10 @@ class _Pending:
 MODE_PLAN = "plan"
 MODE_BUILD = "build"
 
+#: 待填简报态回喂上下文时，已说的那半句最多带多少字（V1.283）。
+#: 带全文会把一段草稿整塞进状态行，而这段的作用只是「别从头再问一遍」。
+FOCUS_BRIEF_CHARS = 80
+
 
 #: 通道标识。**不同的通道有不同的送达方式**，所以它是一个维度而不是装饰
 #: （设计文档 11.11）。
@@ -3102,7 +3106,9 @@ class Repl:
         流水为空都返回空串，门面不为读数失败陪葬。
 
         - ``pending`` 是这条线当前待归属的那句（等角色答案的记事原句）；
-          委派待定点 ``_pending_delegate`` 暂不带，结构留位。
+        - ``focus`` 是「现在在等什么」的状态注解（V1.283）：同一句「工作」在等
+          归属答复时是答案、空闲时是一条新事务。**状态先于内容**，不靠模型从
+          流水里倒推；待填简报态顺带把项目名与已说的那半句带上，省得它从头问；
         - ``memory`` 是 global 作用域、按 ``text`` 相关度选出的 core 记忆，
           并汇总上一轮引用事务的归属角色，把角色约定一并召回；空记忆不注入。
         """
@@ -3120,7 +3126,29 @@ class Repl:
             pending=pending,
             consumer="repl",
             principal_alias=principal_alias,
+            focus=self._focus_note(),
         )
+
+    def _focus_note(self) -> str:
+        """把当前焦点说成一句模型能直接用的状态注解；空闲返回空串。
+
+        只复述**已经存在的状态**，不新判语义：BRIEF / ANSWER 的判定仍由
+        :meth:`focus` 那一处（与飞书同一把尺子）。待填简报带上项目名与已说的
+        那半句 —— 模型据此接着往下问，而不是把用户刚说的话当成另一件事。
+        """
+        state = self.focus()
+        if state.focus is Focus.BRIEF:
+            project, brief = self._pending_delegate or (None, "")
+            parts = ["等你补委派简报"]
+            if project:
+                parts.append(f"项目「{project}」")
+            said = (brief or "").strip()
+            if said:
+                parts.append(f"已说到「{said[:FOCUS_BRIEF_CHARS]}」")
+            return "；".join(parts)
+        if state.focus is Focus.ANSWER:
+            return "等你回答上面那条待归属的事"
+        return ""
 
     def _principal_alias(self) -> str:
         """这条消息对面的身份脸；终端 / Web 单用户返回空串。"""

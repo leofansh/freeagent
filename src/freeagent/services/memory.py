@@ -98,6 +98,7 @@ __all__ = [
     "role_scope",
     "scope_label",
     "CORE_BUDGET",
+    "RECALL_BUDGET",
     "DEFAULT_USAGE_DAYS",
     "DEFAULT_REVIEW_DAYS",
     "NEAR_DUPLICATE_THRESHOLD",
@@ -128,6 +129,13 @@ MEMORY_KINDS: frozenset[str] = frozenset({"偏好", "约定", "修正", "目标"
 
 #: core 注入的预算：最多注入多少条。超预算**不静默截断**，见 :meth:`core_block`。
 CORE_BUDGET = 12
+
+#: 按需层（``recall_block``）的预算：**比常驻层更小**（V1.287）。
+#:
+#: 4 这个数是有意的：第二层补的是「常驻窗口挤掉、但其实相关」的那几条，
+#: 不是第二份清单。给到 12 等于把常驻层重来一遍，上下文白白变长；
+#: 给到 1 又几乎总是撞上常驻层已带上的条目、去重后空手而归。
+RECALL_BUDGET = 4
 
 #: 留痕统计的默认窗口（天）。90 天是「一个季度」的量级 —— 短了会把
 #: 「一季度才用一次」的记忆误判成没人要，长了又稀释「最近还用不用」。
@@ -380,6 +388,9 @@ class CoreBlock:
     #: 实际带上的条数。
     selected: int = 0
     degraded_reason: str = ""
+    #: 这一批的条目 id（V1.287）。给「按需层」去重用：常驻层已经带上的，
+    #: 第二层不许再带一遍 —— 同一句话在上下文里出现两次，模型会当成两条事实。
+    ids: tuple[str, ...] = ()
 
 
 def role_scope(role_id: str) -> str:
@@ -885,6 +896,82 @@ class MemoryService:
             leg=leg,
             selected=len(shown),
             degraded_reason=degraded_reason,
+            ids=tuple(e.id for e in shown),
+        )
+
+    def recall_block(
+        self,
+        query: str,
+        *,
+        role_ids: tuple[str, ...] = (),
+        exclude_ids: tuple[str, ...] = (),
+        budget: int = RECALL_BUDGET,
+        consumer: str = "",
+    ) -> CoreBlock:
+        """按需层：**常驻层没带上、但与当前这句相关**的旧记忆（V1.287）。
+
+        ## 为什么要第二层
+
+        常驻层（:meth:`core_block`）的预算是 12 条，按相关度选 —— 题目一多，
+        排在后面的相关条目就被挤出局，而它们**并非不相关**，只是没挤进那个
+        很小的窗口。此前它们只体现在一句「还有 M 条未注入」上：用户知道有，
+        助手却看不见。
+
+        这一层只补这个缺口，且刻意小（:data:`RECALL_BUDGET`）：**层数越多越
+        容易把上下文灌满**，第二层的作用是「想起来了」，不是「全都摆出来」。
+
+        ## 三条硬约束
+
+        1. **必须传查询**：没有查询就没有相关度依据，此时第二层只是把常驻层
+           没带上的近期条目再抄一遍 —— 那不叫想起，叫堆料。所以空查询直接
+           返回空块。
+        2. **排除常驻层已带上的**（``exclude_ids``）：同一句话出现两次，模型会
+           当成两条事实，可能据此推出「他两次都这么说」这种不存在的结论。
+        3. **不补填**：排除后不足预算就是不足，不拿近期条目凑数（与常驻层
+           「不补填」同一条政策）。
+
+        回落的处理与常驻层一致：相关度那条腿不可用就退回近期，并在
+        ``degraded_reason`` 里如实写出来。
+        """
+        q = (query or "").strip()
+        if not q or not index_text(q).strip():
+            # 没有查询 = 没有「想起」的依据。空块，不占预算。
+            return CoreBlock()
+        scopes = [GLOBAL_SCOPE] + [role_scope(r) for r in role_ids]
+        excluded = set(exclude_ids)
+        # 多取 len(excluded) 条，抵消被排除掉的那些；上限仍由 budget 收口。
+        take = int(budget) + len(excluded)
+        shown, leg, degraded_reason = self._select_for_injection(
+            q, tuple(scopes), take
+        )
+        shown = [e for e in shown if e.id not in excluded][: int(budget)]
+        if not shown:
+            return CoreBlock()
+        lines = [f"- [{e.kind}] {e.content}" for e in shown]
+        text = (
+            "另外想起几条之前记下的（较旧、未必还用得上，与当前冲突时以当前为准）：\n"
+            + "\n".join(lines)
+        )
+        # 留痕：它确实被拼进了上下文，算一次注入 —— 不记就是少算。
+        record_retrieval(
+            self._conn,
+            self._clock,
+            event="inject",
+            layer="memory",
+            entry_ids=[e.id for e in shown],
+            query=q,
+            scope=",".join(scopes),
+            legs=leg,
+            consumer=consumer,
+            degraded=bool(degraded_reason),
+            degraded_reason=degraded_reason,
+        )
+        return CoreBlock(
+            text=text,
+            leg=leg,
+            selected=len(shown),
+            degraded_reason=degraded_reason,
+            ids=tuple(e.id for e in shown),
         )
 
     def _select_for_injection(

@@ -5,6 +5,7 @@ CLI 与测试都从这里取依赖，保证两边行为一致。
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -12,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import subject
 from .config import Config, load_config
 from .services.artifacts import ArtifactService
 from .services.approval import ApprovalStore
@@ -60,6 +62,8 @@ from .storage.repos import (
 )
 
 __all__ = ["App", "build_app"]
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -335,6 +339,11 @@ def build_app(
         path.parent.mkdir(parents=True, exist_ok=True)
     else:
         path = resolve_db_path()
+        # 非默认对象是**另一份库**。启动时把这件事说出来：否则「换了个环境变量、
+        # 数据全没了」会被当成丢数据，而它其实是被隔离到了另一个对象名下。
+        name = subject.current()
+        if name != subject.DEFAULT_SUBJECT:
+            log.info("【对象】当前对象 %s（库：%s）", name, path)
     conn = connect(path)
     # **必须 migrate，不能只 init_schema。** 踩过的坑：``init_schema`` 全是
     # ``CREATE TABLE IF NOT EXISTS``，所以它对**已存在**的旧表完全不起作用 ——

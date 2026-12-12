@@ -113,6 +113,19 @@ def _pin_opencode_adapter_to_factory_default():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_subject(monkeypatch: pytest.MonkeyPatch):
+    """默认跑在**默认对象**上（V1.288）。
+
+    ``STEWARD_SUBJECT`` 一旦在开发者机器上被设过，:func:`resolve_db_path`
+    就会把库指到 ``subjects/<id>/`` —— 于是「没设对象时用老路径」这类断言
+    在本机红、在 CI 绿，正是本文件开头写的那类「要等配过才发作」的坑。
+    要测切对象的用例自己 ``monkeypatch.setenv``。
+    """
+    monkeypatch.delenv("STEWARD_SUBJECT", raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_online_search_leg(monkeypatch: pytest.MonkeyPatch):
     """默认把在线检索腿关掉（V1.105 / 3.7.9）。
 

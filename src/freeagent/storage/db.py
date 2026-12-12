@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from .. import subject
 from ..paths import HOME_ENV as DEFAULT_HOME_ENV
 from ..paths import state_dir
 
@@ -1557,10 +1558,15 @@ def resolve_db_path(home: str | Path | None = None) -> Path:
     挂 ``agent.db`` 与建目录。历史上这段自己拼过一遍 ``~/.freeagent``，
     和 ``paths`` 那份漂移过一次，症状是「库在 A 目录、配置在 B 目录」——
     两处各自 strip 尾随空格的道理也在这里一次性解决。
+
+    对象作用域（V1.288）叠加在这一层：默认对象仍是 ``<home>/agent.db``
+    （**老路径不搬家**），只有 ``STEWARD_SUBJECT`` 指向别的对象时才落到
+    ``<home>/subjects/<id>/agent.db``。见 :mod:`freeagent.subject`。
     """
     base = state_dir(home)
-    base.mkdir(parents=True, exist_ok=True)
-    return base / "agent.db"
+    path = subject.db_path(base, subject.current())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

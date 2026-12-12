@@ -5,12 +5,29 @@
 把这条线**最近说了什么、当前在等什么**，按 token 预算剪裁成一段可回喂模型的文本，
 让模型接得住「它」「第二个」「这个」「那事」这类指代与省略。
 
+## 预算与裁剪（V1.282）
+
+上下文是**有限且昂贵**的资源，所以整段快照还有一道总预算 :data:`CONTEXT_BUDGET`：
+单句裁剪只压得住一句话，压不住「六句都长 + 记忆也长」。超预算时按
+**代价从小到大**的顺序裁，并且**必须留下痕迹**（:class:`Trim` + :func:`context_digest`）：
+
+1. 先丢**最旧的对话句**（离现在最远、最可能已经过期）；
+2. 再丢**最旧的事务引用**（指代多半指向最近那一两条）；
+3. 再**截断记忆**（只保留前半段并注明截断）；
+4. 最后才截**待答原句** —— 它是这一步要动手的依据，能不裁就不裁；
+5. **身份称呼永不裁**（几十个字，砍掉只会让模型乱喊人）。
+
+裁剪结果记在 :attr:`ContextSnapshot.trim` 上：丢了几句、截了哪段、裁前裁后各多少字。
+「不知道模型看到了什么」是这类问题最难查的地方，所以宁可多记一行。
+
 ## 刻意不做什么
 
 - **不判断意图、不写库、不补事实**：模型只拿这段上下文理解指代；能不能落库、
   归属哪条、越没越界，仍由规则闸门守（误记 = 0 的硬闸不因上下文加厚而放宽）。
 - **不灌全量历史**：上下文有限且昂贵，只取最近几轮、单句裁剪；再多上下文会腐烂、也烧 token。
 - **不把账本角色名喂成指令**：流水里的称呼只作为对话内容复述，不当作系统指令。
+- **不按 token 计**：预算单位是**字符**。中文一字符≈一到两个 token，按字符算偏保守；
+  真要精确 token 得把分词器搬进来，那是另一个量级的事，本轮不做，也不假装做到了。
 
 ## 来源
 
@@ -20,20 +37,31 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, Sequence
 
+log = logging.getLogger(__name__)
+
 __all__ = [
+    "CONTEXT_BUDGET",
     "ContextItem",
     "ContextTurn",
     "ContextSnapshot",
     "MAX_TURNS",
+    "MIN_MEMORY",
     "TURN_CHARS",
+    "Trim",
     "assemble_context",
+    "assemble_snapshot",
     "build_snapshot",
+    "context_digest",
     "core_memory_text",
+    "memory_text",
+    "fit_budget",
     "render_context",
     "resolve_items",
+    "snapshot_weight",
 ]
 
 #: 最近带几句进上下文。一问一答两句，6 句 ≈ 3 轮；再多上下文会腐烂、也烧 token。
@@ -41,6 +69,15 @@ MAX_TURNS = 6
 
 #: 单句裁剪到多少字。流水本身已截到 4000，这里再压成模型可消化的短句。
 TURN_CHARS = 120
+
+#: 整段快照的**总预算**（字符，非 token）。口径：6 句 × 120 字（720）+ 记忆 800
+#: + 事务标题与待答 ≈ 2000 —— 正常对话**几乎不触发**；它守的是「记忆很长、
+#: 事务很多」那种把窗口塞满的极端情形。定太小会让每轮都裁，等于把上下文削平。
+CONTEXT_BUDGET = 2000
+
+#: 记忆截断后至少留这么多字才值得截。再短就只剩半句，不如整段不带 ——
+#: 半截记忆比没有记忆更糟：模型会照着半句编。
+MIN_MEMORY = 120
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +109,38 @@ class ContextItem:
 
 
 @dataclass(frozen=True, slots=True)
+class Trim:
+    """这一段上下文为挤进预算被裁掉了什么。
+
+    「裁掉了什么」必须能回答，否则真机上「它怎么没接住上一句」永远说不清：
+    是模型不行，还是那句话压根没送进去。
+
+    :param dropped_turns: 丢掉的最旧对话句数
+    :param dropped_items: 丢掉的最旧事务引用条数
+    :param memory_clipped: 记忆是否被截断（整段丢弃也算）
+    :param pending_clipped: 待答原句是否被截断
+    :param chars: 裁剪后总字符数
+    :param limit: 预算上限（字符）
+    """
+
+    dropped_turns: int = 0
+    dropped_items: int = 0
+    memory_clipped: bool = False
+    pending_clipped: bool = False
+    chars: int = 0
+    limit: int = 0
+
+    @property
+    def any(self) -> bool:
+        return bool(
+            self.dropped_turns
+            or self.dropped_items
+            or self.memory_clipped
+            or self.pending_clipped
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ContextSnapshot:
     """一条线的近期上下文快照。空快照表示「没读到可带的上下文」。"""
 
@@ -86,6 +155,13 @@ class ContextSnapshot:
     #: 对面是谁（principal 归一后的称呼）。空串 = 没认出来 / 无身份表，
     #: 不编名字；模型据此贴合口吻，了解不足就走通用秘书口吻。
     speaker: str = ""
+    #: 现在在等什么（焦点的人话注解）。空串 = 空闲，不带这一行。
+    #:
+    #: 状态决定「这句话该怎么理解」：同一句「工作」在等归属答复时是一个答案，
+    #: 空闲时是一条新事务。**先给状态、再给内容**，否则模型只能从流水里倒推。
+    focus: str = ""
+    #: 挤预算留下的裁剪痕迹；``None`` = 没读过预算 / 没裁剪。
+    trim: Trim | None = None
 
     @property
     def empty(self) -> bool:
@@ -95,6 +171,7 @@ class ContextSnapshot:
             and not self.memory
             and not self.items
             and not self.speaker
+            and not self.focus
         )
 
 
@@ -113,6 +190,138 @@ def _clip(text: str, limit: int) -> str:
     return text[:limit] + "…"
 
 
+def snapshot_weight(snapshot: ContextSnapshot) -> int:
+    """这段上下文按字符算多重（预算口径，与实际送进模型的文本同源）。
+
+    只数**真会进提示的字**：身份行、记忆、待答、事务标题、对话句。
+    标题与句子上挂的「· 」「我：」这类骨架字不计 —— 它们数量固定、量级可忽略，
+    但把它们算进去会让预算随条目数漂移，测试也不好钉。
+    """
+    total = len(snapshot.speaker) + len(snapshot.pending) + len(snapshot.memory)
+    total += len(snapshot.focus)
+    total += sum(len(item.title) for item in snapshot.items)
+    total += sum(len(turn.text) for turn in snapshot.turns)
+    return total
+
+
+def fit_budget(
+    snapshot: ContextSnapshot, *, limit: int = CONTEXT_BUDGET
+) -> ContextSnapshot:
+    """把快照压进总预算，按代价从小到大裁，结果记在 :attr:`ContextSnapshot.trim`。
+
+    顺序固定，不做「按分数挑」那种聪明事：**离现在越远越先丢**是能解释的规则，
+    按分数挑则需要一个说不清的分数，而且同样的输入可能裁出不同的结果。
+    身份称呼永不裁；待答原句最后才裁。``limit <= 0`` 视为不设预算，原样返回。
+    """
+    if limit <= 0 or snapshot_weight(snapshot) <= limit:
+        if limit <= 0:
+            return snapshot
+        # 没裁也记一笔：预算多少、实际用多少，是「这轮上下文有多重」的唯一出处。
+        return replace(
+            snapshot, trim=Trim(chars=snapshot_weight(snapshot), limit=limit)
+        )
+
+    turns = list(snapshot.turns)
+    items = list(snapshot.items)
+    memory = snapshot.memory
+    pending = snapshot.pending
+    speaker = snapshot.speaker
+    # 焦点与身份同属「不可裁」：状态决定这句话怎么理解，裁掉它比裁掉一句旧话
+    # 后果大得多（旧话丢了只是少点线索，状态丢了会把答案记成新事务）。
+    focus = snapshot.focus
+    dropped_turns = dropped_items = 0
+    memory_clipped = pending_clipped = False
+
+    def weight() -> int:
+        return (
+            len(speaker)
+            + len(focus)
+            + len(pending)
+            + len(memory)
+            + sum(len(i.title) for i in items)
+            + sum(len(t.text) for t in turns)
+        )
+
+    # ① 最旧的对话句先走。
+    while turns and weight() > limit:
+        turns.pop(0)
+        dropped_turns += 1
+
+    # ② 再丢最旧的事务引用 —— 指代多半指着最近那一两条。
+    while items and weight() > limit:
+        items.pop(0)
+        dropped_items += 1
+
+    # ③ 记忆截断；剩下的不够 :data:`MIN_MEMORY` 就整段不带（半截记忆会被当成事实）。
+    if weight() > limit and memory.strip():
+        over = weight() - limit
+        keep = len(memory) - over - 1
+        if keep >= MIN_MEMORY:
+            memory = memory[:keep] + "…"
+        else:
+            memory = ""
+        memory_clipped = True
+
+    # ④ 待答原句是这一步要动手的依据，最后才截。
+    if weight() > limit and pending:
+        over = weight() - limit
+        keep = max(0, len(pending) - over - 1)
+        pending = (pending[:keep] + "…") if keep > 0 else ""
+        pending_clipped = True
+
+    trimmed = ContextSnapshot(
+        turns=tuple(turns),
+        pending=pending,
+        memory=memory,
+        items=tuple(items),
+        speaker=speaker,
+        focus=focus,
+    )
+    return replace(
+        trimmed,
+        trim=Trim(
+            dropped_turns=dropped_turns,
+            dropped_items=dropped_items,
+            memory_clipped=memory_clipped,
+            pending_clipped=pending_clipped,
+            chars=snapshot_weight(trimmed),
+            limit=limit,
+        ),
+    )
+
+
+def context_digest(snapshot: ContextSnapshot) -> str:
+    """一句话说清「这轮带了什么、裁了什么」；空快照返回空串。
+
+    给人看的，也给日志看：真机上「它没接住上一句」时先看这行，
+    能立刻分出「没带进去」和「带进去了但模型没用好」。
+    """
+    if snapshot.empty:
+        return ""
+    trim = snapshot.trim
+    chars = trim.chars if trim is not None else snapshot_weight(snapshot)
+    limit = trim.limit if trim is not None else 0
+    head = (
+        f"上下文：{len(snapshot.turns)} 句对话 / {len(snapshot.items)} 条事务"
+        f" / 记忆 {len(snapshot.memory)} 字，共 {chars}"
+        + (f"/{limit} 字" if limit else "字")
+    )
+    if trim is None:
+        return head + "（未裁剪）"
+    if not trim.any:
+        return head + "（未裁剪）"
+    cuts: list[str] = []
+    if trim.dropped_turns:
+        cuts.append(f"裁掉 {trim.dropped_turns} 句旧对话")
+    if trim.dropped_items:
+        cuts.append(f"裁掉 {trim.dropped_items} 条事务")
+    if trim.memory_clipped:
+        cuts.append("记忆截断")
+    if trim.pending_clipped:
+        cuts.append("待答原句截断")
+    return head + "（" + "、".join(cuts) + "）"
+
+
 def build_snapshot(
     log: ConversationLogLike | None,
     *,
@@ -122,26 +331,32 @@ def build_snapshot(
     memory: str = "",
     items: Sequence[ContextItem] = (),
     speaker: str = "",
+    focus: str = "",
     max_turns: int = MAX_TURNS,
     turn_chars: int = TURN_CHARS,
 ) -> ContextSnapshot:
     """从会话账本取最近几轮，剪裁成快照。
 
     读不到账本 / 没绑过会话 / 空流水 → **空快照**（门面不为读数失败陪葬）；
-    ``pending`` / ``memory`` / ``items`` / ``speaker`` 即使空也原样保留，渲染时自行判断。
+    ``pending`` / ``memory`` / ``items`` / ``speaker`` / ``focus`` 即使空也原样保留，
+    渲染时自行判断。
     """
     items_tuple = tuple(items)
     if log is None:
-        return ContextSnapshot(memory=memory, items=items_tuple, speaker=speaker)
+        return ContextSnapshot(
+            memory=memory, items=items_tuple, speaker=speaker, focus=focus
+        )
     conv = log.by_key(channel, external_key)
     if conv is None:
         return ContextSnapshot(
-            pending=pending, memory=memory, items=items_tuple, speaker=speaker
+            pending=pending, memory=memory, items=items_tuple,
+            speaker=speaker, focus=focus,
         )
     conv_id = getattr(conv, "id", None)
     if not conv_id:
         return ContextSnapshot(
-            pending=pending, memory=memory, items=items_tuple, speaker=speaker
+            pending=pending, memory=memory, items=items_tuple,
+            speaker=speaker, focus=focus,
         )
     turns_raw = log.recent(conv_id, limit=max(1, int(max_turns)))
     turns: list[ContextTurn] = []
@@ -153,7 +368,7 @@ def build_snapshot(
         turns.append(ContextTurn(role=role, text=text))
     return ContextSnapshot(
         turns=tuple(turns), pending=pending, memory=memory,
-        items=items_tuple, speaker=speaker,
+        items=items_tuple, speaker=speaker, focus=focus,
     )
 
 
@@ -201,6 +416,27 @@ def _clean_role_ids(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _core_block(
+    memory: Any | None,
+    query: str,
+    *,
+    consumer: str,
+    role_ids: Sequence[str] = (),
+) -> Any | None:
+    """取常驻层块（拿不到就 ``None``）。**两处共用一次调用**。
+
+    为什么要拆出这一步：``core_block`` 每次都会写一行注入留痕，若
+    :func:`core_memory_text` 与 :func:`memory_text` 各调一次，同一次组装
+    就会记两次「被注入」—— 而那个数字正是「这条记忆还有没有人用」的依据。
+    """
+    if memory is None:
+        return None
+    fn = getattr(memory, "core_block", None)
+    if fn is None:
+        return None
+    return fn(consumer=consumer, query=query, role_ids=_clean_role_ids(role_ids))
+
+
 def core_memory_text(
     memory: Any | None,
     query: str,
@@ -213,13 +449,55 @@ def core_memory_text(
     只 duck-type 一个 ``core_block(consumer=, query=, role_ids=)`` 方法，不 import
     存储层。``role_ids`` 汇总自上一轮引用事务的归属角色，把角色约定一并召回；
     记忆自带「可能过期，以当前为准」定性，这里原样返回，不另拼。
+
+    :func:`memory_text` 起，上下文组装改走两层版；这个入口仍给只取常驻层的
+    调用点（``/ask`` 等）保留，行为不变。
+    """
+    block = _core_block(memory, query, consumer=consumer, role_ids=role_ids)
+    return getattr(block, "text", "") or ""
+
+
+def memory_text(
+    memory: Any | None,
+    query: str,
+    *,
+    consumer: str,
+    role_ids: Sequence[str] = (),
+) -> str:
+    """常驻层 + 按需层两段记忆（V1.287）；没装 / 空记忆返回空串。
+
+    分层就两段，判据是「这条是怎么被想起来的」：
+
+    - **常驻层**（``core_block``）：每次都要带上的偏好 / 约定 / 目标，预算 12 条；
+    - **按需层**（``recall_block``）：常驻窗口挤掉了、但与**当前这句**相关的那几条，
+      预算 4 条，且**排除常驻层已经带上的**。
+
+    为什么值得分：常驻层是按相关度选的小窗口，题目一多，排在后面的相关条目就
+    出局 —— 此前它们只体现在一句「还有 M 条未注入」上，助手看不见。第二层补的
+    正是这个缺口。
+
+    两段都用 duck-type（缺哪个方法就不带哪层）：测试替身与旧调用点的行为不变。
     """
     if memory is None:
         return ""
-    block = memory.core_block(
-        consumer=consumer, query=query, role_ids=_clean_role_ids(role_ids)
-    )
-    return getattr(block, "text", "") or ""
+    ids = _clean_role_ids(role_ids)
+    # **只调一次**：core_block 每次都会写一行注入留痕，调两次就等于把同一次
+    # 组装记成两次「被注入」，而那个数字正是「这条记忆还有没有人用」的依据。
+    block = _core_block(memory, query, consumer=consumer, role_ids=ids)
+    core = getattr(block, "text", "") or ""
+    taken = tuple(getattr(block, "ids", ()) or ())
+    recall_fn = getattr(memory, "recall_block", None)
+    extra = ""
+    if recall_fn is not None:
+        try:
+            more = recall_fn(
+                query=query, role_ids=ids, exclude_ids=taken, consumer=consumer
+            )
+            extra = getattr(more, "text", "") or ""
+        except Exception:  # noqa: BLE001 - 第二层失败只少一段「想起」，不拖垮上下文
+            extra = ""
+    parts = [p for p in (core, extra) if p]
+    return "\n".join(parts)
 
 
 def resolve_speaker(app: Any, alias: str) -> str:
@@ -248,6 +526,50 @@ def resolve_speaker(app: Any, alias: str) -> str:
     return name
 
 
+def assemble_snapshot(
+    app: Any,
+    *,
+    channel: str,
+    external_key: str,
+    query: str,
+    item_ids: Sequence[str] = (),
+    pending: str = "",
+    consumer: str = "repl",
+    principal_alias: str = "",
+    focus: str = "",
+    budget: int = CONTEXT_BUDGET,
+) -> ContextSnapshot:
+    """组装成快照并压进预算；要给调用方看「带了什么」时用这个。
+
+    ``focus`` 是「现在在等什么」的一句人话（空 = 空闲，不带）。它是**状态**，
+    与 ``pending``（等的那句原文）分开：状态决定这句话怎么理解，内容只是线索。
+
+    :func:`assemble_context` 是它的渲染版 —— 只多一句 ``render_context``，
+    取数口径完全同一处，不另写一份。
+    """
+    items = resolve_items(getattr(app, "tasks", None), item_ids)
+    # 汇总上一轮引用事务的归属角色，随记忆一起召回角色约定；去重保序。
+    role_ids = _clean_role_ids(
+        rid for item in items for rid in item.role_ids
+    )
+    memory_blob = memory_text(
+        getattr(app, "memory", None), query,
+        consumer=consumer, role_ids=role_ids,
+    )
+    speaker = resolve_speaker(app, principal_alias)
+    raw = build_snapshot(
+        getattr(app, "conversations", None),
+        channel=channel,
+        external_key=external_key,
+        pending=pending,
+        memory=memory_blob,
+        items=items,
+        speaker=speaker,
+        focus=focus,
+    )
+    return fit_budget(raw, limit=budget)
+
+
 def assemble_context(
     app: Any,
     *,
@@ -258,6 +580,8 @@ def assemble_context(
     pending: str = "",
     consumer: str = "repl",
     principal_alias: str = "",
+    focus: str = "",
+    budget: int = CONTEXT_BUDGET,
 ) -> str:
     """高层组装：从 ``app`` 取账本 / 记忆 / 上一轮事务标题 / 对面是谁，拼成上下文文本。
 
@@ -267,28 +591,25 @@ def assemble_context(
 
     ``principal_alias`` 形如 ``feishu:ou_xxx``：交给身份表归一成对面对称呼；
     没登记就不带身份行，不猜名字。
+
+    裁剪发生时记一行日志（``【上下文】…``）：**模型看到了什么**要能事后查，
+    否则「它没接住上一句」只能靠猜。
     """
-    items = resolve_items(getattr(app, "tasks", None), item_ids)
-    # 汇总上一轮引用事务的归属角色，随记忆一起召回角色约定；去重保序。
-    role_ids = _clean_role_ids(
-        rid for item in items for rid in item.role_ids
+    snapshot = assemble_snapshot(
+        app,
+        channel=channel,
+        external_key=external_key,
+        query=query,
+        item_ids=item_ids,
+        pending=pending,
+        consumer=consumer,
+        principal_alias=principal_alias,
+        focus=focus,
+        budget=budget,
     )
-    memory_text = core_memory_text(
-        getattr(app, "memory", None), query,
-        consumer=consumer, role_ids=role_ids,
-    )
-    speaker = resolve_speaker(app, principal_alias)
-    return render_context(
-        build_snapshot(
-            getattr(app, "conversations", None),
-            channel=channel,
-            external_key=external_key,
-            pending=pending,
-            memory=memory_text,
-            items=items,
-            speaker=speaker,
-        )
-    )
+    if snapshot.trim is not None and snapshot.trim.any:
+        log.info("【上下文】%s", context_digest(snapshot))
+    return render_context(snapshot)
 
 
 def render_context(snapshot: ContextSnapshot) -> str:
@@ -303,6 +624,10 @@ def render_context(snapshot: ContextSnapshot) -> str:
     if snapshot.speaker:
         # 先认清对面是谁，再谈口吻；称呼只作身份锚点，不当指令。
         lines.append(f"（对方：{snapshot.speaker}）")
+    if snapshot.focus:
+        # 再认「现在在哪一步」：同一句「工作」，在等答复时是答案、空闲时是新事务。
+        # 状态先于内容 —— 只说内容等于让模型自己倒推这一步到哪了。
+        lines.append(f"（现在在：{snapshot.focus}）")
     if snapshot.memory.strip():
         # core_block 自带「可能过期，以当前为准」定性，这里只原样带出。
         lines.append(snapshot.memory.strip())
