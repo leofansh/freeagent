@@ -109,6 +109,10 @@ _SESSION_DELETE_TRIM = "，。！？!?.,~～、 　\t\r\n"
 
 log = logging.getLogger(__name__)
 
+#: ``/memory stats`` 每组清单最多打印几条（V1.297）。超出只报数、给去处。
+#: 10 的取法是一屏能读完的量：诊断屏让人滑三屏，等价于什么都不给。
+STATS_LIST_CAP = 10
+
 _USAGE: dict[str, str] = {
     "/session": "/session    最近 8 条会话（新→旧，标出「现在」这条）\n"
     "           /session list all  连已归档的一起看（归档行带收起来的时间）\n"
@@ -4330,18 +4334,26 @@ class Repl:
             # 「读不到」与「没有」必须能区分 —— 否则 0 次会被当成真相。
             self._say(f"（{report.degraded_reason}，下面的计数不可信）")
         used, stale = report.used, report.stale
+        # 清单有上限（V1.297）：记忆上百条时，一屏到底的输出没人读得完，
+        # 而「读不完」的结果就是把整段滑过去 —— 连上面那行摘要一起被滑掉。
+        # 只裁**显示**，不裁数据：超出的报数并给出处。
         if used:
             self._say(f"用过的（{len(used)} 条）：")
-            for row in used:
+            for row in used[:STATS_LIST_CAP]:
                 self._say(
                     f"  [{row.entry.kind}·{self._memory_scope_name(row.entry.scope)}]"
                     f" {row.entry.content} —— 检索 {row.retrievals} ·"
                     f" 注入 {row.injections} · 最近"
                     f" {row.last_event_at.strftime('%m-%d') if row.last_event_at else '—'}"
                 )
+            if len(used) > STATS_LIST_CAP:
+                self._say(
+                    f"  …还有 {len(used) - STATS_LIST_CAP} 条用过的，按使用次数排在后面"
+                    "（/memory list 看全部）"
+                )
         if stale:
             self._say(f"近 {report.days} 天没用过的（{len(stale)} 条）：")
-            for row in stale:
+            for row in stale[:STATS_LIST_CAP]:
                 when = (
                     f"上次 {row.last_event_at.strftime('%m-%d')}"
                     if row.last_event_at else "从未被检索或注入"
@@ -4349,6 +4361,11 @@ class Repl:
                 self._say(
                     f"  [{row.entry.kind}·{self._memory_scope_name(row.entry.scope)}]"
                     f" {row.entry.content} —— {when}"
+                )
+            if len(stale) > STATS_LIST_CAP:
+                self._say(
+                    f"  …还有 {len(stale) - STATS_LIST_CAP} 条同样久没用过"
+                    "（/memory list 看全部）"
                 )
         if not used:
             self._say(
