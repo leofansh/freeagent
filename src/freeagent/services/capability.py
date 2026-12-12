@@ -444,7 +444,7 @@ class CapabilityRouter:
             )
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"好，用 {view.executors[0] if view.executors else '执行器'} 改。\n"
+            f"好，交给引擎做：用 {view.executors[0] if view.executors else '执行器'} 改。\n"
             f"授权里的项目：{'、'.join(view.labels())}\n"
             "你要改的是哪个项目、要改成什么样？（一整行说一句就行）",
             suggestions=view.labels(),
