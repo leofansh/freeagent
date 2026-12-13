@@ -33,6 +33,7 @@ from enum import Enum
 
 from ..domain import (
     ArtifactStatus,
+    FreeAgentError,
     ScoredTask,
     Task,
     TaskKind,
@@ -42,7 +43,15 @@ from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
 from ..services.capture import capture_task
-from ..services.intent import DEFER_REPLY, GREETING_REPLY, is_deferred, is_greeting
+from ..services.intent import (
+    DEFER_REPLY,
+    GREETING_REPLY,
+    UNDO_AMBIGUOUS_REPLY,
+    UNDO_EMPTY_REPLY,
+    is_deferred,
+    is_greeting,
+    is_undo,
+)
 
 if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注里
     from .capability import CapabilityRouter, CapabilityView
@@ -440,6 +449,15 @@ class ChatService:
             return ChatReply(
                 ChatReplyKind.ANSWER, DEFER_REPLY, suggestions=CAN_DO
             )
+        # 撤刚刚记下的那一条（V1.317，与 Repl 同一条闸、同一句回话）。
+        #
+        # 服务本身不存状态，所以「刚刚那一条」只能来自**客户端回传的**
+        # ``context_ids``：上一轮答复里的事务 id。规矩只有一条 ——
+        # 恰好一条时才撤；好几条时**不猜**（猜错等于删掉一条用户没在
+        # 说的东西，而删除不可撤销）。
+        if is_undo(stripped):
+            return self._undo_last_capture(context_ids)
+
         if self._is_help_request(stripped):
             return ChatReply(ChatReplyKind.HELP, self._help_text(), suggestions=CAN_DO)
 
@@ -497,6 +515,26 @@ class ChatService:
         if not is_confidently_recordable(stripped):
             return self._clarify(stripped)
         return self._record(stripped)
+
+    def _undo_last_capture(self, context_ids: Sequence[str]) -> ChatReply:
+        """撤掉上一轮答复里的**那一条**（V1.317）。撤不到就说为什么。"""
+        ids = [str(i) for i in context_ids if str(i)]
+        if not ids:
+            return ChatReply(ChatReplyKind.ANSWER, UNDO_EMPTY_REPLY, suggestions=CAN_DO)
+        if len(ids) > 1:
+            return ChatReply(
+                ChatReplyKind.CLARIFY, UNDO_AMBIGUOUS_REPLY, suggestions=CAN_DO
+            )
+        task_id = ids[0]
+        try:
+            gone = self._tasks.delete_task(task_id)
+        except FreeAgentError as exc:
+            return ChatReply(ChatReplyKind.CANNOT, f"这条现在撤不掉：{exc}")
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"撤掉了：{gone.title}\n（刚才记的那条已经删了；要重新记，把原话再说一遍就行。）",
+            suggestions=CAN_DO,
+        )
 
     def _clarify(self, text: str) -> ChatReply:
         """没把握时不猜，给选项。**这是 A+B 方案的 B**（文字版）。
