@@ -1743,6 +1743,9 @@ class Repl:
         hint = self._stale_memory_hint()
         if hint:
             self._say(hint)
+        standing_hint = self._standing_hint()
+        if standing_hint:
+            self._say(standing_hint)
 
     def _stale_memory_hint(self) -> str:
         """今天视图末尾那一行「有 N 条记忆好久没确认」，没有就空串（V1.296）。
@@ -1775,6 +1778,43 @@ class Repl:
             f"记忆：{count} 处待整理（{report.days} 天没动静 / 内容相近 / 只差一处）"
             " —— 看一眼：/memory review"
         )
+
+    def _standing_hint(self) -> str:
+        """今天视图末尾那一行常设指令（V1.311），没有就空串。
+
+        V1.310 之后「上次交了什么」查得到了，但**没人会想起来去查** ——
+        和记忆整理那个坑同一个形状（V1.296）。所以挂到每天都看的那块屏上。
+
+        三条边界：**只读**（判断该不该交，不落账、不代跑 —— 跑不跑是
+        ``/standing run`` 或宿主 ``run-due`` 的事）、**只说一句**（十几条
+        常设指令也只报数，不铺列表）、**坏了自己吞**（今天视图不为一格陪葬）。
+        """
+        svc = getattr(self.app, "standing", None)
+        if svc is None:
+            return ""
+        try:
+            orders = svc.active()
+            if not orders:
+                return ""
+            due = [o for o in orders if svc.is_due(o)]
+            if due:
+                names = "、".join(o.title for o in due[:2])
+                more = f" 等 {len(due)} 条" if len(due) > 2 else ""
+                return (
+                    f"常设指令：这一期该交账的有 {len(due)} 条（{names}{more}）"
+                    " —— /standing run <序号>；上次交了什么：/standing show <序号>"
+                )
+            unread = svc.unread()
+            if unread:
+                names = "、".join(o.title for o in unread[:2])
+                return (
+                    f"常设指令：{len(unread)} 条交过账后没人打开（{names}）"
+                    " —— 回看：/standing show <序号>，不看就撤"
+                )
+            return ""
+        except Exception as exc:  # noqa: BLE001 - 视图不为这一格陪葬
+            log.info("【今天】常设指令该不该交判断不了：%s", exc)
+            return "常设指令：判断不了这一期该不该交（读不出来），/standing list 可手动看"
 
     def _cmd_weigh(self, args: list[str]) -> None:
         """代价对照（设计文档 7.5 / 20.1.14）。

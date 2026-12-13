@@ -564,3 +564,46 @@ class TestReportKept:
         run_due(app, out=lambda _line: None)
         repl.handle("/standing show 1")
         assert app.standing.unread() == []
+
+
+class TestTodayHint:
+    """今天视图那一行（V1.311）：该交账的、没人看的，都得在每天看的屏上露面。"""
+
+    def test_no_orders_no_line(self, env) -> None:
+        _app, repl, buf, _, _role = env
+        repl.handle("/today")
+        assert "常设指令" not in buf.getvalue()
+
+    def test_due_order_is_announced(self, env) -> None:
+        _app, repl, buf, _, _role = env
+        repl.handle("/standing add 客户承诺周报 ; 我欠谁 ; weekly:mon")
+        buf.truncate(0), buf.seek(0)
+        repl.handle("/today")
+        out = buf.getvalue()
+        assert "这一期该交账的有 1 条（客户承诺周报）" in out
+
+    def test_after_a_handout_it_goes_quiet(self, env) -> None:
+        app, repl, buf, _, _role = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        app.standing.mark_viewed()
+        buf.truncate(0), buf.seek(0)
+        repl.handle("/today")
+        assert "常设指令" not in buf.getvalue()
+
+    def test_unread_order_is_announced(self, env) -> None:
+        app, repl, buf, _, _role = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        buf.truncate(0), buf.seek(0)
+        repl.handle("/today")
+        out = buf.getvalue()
+        assert "交过账后没人打开" in out
+        assert "/standing show" in out
+
+    def test_today_does_not_run_anything(self, env) -> None:
+        app, repl, _, _, _role = env
+        order = _add(app)
+        repl.handle("/today")
+        fresh = app.standing.get(order.id)
+        assert fresh.last_period == ""  # 只看不跑：交账是 run / run-due 的事
