@@ -454,6 +454,9 @@ class StandingOrder:
     last_run_at: datetime | None = None
     #: 上次交的是哪个周期（如 ``2026-W50`` / ``2026-12`` / ``2026-12-13``）。
     last_period: str = ""
+    #: 上次**有人打开看**的时刻（V1.309）。只记「打开过列表」，不记
+    #: 「看了哪一条」—— 后者记不到，假装记到比不记更坏。
+    last_viewed_at: datetime | None = None
     revoked_at: datetime | None = None
 
     @property

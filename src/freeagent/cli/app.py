@@ -2273,6 +2273,7 @@ class Repl:
                 self._say(f"     口径：{order.question}")
                 if order.quiet_when:
                     self._say(f"     静默：{order.quiet_when}")
+            svc.mark_viewed()  # 「我打开了列表」是这一版唯一能诚实记下的读信号
             revoked = [o for o in orders if not o.is_active]
             if revoked:
                 self._say("")
@@ -2330,6 +2331,7 @@ class Repl:
             self._say("")
             for line in report.lines:
                 self._say(line)
+            svc.mark_viewed()  # 产出打到屏上，就是看过了
             return
 
         if sub in ("revoke", "rm", "off"):
@@ -2418,6 +2420,22 @@ class Repl:
         # 趋势（V1.303）：一天一行的数字，只画两样 —— 漏没漏事、账乱不乱。
         for line in self._scorecard().trend():
             self._say(line)
+        # 常设指令那一路（V1.309）：只问「交出去的东西有没有人看」。
+        # 不并进三条验收 —— 它既不是「漏事」也不是「误事」，是「该撤了」。
+        standing = getattr(self.app, "standing", None)
+        if standing is not None:
+            orders = standing.active()
+            unread = standing.unread()
+            if orders:
+                if unread:
+                    names = "、".join(o.title for o in unread[:3])
+                    self._say(
+                        f"常设指令：{len(orders)} 条在役，其中 {len(unread)} 条"
+                        f"交过账后再没人打开（{names}）—— 没人看的产出该撤，"
+                        f"或改口径。"
+                    )
+                else:
+                    self._say(f"常设指令：{len(orders)} 条在役，交过的都打开看过。")
         self._say(
             "数只看当下，不累计：误记率靠回归测试钉住，不在运行时算。"
         )

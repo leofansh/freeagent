@@ -190,6 +190,6 @@ class TestMigration:
         # v46（V1.303）：scorecard_days 秘书自评日快照（一天一行）。
         # v47-v49（V1.304）：scorecard_days 加 closed_7d / late_closed_7d /
         # dropped_7d 三列，一版一列（ADD COLUMN 没有 IF NOT EXISTS）。
-        # v51（V1.307）：standing_orders 常设指令（定期交什么，不是定时任务）。
-        assert SCHEMA_VERSION == 51
+        # v52（V1.309）：standing_orders 加 last_viewed_at（交出去有没有人看）。
+        assert SCHEMA_VERSION == 52
 

@@ -2306,8 +2306,9 @@ class StandingOrderRepo(_RepoBase):
         with self._tx():
             self._conn.execute(
                 "INSERT INTO standing_orders (id, title, question, cadence,"
-                " quiet_when, created_at, last_run_at, last_period, revoked_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " quiet_when, created_at, last_run_at, last_period,"
+                " last_viewed_at, revoked_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
                 (
                     order.id,
                     order.title,
@@ -2350,6 +2351,16 @@ class StandingOrderRepo(_RepoBase):
                 (ts.isoformat(), period, order_id),
             )
 
+    def mark_viewed(self, ts: datetime) -> None:
+        """记「有人打开看了」（V1.309）。**整批一起记** —— 打开的是列表，
+        不是某一条；按条记会把「我点开了列表」当成「我读了三份报表」。"""
+        with self._tx():
+            self._conn.execute(
+                "UPDATE standing_orders SET last_viewed_at = ?"
+                " WHERE revoked_at IS NULL",
+                (ts.isoformat(),),
+            )
+
     def revoke(self, order_id: str, ts: datetime) -> None:
         with self._tx():
             self._conn.execute(
@@ -2370,5 +2381,8 @@ class StandingOrderRepo(_RepoBase):
             quiet_when=row["quiet_when"] or "",
             last_run_at=None if run_at is None else _dt_in(run_at),
             last_period=row["last_period"] or "",
+            last_viewed_at=None
+            if row["last_viewed_at"] is None
+            else _dt_in(row["last_viewed_at"]),
             revoked_at=None if revoked is None else _dt_in(revoked),
         )

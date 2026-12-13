@@ -131,7 +131,7 @@ __all__ = [
 #:      「判错」：字段被改不等于我判错了（需求会变、人会改口），屏上只敢说
 #:      「你改过我 N 次」。append-only，old_value 存全文 —— 只存 diff 没法
 #:      回答「当初记的是什么」。
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -951,6 +951,13 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         "last_run_at TEXT, "
         "last_period TEXT NOT NULL DEFAULT '', "
         "revoked_at TEXT)",
+    ),
+    (
+        "51 → 52：standing_orders 加 last_viewed_at（有没有人看，V1.309）",
+        # 「读没读」是定期产出唯一诚实的评分：交出去没人看，就该收掉。
+        # 这里只记「打开过列表的那一分钟」，不记「看了哪一条」—— 记不到，
+        # 却很容易假装记到了。可空：老行没有这一格，按「还没看过」处理。
+        "ALTER TABLE standing_orders ADD COLUMN last_viewed_at TEXT",
     ),
 )
 

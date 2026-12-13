@@ -447,3 +447,57 @@ class TestRunDue:
         from freeagent.cli.app import main
 
         assert main(["run-due", "--db", str(tmp_path / "agent.db")]) == 0
+
+
+class TestViewed:
+    """读信号（V1.309）：只问「交出去有没有人看」，不假装知道看了哪一条。"""
+
+    def test_never_viewed_after_a_handout_counts_as_unread(self, env) -> None:
+        app, *_ = env
+        order = _add(app)
+        run_due(app, out=lambda _line: None)  # 宿主交账，机器不算「人看过」
+        assert [o.id for o in app.standing.unread()] == [order.id]
+        assert app.standing.get(order.id).last_viewed_at is None
+
+    def test_listing_counts_as_viewed(self, env) -> None:
+        app, repl, _, _, _role = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        repl.handle("/standing list")
+        assert app.standing.unread() == []
+
+    def test_viewing_then_a_new_handout_is_unread_again(self, env) -> None:
+        app, _, _, clock, _ = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        app.standing.mark_viewed()
+        clock.advance(days=7)
+        run_due(app, out=lambda _line: None)
+        assert len(app.standing.unread()) == 1
+
+    def test_not_yet_handed_out_is_not_unread(self, env) -> None:
+        app, *_ = env
+        _add(app)  # 还没交过账，谈不上「没人看」
+        assert app.standing.unread() == []
+
+    def test_revoked_is_not_counted(self, env) -> None:
+        app, *_ = env
+        order = _add(app)
+        run_due(app, out=lambda _line: None)
+        app.standing.revoke(order.id)
+        assert app.standing.unread() == []
+
+    def test_scorecard_line_when_unread(self, env) -> None:
+        app, repl, buf, _, _role = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        repl.handle("/scorecard")
+        assert "交过账后再没人打开" in buf.getvalue()
+
+    def test_scorecard_says_clean_when_all_viewed(self, env) -> None:
+        app, repl, buf, _, _role = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        app.standing.mark_viewed()
+        repl.handle("/scorecard")
+        assert "交过的都打开看过" in buf.getvalue()

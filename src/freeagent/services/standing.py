@@ -239,6 +239,28 @@ class StandingService:
             raise NotFoundError("常设指令", order_id)
         return order
 
+    def mark_viewed(self) -> None:
+        """记「有人打开看了」。由 ``/standing list`` 与 ``/standing run`` 调 ——
+        看过产出才算看过；宿主 ``run-due`` **不算**（机器自己跑出来的账，
+        不能替人记「我读了」）。"""
+        self._repo.mark_viewed(self._clock.now())
+
+    def unread(self) -> list[StandingOrder]:
+        """交过账、但交账之后没人再打开过的指令（V1.309）。
+
+        只回答一个问题：**交出去的东西有没有人看**。不按条追问「看了几条」
+        —— 那记不到，记不到就别假装。也**不算「连续几期」**：三期的门槛
+        是拍的，拍出来的数会变成一个 KPI，而这个数只该用来提醒「该撤了」。
+        """
+        out: list[StandingOrder] = []
+        for order in self._repo.active():
+            if order.last_run_at is None:
+                continue  # 还没交过账，谈不上没人看
+            seen = order.last_viewed_at
+            if seen is None or seen < order.last_run_at:
+                out.append(order)
+        return out
+
     def is_due(self, order: StandingOrder, now: datetime | None = None) -> bool:
         """这一周期该不该交。**只回答「该不该」，不写库**。
 

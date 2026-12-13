@@ -154,8 +154,8 @@ class TestMigration:
         # v46（V1.303）：scorecard_days（秘书自评日快照，一天一行、只存数字）。
         # v47-v49（V1.304）：scorecard_days 加 closed_7d / late_closed_7d /
         # dropped_7d（闭环率的滚动件数），一版一列。
-        # v51（V1.307）：standing_orders 常设指令（周期 + 幂等键 + 撤销留痕）。
-        assert SCHEMA_VERSION == 51
+        # v52（V1.309）：standing_orders 加 last_viewed_at（读信号只记列表打开）。
+        assert SCHEMA_VERSION == 52
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}
