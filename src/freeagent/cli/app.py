@@ -41,7 +41,13 @@ from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
 from ..services.focus import Focus, FocusState, focus_of
-from ..services.intent import DEFER_REPLY, UNDO_EMPTY_REPLY, is_deferred, is_undo
+from ..services.intent import (
+    DEFER_REPLY,
+    UNDO_EMPTY_REPLY,
+    is_deferred,
+    is_undo,
+    pleasantry_reply,
+)
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
     DEFAULT_USAGE_DAYS,
@@ -1192,6 +1198,14 @@ class Repl:
 
     # -- 追问状态 ----------------------------------------------------------- #
     def _natural(self, text: str) -> bool:
+        # 纯致谢 / 纯应答（「谢谢」「好的」「收到」）先接住（V1.321）：
+        # 它们没有可记的内容，进分类只会换来一句「放到哪个脉络」。
+        # 放在能力路由**之前** —— 润滑剂不该先问模型「你想干啥」。
+        pleasantry = pleasantry_reply(text)
+        if pleasantry is not None:
+            self._say(pleasantry)
+            return True
+
         # 能力类与招呼先走 ChatService 同一道模型路由（与 Web / 飞书对齐）：
         # 接住就回，措辞由模型组织；接不住再进下面的意图分流。不在此用规则
         # 词表写死招呼话术 —— 那是退回规则应答的老路。

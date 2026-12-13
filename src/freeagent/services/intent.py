@@ -26,6 +26,9 @@ __all__ = [
     "is_undo",
     "UNDO_EMPTY_REPLY",
     "UNDO_AMBIGUOUS_REPLY",
+    "pleasantry_reply",
+    "THANKS_REPLY",
+    "ACK_REPLY",
 ]
 
 #: 纯招呼的兜底回话。能力路由接模型措辞时可优先用模型意见，给不出就回这句模板。
@@ -82,6 +85,62 @@ def is_greeting(text: str) -> bool:
         return True
     cjk = stripped.strip(GREETING_TRIM)
     return cjk in _GREETING_CJK
+
+
+#: 纯致谢的回话。**一句就够** —— 对一句「谢谢」回一段能力清单，
+#: 像自助机而不像秘书（得体，2.7）。
+THANKS_REPLY = "不客气。"
+
+#: 纯应答（好的 / 收到 / 明白）的回话。同样一句：
+#: 老板点了个头，秘书点头回去就行，不追着确认「你要不要我记下来」。
+ACK_REPLY = "好。"
+
+#: 纯致谢封闭集。**整句比对**，夹带正事一律不算（「谢谢，另外明天提醒我交表」
+#: 去掉标点后还剩一大截，不在集合里 → 放行到理解层）。
+_THANKS = frozenset({
+    "谢谢", "谢谢你", "谢谢您", "多谢", "谢了", "谢啦", "感谢", "感谢你",
+    "辛苦", "辛苦了", "辛苦啦", "辛苦你了", "thx", "thanks", "thank you", "tks", "ty",
+})
+
+#: 纯应答封闭集（点头 / 收到 / 认可）。这些句子**没有任何一件事**可记，
+#: 而此前它们会被当成「要记的话」去追问「放到哪个脉络」—— 对着「好的」
+#: 追问归属，是最不像秘书的一种失败。
+_ACKS = frozenset({
+    "好", "好的", "好嘞", "好哒", "行的", "行", "可以", "没问题", "没事",
+    "收到", "收到了", "明白", "明白了", "知道了", "了解", "了解啦",
+    "嗯", "嗯嗯", "恩", "恩恩", "哦", "噢", "ok", "okay", "嗯好",
+    "不客气", "哈哈", "哈哈哈", "嘿嘿", "呵呵", "👌", "🙏",
+})
+
+#: 允许剥掉的尾部语气词与标点。**不剥「哈」** —— 剥了会把「哈哈」剥成空串。
+_PLEASANTRY_TRIM = " 　，。！？!?~～、,.…啦了啊呀呢哦吧嘛"
+
+#: 超过这个长度不再当润滑剂：一句话长到十几个字，多半夹带了正事。
+_PLEASANTRY_MAX = 12
+
+
+def pleasantry_reply(text: str) -> str | None:
+    """整句只是致谢 / 应答时给一句回话，否则 ``None``（V1.321）。
+
+    为什么单独立一道闸，而不是交给理解层：这两类句子**没有任何可记的内容**，
+    交给分类器只会得到两种坏结果 —— 建一条垃圾事务，或者（更常见的）
+    追问「放到哪个脉络」。对着「好的」追问归属，比记错更不像秘书。
+
+    判定是**整句封闭比对**（剥掉语气词与标点后必须仍在集合里），
+    与 :func:`is_greeting` 同一条纪律：**夹带正事一律放行**。
+    多认一句就多一类「静默吞掉真任务」的坑；少认一句只是多走一次正常理解。
+    """
+    if not text or not text.strip():
+        return None
+    raw = text.strip()
+    if len(raw) > _PLEASANTRY_MAX:
+        return None
+    core = raw.casefold().strip(_PLEASANTRY_TRIM)
+    if core in _THANKS:
+        return THANKS_REPLY
+    if core in _ACKS:
+        return ACK_REPLY
+    return None
 
 
 #: 暂缓表态句允许剥掉的前导指代 / 人称（「这个再说吧」「我先想想」）。

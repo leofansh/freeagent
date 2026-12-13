@@ -51,6 +51,7 @@ from ..services.intent import (
     is_deferred,
     is_greeting,
     is_undo,
+    pleasantry_reply,
 )
 
 if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注里
@@ -444,6 +445,11 @@ class ChatService:
             return ChatReply(
                 ChatReplyKind.ANSWER, GREETING_REPLY, suggestions=CAN_DO
             )
+        # 纯致谢 / 纯应答（「谢谢」「好的」「收到」）同样不进分类 / 落库（V1.321）。
+        # 回一句就够，且**不给建议清单** —— 对「谢谢」推一串功能，像自助机。
+        pleasantry = pleasantry_reply(stripped)
+        if pleasantry is not None:
+            return ChatReply(ChatReplyKind.ANSWER, pleasantry)
         # 纯暂缓表态同样不进分类 / 落库：先接住态度，回执与 Repl 主线同一道闸。
         if is_deferred(stripped):
             return ChatReply(
