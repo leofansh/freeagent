@@ -190,5 +190,6 @@ class TestMigration:
         # v46（V1.303）：scorecard_days 秘书自评日快照（一天一行）。
         # v47-v49（V1.304）：scorecard_days 加 closed_7d / late_closed_7d /
         # dropped_7d 三列，一版一列（ADD COLUMN 没有 IF NOT EXISTS）。
-        assert SCHEMA_VERSION == 49
+        # v50（V1.305）：corrections「被改动」台账（append-only，old_value 存全文）。
+        assert SCHEMA_VERSION == 50
 

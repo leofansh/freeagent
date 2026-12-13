@@ -26,6 +26,7 @@ from datetime import timedelta
 from typing import Any
 
 from ..domain import TaskState
+from .memory import CORRECTION_DAYS
 
 __all__ = ["CLOSURE_DAYS", "Scorecard", "ScorecardService"]
 
@@ -56,6 +57,12 @@ class Scorecard:
     closed_recent: int | None = 0
     late_closed_recent: int | None = 0
     dropped_recent: int | None = 0
+    #: 近 ``CORRECTION_DAYS`` 天**人动手改过我记的东西**几次（V1.305）。
+    #: ``edited`` = 正文被改（计入改动率）；``deleted`` = 被删掉（**单列**，
+    #: 因为删里一半是收拾）。措辞刻意是「你改过我」而不是「我判错」——
+    #: 字段被改不等于我判错（需求会变、人会改口），系统只报它知道的。
+    edited_recent: int | None = 0
+    deleted_recent: int | None = 0
     gaps: tuple[str, ...] = ()
 
     @property
@@ -123,7 +130,32 @@ class Scorecard:
             "待归属" + ("读不出来" if self.captured is None
                         else f"{self.captured} 条"),
         ]
-        return "不误事：" + "，".join(parts)
+        return "不误事：" + "，".join(parts) + self._corrections()
+
+    def _corrections(self) -> str:
+        """近 N 天「你改过我几次」（V1.305）。
+
+        这是「不误事」里第一个**质量**读数，另外三个都是存量。措辞的每条
+        分歧都有理由：
+
+        - 说「你改过我 3 次」，不说「我判错 3 次」：字段被改不等于我判错；
+        - 删单列（「另删掉 1 条」）：删里一半是收拾，并进去会让整理看着像犯错；
+        - 一次也没动 → 明说「没动过」，不省略（省略会让人以为没在算）；
+        - 读不出来 → 说「没算出来」，不报 0（0 是「干净」，那是另一件事）。
+        """
+        if self.edited_recent is None or self.deleted_recent is None:
+            return "；近来你改过我几次没算出来"
+        edited, deleted = self.edited_recent, self.deleted_recent
+        if edited == 0 and deleted == 0:
+            return f"；近 {CORRECTION_DAYS} 天你没动过我记的东西"
+        if edited and deleted:
+            return (
+                f"；近 {CORRECTION_DAYS} 天你改过我 {edited} 次，"
+                f"另删掉 {deleted} 条"
+            )
+        if edited:
+            return f"；近 {CORRECTION_DAYS} 天你改过我 {edited} 次"
+        return f"；近 {CORRECTION_DAYS} 天你没改我的正文，删掉 {deleted} 条"
 
     def _no_overreach(self) -> str:
         if self.approvals is None:
@@ -228,6 +260,12 @@ class ScorecardService:
         except Exception:            # noqa: BLE001
             gaps.append("近来办成件数")
 
+        edited = deleted = None
+        try:
+            edited, deleted = self._memory.correction_counts()
+        except Exception:            # noqa: BLE001
+            gaps.append("改过几次")
+
         return Scorecard(
             overdue_wait=wait,
             overdue_promise=promise,
@@ -239,6 +277,8 @@ class ScorecardService:
             closed_recent=closed,
             late_closed_recent=late,
             dropped_recent=dropped,
+            edited_recent=edited,
+            deleted_recent=deleted,
             gaps=tuple(gaps),
         )
 

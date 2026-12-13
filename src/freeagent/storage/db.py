@@ -124,7 +124,14 @@ __all__ = [
 #:      一版塞三条语句要么走域通道（裸 executescript），要么写不出幂等。
 #:      这三格是「滚动件数」，与上面那七格「当下存量」同表不同口径 ——
 #:      刻意放一起：它们是同一次开机算出来的同一件事的两面。
-SCHEMA_VERSION = 49
+#: 50 → corrections（「被改动」台账，V1.305）。
+#:      三条验收里「不误事」一直没有运行时数，而 task_records 只有一句人话、
+#:      没有前后值 —— 从文本反推「这是一次纠错」等于把文案当契约（11.9.12）。
+#:      所以在**改写发生的那一刻**记结构化的一笔。名字是「被改动」不是
+#:      「判错」：字段被改不等于我判错了（需求会变、人会改口），屏上只敢说
+#:      「你改过我 N 次」。append-only，old_value 存全文 —— 只存 diff 没法
+#:      回答「当初记的是什么」。
+SCHEMA_VERSION = 50
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -899,6 +906,28 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
     (
         "48 → 49：scorecard_days 加 dropped_7d（弃掉，不算办成）",
         "ALTER TABLE scorecard_days ADD COLUMN dropped_7d INTEGER",
+    ),
+    (
+        "49 → 50：corrections（「被改动」台账，V1.305）",
+        # 整表新建，CREATE TABLE IF NOT EXISTS 幂等。append-only：改一笔账
+        # 就是篡改历史。``old_value`` 存全文 —— 只存 diff 没法回答「当初
+        # 记的是什么」，而记忆条目通常一两行，存得起。
+        #
+        # ``kind`` 只有三种：memory_edit（正文被改，计入改动）/ memory_delete
+        # （删掉，**单列**，因为删里一半是收拾）/ field_edit（事务字段被改，
+        # 第二步才挂）。删并进改动率会让「整理得勤」看着像「错得多」。
+        #
+        # ``via`` 只记通道（repl / web / feishu），不记任何推断出来的原因。
+        "CREATE TABLE IF NOT EXISTS corrections ("
+        "id TEXT PRIMARY KEY NOT NULL, "
+        "kind TEXT NOT NULL, "
+        "target TEXT NOT NULL, "
+        "target_id TEXT NOT NULL, "
+        "field TEXT NOT NULL DEFAULT '', "
+        "old_value TEXT NOT NULL DEFAULT '', "
+        "new_value TEXT NOT NULL DEFAULT '', "
+        "at TEXT NOT NULL, "
+        "via TEXT NOT NULL DEFAULT '')",
     ),
 )
 
