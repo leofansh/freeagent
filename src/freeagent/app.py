@@ -121,6 +121,9 @@ class App:
     artifact_repo: ArtifactRepo
     daily_digests: DailyDigestRepo
     energy_windows: EnergyWindows | None
+    #: 待批/待答（12.8）。装配里只有一个实例，``has_pending`` 与自评**共用它**：
+    #: 「桌上几件等你点头」必须只有一份读取口径（V1.302）。
+    approvals: ApprovalStore | None = None
     #: 安静窗口（9.8）。``None`` = 不启用。与 ``energy_windows`` **并列而不嵌套**——
     #: 见 :class:`~freeagent.config.Config` 与设计文档 9.8 的「为什么不复用」。
     quiet_hours: QuietHours | None = None
@@ -392,9 +395,14 @@ def build_app(
     # has_pending 只给一个「有没有未决待批项」的答案：待批行的过滤口径
     # （未决、未过期、提问要答完）全在 ApprovalStore.pending_for_web 里，
     # 这里不再写第二份。TaskService 只删事务，不直接依赖那边的 store。
+    #
+    # 同一个 store 也交给 App（V1.302）：秘书自评要报「桌上几件等你点头」，
+    # 必须与这里的 has_pending **同一份读取口径**，不能自己再写一条 SQL ——
+    # 两条口径漂移的症状就是「自评说有 1 件待批，任务却说没有」。
+    approval_store = ApprovalStore(conn, clock=the_clock.now)
+
     def _has_pending(task_id: str) -> bool:
-        store = ApprovalStore(conn, clock=the_clock.now)
-        return any(p.task_id == task_id for p in store.pending_for_web())
+        return any(p.task_id == task_id for p in approval_store.pending_for_web())
 
     task_service = TaskService(
         task_repo, record_repo, the_clock, has_pending=_has_pending,
@@ -533,6 +541,7 @@ def build_app(
         chat=chat_service,
         knowledge=knowledge_service,
         memory=memory_service,
+        approvals=approval_store,
         task_repo=task_repo,
         role_repo=role_repo,
         record_repo=record_repo,

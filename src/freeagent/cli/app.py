@@ -65,6 +65,7 @@ from ..services.llm import (
 )
 from ..services.llm.deepseek import DeepSeekProvider
 from ..services.principal import PrincipalService
+from ..services.scorecard import ScorecardService
 from ..services.sorting import DISCLAIMER_MARKER, score_and_sort
 from ..services.weigh import weigh
 from . import parse, render
@@ -216,6 +217,11 @@ _USAGE: dict[str, str] = {
     "/nudge": (
         "/nudge [序号]  该催的事务；给序号就出草稿"
         "（**只铺事实、正文留白，绝不代发**）"
+    ),
+    # 秘书自评（V1.302）：三条验收各一项当下账面数。只读、不新增判定。
+    "/scorecard": (
+        "/scorecard   秘书自评：漏没漏事、记没记错、越没越权，各报一项当下的数"
+        "（只读，不算评分）"
     ),
     # 用法文本的值**必须以命令名开头**（test_doc_contract 会查）。
     "/agents": "/agents       有哪些执行器可用、装了没、能不能派（只看不派）",
@@ -1676,6 +1682,9 @@ class Repl:
             "/promise": self._cmd_promise,
             "/contact": self._cmd_contact,
             "/nudge": self._cmd_nudge,
+            # 秘书自评（V1.302）。挨着 /nudge：同一批事实的两种看法 ——
+            # 那条是「去催谁」，这条是「我这摊子今天什么成色」。
+            "/scorecard": self._cmd_scorecard,
             # 人生角色关注面（11.24 / V1.68）：给角色定义「该周期性关心的东西」。
             "/care": self._cmd_care,
         }
@@ -2232,6 +2241,39 @@ class Repl:
         self._say("")
         for line in self.app.nudge.draft(picked).splitlines():  # type: ignore[arg-type]
             self._say(f"  {line}")
+
+    def _cmd_scorecard(self, args: list[str]) -> None:
+        """秘书自评（V1.302）：三条验收各报一项当下的账面数。
+
+        口径全在 :class:`~freeagent.services.scorecard.ScorecardService`，
+        这里只负责排版。**不做成评分**：分母（该有多少件事该做完）本仓
+        没有，硬凑一个百分比只会让人记住那个数、忘掉后面三行；
+        「误记率」同理 —— 它靠回归钉住（2693 条），不在运行时算，
+        屏上要说清这一点，否则会被当成「没测过」。
+        """
+        card = ScorecardService(
+            nudge=self.app.nudge,
+            today=self.app.today,
+            memory=self.app.memory,
+            pending=self.app.pending,
+            approvals=self.app.approvals,
+            clock=self.app.clock,
+        ).snapshot()
+        self._say("秘书自评 · 三条验收，今天这几笔（只读，不改任何东西）")
+        self._say("")
+        for line in card.lines():
+            self._say(line)
+        self._say("")
+        # 缺口单独一行：混进上面三行里会被当成「那一条合格」。
+        if self.app.approvals is None:
+            self._say("（待批账本没接上 —— 这一台装配里没有 ApprovalStore。）")
+        if card.gaps:
+            self._say(f"（这几项这次读不出来：{'、'.join(card.gaps)}"
+                      f" —— 不是 0，是没算出来。）")
+        self._say(
+            "数只看当下，不累计：误记率靠回归测试钉住，不在运行时算；"
+            "要看趋势，隔几天再敲一次。"
+        )
 
     def _cmd_feedback(self, args: list[str]) -> None:
         """执行层与治理层的**事实留痕**：我批得怎么样、派得怎么样、改了什么。
