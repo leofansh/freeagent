@@ -14,6 +14,7 @@ import enum
 import logging
 import os
 import re
+import socket
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -5348,6 +5349,40 @@ def _force_utf8_streams() -> None:
             pass
 
 
+#: 飞书桥接的单实例锁端口（与 ``feishu.bridge.DEFAULT_LOCK_PORT`` 同值）。
+#:
+#: 刻意在这里写死一个常量、而不是 import bridge —— 宿主检查（每天 9:00
+#: 那条计划任务）不该把 lark SDK 拖进来：没装 SDK 的机器上，一个「看看桥接
+#: 在不在」的检查不该因为 import 失败而崩掉。
+FEISHU_LOCK_PORT = 8771
+
+
+def _feishu_bridge_running(port: int = FEISHU_LOCK_PORT) -> bool:
+    """桥接在跑吗（V1.318）。**用锁端口探，不去 connect。**
+
+    ``feishu.bridge.PortLock`` 只 bind 不 listen（见那边的注释：排他性靠
+    ``bind`` 就成立了）。所以「能连上」判不了 —— 要用它的反面：
+    **自己 bind 一下**。绑得上说明没人占，也就是没在跑；绑不上说明
+    锁被一个活进程握着。
+
+    判不出来（比如权限异常）时返回 ``True``：宁可漏报，也不要在日志里
+    天天喊一句假的「桥接挂了」—— 喊多了就没人看了。
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", int(port)))
+    except OSError:
+        return True
+    except Exception:  # noqa: BLE001 —— 见 docstring 最后一句
+        return True
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return False
+
+
 def run_due(app, *, out=None, verbose: bool = False) -> int:
     """宿主一次性检查（V1.308）：把到期的常设指令跑一遍，然后退出。
 
@@ -5367,6 +5402,14 @@ def run_due(app, *, out=None, verbose: bool = False) -> int:
     返回码：0 正常（含「没有到期」）；2 = 这一台没装常设指令。
     """
     say = print if out is None else out
+    # 掉线可见（V1.318）：桥接没在跑时「飞书发消息没人回」是**没有征兆**的，
+    # 而这条每天 9:00 的计划任务本来就写日志 —— 顺手把这件事说清楚，
+    # 比另立一个监控进程便宜得多。在跑就一个字不说（静默原则）。
+    if not _feishu_bridge_running():
+        say(
+            "飞书桥接：没在跑 —— 现在飞书里发消息收不到回复。"
+            "启动：tools\\run_feishu.bat（或让计划任务「FreeAgent feishu-bridge」拉起）。"
+        )
     svc = getattr(app, "standing", None)
     if svc is None:
         say("这一台装配里没有接常设指令（App.standing 为空）。")
