@@ -5164,10 +5164,66 @@ def _force_utf8_streams() -> None:
             pass
 
 
+def run_due(app, *, out=None, verbose: bool = False) -> int:
+    """宿主一次性检查（V1.308）：把到期的常设指令跑一遍，然后退出。
+
+    **这是「定期产出」的触发口**，由系统计划任务调（一天一次足够）。
+    服务里仍然没有线程、没有定时器 —— 谁决定「现在该跑」永远在宿主那边。
+
+    三件事刻意如此：
+
+    * **只跑该跑的**：``is_due`` 为真才跑；同一周期重复调用不会重复交账
+      （``last_period`` 幂等键）。
+    * **静默的照样记账、只是不出声**：``quiet_when`` 命中且没东西可报时
+      落 ``last_run_at``，屏幕上一句「静默」都不出 —— 但账上有，所以
+      「这一天查过了」可查。
+    * **摘要行永远有一句**：宿主日志里要能看出「今天跑过、跑了几条」。
+      没有这一行，日志空着就等于「没跑」与「跑了没变化」分不出来。
+
+    返回码：0 正常（含「没有到期」）；2 = 这一台没装常设指令。
+    """
+    say = print if out is None else out
+    svc = getattr(app, "standing", None)
+    if svc is None:
+        say("这一台装配里没有接常设指令（App.standing 为空）。")
+        return 2
+    active = svc.active()
+    due = [o for o in active if svc.is_due(o)]
+    if not due:
+        if verbose:
+            say(f"没有到期的常设指令（活跃 {len(active)} 条，都交过这一期）。")
+        return 0
+    handed = quiet = 0
+    for order in due:
+        report = svc.run(order.id, via="host")
+        if report.skipped:  # 竞态：另一个进程刚交过。如实说，不重复出账。
+            if verbose:
+                say(report.headline())
+            continue
+        handed += 1
+        if report.quiet:
+            quiet += 1
+            if verbose:
+                say(report.headline())
+            continue
+        say(report.headline())
+        for line in report.lines:
+            say(line)
+    say(
+        f"run-due：到期 {len(due)} 条，交账 {handed - quiet} 条"
+        f"，静默 {quiet} 条。"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """入口。``--db <path>`` 可指定数据库文件。"""
     _force_utf8_streams()
     args = list(sys.argv[1:] if argv is None else argv)
+    # 宿主一次性检查（V1.308）：`steward run-due` —— 非交互，跑完就退。
+    # 放在最前面：它不该起 REPL、也不该等用户输入。
+    host_run = bool(args) and args[0] == "run-due"
+    verbose = "--verbose" in args
     db_path: Path | None = None
     if "--db" in args:
         index = args.index("--db")
@@ -5175,6 +5231,12 @@ def main(argv: list[str] | None = None) -> int:
             print("用法：--db <path>")
             return 2
         db_path = Path(args[index + 1])
+    if host_run:
+        app = build_app(db_path)
+        try:
+            return run_due(app, verbose=verbose)
+        finally:
+            app.close()
     repl = Repl(build_app(db_path))
     # 12.11.2 / V1.39：每日滚动备份。三个进程入口各调**一行**，逻辑只在
     # services 层一份（:func:`daily_backup`：当日一次、留 7 份、失败自己

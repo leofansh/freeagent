@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from freeagent.app import App, build_app
-from freeagent.cli.app import Repl
+from freeagent.cli.app import Repl, run_due
 from freeagent.domain import TaskKind, ValidationError, WaitingKind, WaitingOn
 from freeagent.services.clock import FrozenClock
 from freeagent.services.sorting import EnergyWindows
@@ -387,3 +387,63 @@ class TestCli:
         _app, repl, buf, _, _role = env
         repl.handle("/standing")
         assert "/standing add" in buf.getvalue()
+
+
+class TestRunDue:
+    """宿主一次性检查：跑完就退，摘要行必出，静默的只记账不出声。"""
+
+    def test_nothing_due_is_silent(self, env) -> None:
+        app, *_ = env
+        _add(app)
+        run_due(app, out=lambda _line: None)  # 新交代的会在下一次检查时先交一次
+        buf: list[str] = []
+        assert run_due(app, out=buf.append) == 0
+        assert buf == []
+
+    def test_verbose_says_why_it_was_silent(self, env) -> None:
+        app, *_ = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        buf: list[str] = []
+        run_due(app, out=buf.append, verbose=True)
+        assert "没有到期的常设指令" in "\n".join(buf)
+
+    def test_due_order_is_handed_and_summarised(self, env) -> None:
+        app, _, _, _, role = env
+        _waiting(app, role, follow_up_at=datetime(2026, 12, 5, 9, 0))
+        _add(app)
+        buf: list[str] = []
+        assert run_due(app, out=buf.append) == 0
+        out = "\n".join(buf)
+        assert "客户承诺周报（每周一" in out
+        assert "逾期等对方回：1 件" in out
+        assert "到期 1 条，交账 1 条" in out
+
+    def test_second_call_in_the_same_period_does_nothing(self, env) -> None:
+        app, *_ = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        buf: list[str] = []
+        run_due(app, out=buf.append, verbose=True)
+        assert "没有到期的常设指令" in "\n".join(buf)
+
+    def test_quiet_order_still_records_the_period(self, env) -> None:
+        app, *_ = env
+        order = _add(app, quiet_when="没有逾期件")
+        buf: list[str] = []
+        run_due(app, out=buf.append)
+        assert app.standing.get(order.id).last_period == "2026-W50"
+        assert "静默 1 条" in "\n".join(buf)
+        assert "客户承诺周报" not in "\n".join(buf)  # 静默就不出声
+
+    def test_missing_service_is_not_silent_success(self, env) -> None:
+        from types import SimpleNamespace
+
+        buf: list[str] = []
+        assert run_due(SimpleNamespace(standing=None), out=buf.append) == 2
+        assert "没有接常设指令" in "\n".join(buf)
+
+    def test_main_dispatches_run_due(self, tmp_path: Path) -> None:
+        from freeagent.cli.app import main
+
+        assert main(["run-due", "--db", str(tmp_path / "agent.db")]) == 0
