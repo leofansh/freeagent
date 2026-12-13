@@ -67,6 +67,7 @@ from ..services.llm import (
 )
 from ..services.llm.deepseek import DeepSeekProvider
 from ..services.principal import PrincipalService
+from ..services.promise import DUE_SOON_HOURS
 from ..services.scorecard import ScorecardService
 from ..services.standing import cadence_label
 from ..services.sorting import DISCLAIMER_MARKER, score_and_sort
@@ -1831,6 +1832,9 @@ class Repl:
             self._last_task_action = (
                 top.id, top.title, STATE_LABELS[top.state],
             )
+        due_promise = promise_due_line(self.app)
+        if due_promise:
+            self._say(due_promise)
         hint = self._stale_memory_hint()
         if hint:
             self._say(hint)
@@ -5349,6 +5353,40 @@ def _force_utf8_streams() -> None:
             pass
 
 
+def promise_due_line(app) -> str:
+    """承诺临期那一行（V1.319）：N 小时内到期几条，一句；没有就空串。
+
+    为什么挂在这里而不是只留在 ``/promise`` 列表里：``/promise`` 是
+    **人想起来才去看** 的地方，而「答应别人的事快到期了」恰恰是最容易
+    被忘掉的那一类 —— 它不在自己的待办里，它在**别人脑子里**。所以
+    借两处每天都出现的地方露面：``/today`` 屏尾与每天 9:00 的 ``run-due``。
+
+    三条边界：**只读**（不改状态、不判违约）、**只说一句**（几条都只报数，
+    前两条带上人名与那句话）、**坏了自己吞**（今天视图与宿主日志都不为
+    一格陪葬；读不出来时明说判不了，而不是安静显示「没有」）。
+    """
+    svc = getattr(app, "promise", None)
+    if svc is None:
+        return ""
+    try:
+        items = svc.due_soon()
+        if not items:
+            return ""
+        names = {c.id: c.name for c in svc.contacts()}
+        parts: list[str] = []
+        for item in items[:2]:
+            who = names.get(item.contact_id or "", "")
+            parts.append(f"{who} · {item.statement}" if who else item.statement)
+        more = f" 等 {len(items)} 条" if len(items) > 2 else ""
+        return (
+            f"承诺：{DUE_SOON_HOURS} 小时内到期 {len(items)} 条"
+            f"（{'；'.join(parts)}{more}）—— 看一眼：/promise"
+        )
+    except Exception as exc:  # noqa: BLE001 —— 见 docstring 最后一句
+        log.info("【承诺】临期读不出来：%s", exc)
+        return "承诺：判断不了这两天有没有到期的（读不出来），/promise 可手动看"
+
+
 #: 飞书桥接的单实例锁端口（与 ``feishu.bridge.DEFAULT_LOCK_PORT`` 同值）。
 #:
 #: 刻意在这里写死一个常量、而不是 import bridge —— 宿主检查（每天 9:00
@@ -5410,6 +5448,12 @@ def run_due(app, *, out=None, verbose: bool = False) -> int:
             "飞书桥接：没在跑 —— 现在飞书里发消息收不到回复。"
             "启动：tools\\run_feishu.bat（或让计划任务「FreeAgent feishu-bridge」拉起）。"
         )
+    # 承诺临期（V1.319）：每天 9:00 这条本来就会出声，顺手把「24 小时内
+    # 要兑现的承诺」也说一句 —— 放在 standing 之前，因为它跟常设指令是否
+    # 装配无关，不该被后面那句 return 2 截掉。
+    due_promise = promise_due_line(app)
+    if due_promise:
+        say(due_promise)
     svc = getattr(app, "standing", None)
     if svc is None:
         say("这一台装配里没有接常设指令（App.standing 为空）。")

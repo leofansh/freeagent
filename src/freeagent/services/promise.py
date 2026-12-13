@@ -43,7 +43,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Sequence
 
 from ..domain import (
@@ -62,7 +62,11 @@ from .clock import Clock
 from .roles import RoleService
 from .tasks import TaskService
 
+#: 承诺「临期」的窗口（小时）。一天：够做安排，又不至于提前一周天天喊。
+DUE_SOON_HOURS = 24
+
 __all__ = [
+    "DUE_SOON_HOURS",
     "PromiseService",
     "ContactLedger",
     "LedgerPromise",
@@ -331,6 +335,26 @@ class PromiseService:
         """这条事务上的那条承诺（一条事务最多一条，见 11.19.2）。"""
         items = self._promises.list_for_task(task_id)
         return items[0] if items else None
+
+    def due_soon(self, within_hours: int = DUE_SOON_HOURS) -> list[Promise]:
+        """未兑现、且承诺日期落在「现在 → 现在+N 小时」之间的承诺（V1.319）。
+
+        **过期的仍归 :meth:`is_overdue`，两边不重叠** —— 同一件事被报两遍
+        （「快到了」和「已经过了」）比漏报更糟：人会开始不信这两行字。
+        所以下界是 ``now``（含），上界是 ``now + N``（含）。
+
+        它只是**一个时间窗口里的事实**：不排轻重、不预测会不会兑现、
+        不替人判「这条更急」。谁先谁后由 ``promised_for`` 的先后决定
+        （``list_open`` 已按时日升序）。
+        """
+        now = self._clock.now()
+        edge = now + timedelta(hours=within_hours)
+        return [
+            promise
+            for promise in self._promises.list_open()
+            if promise.promised_for is not None
+            and now <= promise.promised_for <= edge
+        ]
 
     def is_overdue(self, promise: Promise, now: datetime) -> bool:
         """过了承诺日期吗？**只是事实判断，不是违约判定**。
