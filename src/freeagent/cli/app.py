@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import enum
 import logging
 import os
 import re
@@ -98,6 +99,32 @@ KIND_ALIASES: dict[str, TaskKind] = {
 #: 曾因含「菜单」被当成来要菜单）。会话删除同理：「删会话之前的草稿先看看」
 #: 是一件事，「删掉会话」是一个请求，包含匹配分不出这两者。
 #:
+#: 一句话该交给谁（V1.315，P1.1 收尾）。
+#:
+#: 这是**分流顺序的唯一声明处**：``_dispatch`` 只负责按这里的结果去调方法，
+#: 谁先看这句话的判断不再散在五个 ``if`` 里。五个值对应五条出口：
+#:
+#: * :attr:`ASK` —— 有角色归属追问挂着，这句话是回答（``/skip`` 也是它）；
+#: * :attr:`ABANDON` —— 追问挂着时敲了别的斜杠命令：先放弃追问，再当命令；
+#: * :attr:`SLASH` —— 普通斜杠命令；
+#: * :attr:`SESSION_DELETE` —— 「删掉这条会话」：只给去处，一句也不建；
+#: * :attr:`PLAN` —— Plan 模式下的自由文本：只沟通、不落库；
+#: * :attr:`NATURAL` —— 其余自由文本（记事 / 委派 / 看东西都从这里进去）。
+#:
+#: 刻意**不**直接拿 :meth:`Repl.focus` 当路由：``focus()`` 是给「观测面与
+#: 跨通道对齐」用的，它把 Plan 归成 IDLE、把 BRIEF 排在 ANSWER 前面；而
+#: 分流要的是另一件事 —— 追问要**拦斜杠**（``/help`` 不能被当成角色名），
+#: 委派挂起时却**不能**拦（那时还要能敲 ``/cancel``）。两把尺子不同，
+#: 混用就会在「追问与委派同时挂着」这种角落里改变行为。
+class Route(str, enum.Enum):
+    ASK = "ask"
+    ABANDON = "abandon"
+    SLASH = "slash"
+    SESSION_DELETE = "session_delete"
+    PLAN = "plan"
+    NATURAL = "natural"
+
+
 #: 认出来也只是**给去处**，不执行任何东西 —— 删除不可撤销（〇.9.3），
 #: 只在网页上做，这条线压根不提供入口。
 _SESSION_DELETE_WHOLE = frozenset({
@@ -731,24 +758,49 @@ class Repl:
         self._say(f"（模型不可用，已退回规则推断：{reason}）")
 
     # -- 派发 --------------------------------------------------------------- #
+    def _route(self, line: str) -> Route:
+        """这句话该交给谁（V1.315）。**只判不改状态** —— 判定与动手分开。
+
+        顺序就是契约，逐条都有理由：
+
+        1. 追问挂着 → 先看斜杠：``/skip`` 是这次追问的合法选项，别的斜杠
+           命令 = 放弃追问再执行。**绝不能**把 ``/help`` 当成角色名建出
+           一个叫 ``/help`` 的角色（角色是组织结构，污染代价最大）。
+        2. 斜杠命令。
+        3. 「删掉这条会话」：给去处、不建事（V1.251）。
+        4. Plan 模式：自由文本一律不落库（设计文档 12.7.2）。
+        5. 其余走记事（委派挂起也在这里面判 —— 那时还要能敲斜杠命令，
+           所以它**不**在第一步拦）。
+        """
+        if self._pending is not None:
+            if line.startswith("/") and line != "/skip":
+                return Route.ABANDON
+            return Route.ASK
+        if line.startswith("/"):
+            return Route.SLASH
+        if self._session_delete_asked(line):
+            return Route.SESSION_DELETE
+        if self._mode == MODE_PLAN:
+            return Route.PLAN
+        return Route.NATURAL
+
     def _dispatch(self, line: str) -> bool:
         try:
-            if self._pending is not None:
-                # /skip 是这次追问的合法选项，其余斜杠命令 = 放弃追问。
-                # 绝不能把 "/help" 当成角色名建出一个叫 /help 的角色。
-                if line.startswith("/") and line != "/skip":
-                    self._pending = None
-                    self._say("（已取消这次追问）")
-                    return self._command(line)
-                return self._handle_pending(line)
-            if line.startswith("/"):
+            route = self._route(line)
+            if route is Route.ABANDON:
+                self._pending = None
+                self._say("（已取消这次追问）")
                 return self._command(line)
-            if self._session_delete_asked(line):
+            if route is Route.ASK:
+                return self._handle_pending(line)
+            if route is Route.SLASH:
+                return self._command(line)
+            if route is Route.SESSION_DELETE:
                 # 删除会话**没有命令入口**（V1.249 / 〇.9.3），于是「删掉这条会话」
                 # 这句话此前会当成一件正事被记下来 —— 比不答更糟：用户以为删了。
                 # 这里只回它该去哪，一句话也不建。
                 return True
-            if self._mode == MODE_PLAN:
+            if route is Route.PLAN:
                 # Plan 模式下**自由文本一律不落库**（设计文档 12.7.2）。
                 # 刻意在这里拦、而不是在 _natural 里判：_natural 是「记事」的正路，
                 # 塞一个模式判断进去，它就同时负责两件事，而 Plan 的「零副作用」
