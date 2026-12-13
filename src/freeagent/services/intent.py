@@ -17,7 +17,15 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["is_greeting", "GREETING_TRIM", "GREETING_REPLY", "is_deferred", "DEFER_REPLY"]
+__all__ = [
+    "is_greeting",
+    "GREETING_TRIM",
+    "GREETING_REPLY",
+    "is_deferred",
+    "DEFER_REPLY",
+    "is_undo",
+    "UNDO_EMPTY_REPLY",
+]
 
 #: 纯招呼的兜底回话。能力路由接模型措辞时可优先用模型意见，给不出就回这句模板。
 #: 秘书开场只接住、留口子，不堆功能清单 / 命令说明（像真人秘书接起，不是自助机提示语）。
@@ -97,6 +105,67 @@ _DEFER_PHRASES = frozenset({
 #: 短句以表态短语结尾才认；超过这个长度，句子大概率夹带了正事，放行到理解层。
 _DEFER_SHORT_MAX = 7
 
+
+#: 撤不到东西时的回话。**不说「已删除」** —— 没有可撤的，就不假装撤过。
+UNDO_EMPTY_REPLY = "刚才我没记下什么，没有可撤的。"
+
+#: 撤回句允许剥掉的前导指代（「刚才那条」「上一条」）。与暂缓共用一套思路。
+_UNDO_HEADS = (
+    "刚才那条", "刚才那句", "刚才那个", "刚才那", "刚才", "上一条", "上一句",
+    "这条", "这句", "这个", "那条", "那句", "那个", "它", "我", "你",
+)
+
+_UNDO_TRIM = " 　，。！？!?~～、,."
+
+#: 短句结尾匹配时允许剥掉的尾部语气词（「记错了啊」「撤掉吧」）。
+_UNDO_TAIL = "吧啊呀呢哦嘛了"
+
+#: 纯撤回短语：整句（剥过前导指代后）命中即算。
+_UNDO_PHRASES = frozenset({
+    "记错了", "记错", "我记错", "记岔了", "白记了", "别记", "别记了", "不用记",
+    "撤回", "撤掉", "撤销", "作废",
+})
+
+#: 短句以这些词**结尾**也算撤回。比整句比对松一点，但只对短句生效。
+_UNDO_TAILS = ("记错了", "别记", "别记了", "撤掉", "撤回", "撤销", "作废", "白记了")
+
+#: 句中出现这些词就说明用户是在**改**而不是在**撤**（「记错了，应该周五交」），
+#: 一律放行到理解层 —— 把它当撤回，等于把用户刚说的更正内容一起丢掉。
+_UNDO_EDIT_CUES = (
+    "改成", "改到", "改为", "改一下", "换成", "换到", "应该是", "其实", "而是",
+    "重新记", "补充", "再加", "还要", "另外", "别忘了",
+)
+
+#: 超过这个长度且带更正线索，一定不是在纯撤回。
+_UNDO_SHORT_MAX = 12
+
+
+def is_undo(text: str) -> bool:
+    """这句话是不是在**撤回刚才记下的那一条**（「记错了」「刚才那条别记」）。
+
+    与招呼 / 暂缓同一条纪律：封闭短语优先，夹带更正内容一律返回 ``False``。
+    界线很具体 —— 「记错了」是在撤，「记错了，应该周五交」是在改：后者若被
+    当成撤回，用户刚说的那句更正就跟着一起没了，比不撤更糟。
+    """
+    if not text or not text.strip():
+        return False
+    stripped = text.strip().strip(_UNDO_TRIM)
+    if not stripped:
+        return False
+    if any(cue in stripped for cue in _UNDO_EDIT_CUES):
+        return False
+    # 指代可能在前面（「刚才那条别记」）也可能在后面（「撤回上一条」），
+    # 所以是**整句剔除**而不是只剥前缀 —— 只剥前缀会把后者判成「不是在撤」。
+    core = stripped
+    for head in _UNDO_HEADS:
+        core = core.replace(head, "")
+    core = core.strip(_UNDO_TRIM)
+    if core in _UNDO_PHRASES:
+        return True
+    if len(stripped) <= _UNDO_SHORT_MAX:
+        tail = stripped.rstrip(_UNDO_TAIL)
+        return any(t in (stripped, tail) or stripped.endswith(t) or tail.endswith(t) for t in _UNDO_TAILS)
+    return False
 
 def is_deferred(text: str) -> bool:
     """这句话是不是**纯粹**在暂缓表态（先放一放 / 还没想好）。

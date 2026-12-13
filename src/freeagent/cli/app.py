@@ -40,7 +40,7 @@ from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
 from ..services.focus import Focus, FocusState, focus_of
-from ..services.intent import DEFER_REPLY, is_deferred
+from ..services.intent import DEFER_REPLY, UNDO_EMPTY_REPLY, is_deferred, is_undo
 from ..services.memory import (
     DEFAULT_REVIEW_DAYS,
     DEFAULT_USAGE_DAYS,
@@ -584,6 +584,12 @@ class Repl:
         #: 而 Repl 是常驻进程、自己有地方放 —— 不存的话终端和飞书里
         #: 多轮就接不上（「今天该做什么」→「第二个为什么」会掉回兜底）。
         self._last_items: list[str] = []
+        #: 刚记下的那一条 ``(id, 标题)``，供「记错了」一次撤回（V1.316）。
+        #:
+        #: **只留一条**：能撤的窗口就是「刚刚」。留一列会变成「撤销历史」，
+        #: 那等于把「删除」做成一个需要选序号的新命令 —— 撤一条错记不该这么重。
+        #: 用户一说别的，这里就被新的覆盖；表达撤意的句子也只认它。
+        self._last_capture: tuple[str, str] | None = None
         #: 盘上的待答状态**读过了吗**（V1.246 / §〇.10.10）。
         #:
         #: 只在第一次 `handle` 时读，且**只在内存为空时覆盖** —— 一个常驻的
@@ -1208,6 +1214,13 @@ class Repl:
             self._say(DEFER_REPLY)
             return True
 
+        # 「记错了」「刚才那条别记」：低代价自纠（V1.316）。
+        # 误记之后让用户去敲 ``/task del <id>`` 是把成本又推回给他 ——
+        # 而秘书记错一次的成本，本来就该由秘书自己抹平。
+        # **只撤刚刚那一条**：多一条都不认，免得「记错了」变成一把扫帚。
+        if is_undo(text):
+            return self._undo_last_capture()
+
         # 一句话到底想干什么，必须先分清「记事 / 提问 / 改已有事务」。
         # 不分的后果很具体：问一句会建一条垃圾事务，追问之后下一句还会
         # 被当成角色名建出角色 —— 角色是组织结构，污染代价最大。
@@ -1609,6 +1622,7 @@ class Repl:
         # contacts 里那套逻辑，见 promise.py）。
         for contact in self.app.promise.mentioned_contacts(task.title):
             self._say(f"  提到 {contact.name}，可挂关系账（/contact {contact.name}）")
+        self._last_capture = (task.id, task.title)
         self._say(f"  id={task.id}")
         self._say()
         # 情境建议按钮（V1.235）：远程通道**不再教命令** —— 那行
@@ -1627,6 +1641,30 @@ class Repl:
             self._say(
                 f"  /draft {task.id[:8]} 出个骨架，/steps {task.id[:8]} 拆步骤。"
             )
+
+    def _undo_last_capture(self) -> bool:
+        """撤掉刚刚记下的那一条（V1.316）。**撤不掉就说为什么。**
+
+        闸门在服务层（:meth:`TaskService.delete_task`）：正在跑、有待批项的
+        条目会被拒。这里不绕它 —— 绕过等于把「能不能删」的业务规则拆成两份。
+        """
+        if self._last_capture is None:
+            self._say(UNDO_EMPTY_REPLY)
+            return True
+        task_id, title = self._last_capture
+        try:
+            self.app.tasks.delete_task(task_id)
+        except FreeAgentError as exc:
+            # 没撤成，指针**留着** —— 用户处理完那个原因还能再说一次「撤掉」。
+            self._say(f"这条现在撤不掉：{exc}")
+            return True
+        self._last_capture = None
+        # 指代列表里还挂着这条的话要摘掉，否则下一句「第二个」会指到已删除的。
+        if task_id in self._last_items:
+            self._last_items = [i for i in self._last_items if i != task_id]
+        self._say(f"撤掉了：{title}")
+        self._say("（刚才记的那条已经删了；要重新记，把原话再说一遍就行。）")
+        return True
 
     # -- 命令派发 ----------------------------------------------------------- #
     def _command(self, line: str) -> bool:
