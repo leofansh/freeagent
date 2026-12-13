@@ -1889,6 +1889,9 @@ class Repl:
         due_promise = promise_due_line(self.app)
         if due_promise:
             self._say(due_promise)
+        waiting_due = waiting_due_line(self.app)
+        if waiting_due:
+            self._say(waiting_due)
         hint = self._stale_memory_hint()
         if hint:
             self._say(hint)
@@ -5407,6 +5410,45 @@ def _force_utf8_streams() -> None:
             pass
 
 
+def waiting_due_line(app) -> str:
+    """该催的那几件（V1.325）：跟进日过了的等候，一句；没有就空串。
+
+    排序层早就在算 ``OVERDUE_WAIT``，但那条信号只在排序里体现 —— 一件
+    排到第五位的事务，用户看不出「它是被该催了才排上来的」。承诺那一行
+    管「我欠别人」，这一行管反向的「别人欠我」，两边对称。
+
+    三条边界：**只读**（不动状态、不发草稿）、**判据与排序层同一个**
+    （``waiting_on.follow_up_at`` 已过；不新造窗口）、**只说一句**
+    （前两件带标题与等待对象，多的只报数）。
+    """
+    svc = getattr(app, "tasks", None)
+    if svc is None:
+        return ""
+    try:
+        now = app.clock.now()
+        items = [
+            task
+            for task in svc.list_open()
+            if task.waiting_on is not None
+            and task.waiting_on.follow_up_at is not None
+            and task.waiting_on.follow_up_at <= now
+        ]
+        if not items:
+            return ""
+        items.sort(key=lambda t: t.waiting_on.follow_up_at)
+        parts: list[str] = []
+        for task in items[:2]:
+            waited = now - task.waiting_on.follow_up_at
+            days = waited.days
+            span = f"已过 {days} 天" if days >= 1 else f"已过 {max(1, waited.seconds // 3600)} 小时"
+            parts.append(f"{task.title}（等{task.waiting_on.who_or_what}，{span}）")
+        more = f" 等 {len(items)} 件" if len(items) > 2 else ""
+        return f"该催了：{len(items)} 件（{'；'.join(parts)}{more}）—— /nudge 出草稿"
+    except Exception as exc:  # noqa: BLE001 —— 见 docstring 最后一句
+        log.info("【该催】等候读不出来：%s", exc)
+        return "该催了：判断不了（读不出来），/nudge 可手动看"
+
+
 def promise_due_line(app) -> str:
     """承诺临期那一行（V1.319）：N 小时内到期几条，一句；没有就空串。
 
@@ -5508,6 +5550,9 @@ def run_due(app, *, out=None, verbose: bool = False) -> int:
     due_promise = promise_due_line(app)
     if due_promise:
         say(due_promise)
+    waiting_due = waiting_due_line(app)
+    if waiting_due:
+        say(waiting_due)
     # 晨报抬头（V1.322）：每天 9:00 这条是「主动上门」的唯一时刻，先说清
     # 今天到底有多少事。**只报 TodayView 已有的数**，不另算逾期 ——
     # 一旦这里自己算一遍「什么算逾期」，就会与 /today 的口径漂移。
