@@ -615,6 +615,19 @@ class MemoryService:
             return self.corrections.counts()
         return self.corrections.counts(days)
 
+    def created_recent(self, days: int | None = None) -> int:
+        """近 ``days`` 天**新增**的记忆条数（改动率的分母，V1.313）。读不出来**抛**。
+
+        与 :meth:`TaskRepo.count_created_since` 同一条理由：分母是「新记的」，
+        不是「库里现有的」—— 后者装得越久比率越好看，与质量无关。
+        """
+        window = CORRECTION_DAYS if days is None else days
+        since = (self._clock.now() - timedelta(days=window)).isoformat()
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM memory WHERE created_at >= ?", (since,)
+        ).fetchone()
+        return int(row[0])
+
     def merge(
         self,
         keep_id: str,

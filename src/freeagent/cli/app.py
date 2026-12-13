@@ -2487,6 +2487,11 @@ class Repl:
         if card.gaps:
             self._say(f"（这几项这次读不出来：{'、'.join(card.gaps)}"
                       f" —— 不是 0，是没算出来。）")
+        # 改动率（V1.313）：我记下的东西里有多少被你自己动手改过。
+        # 放在趋势之前 —— 它答的是「当下这 7 天准不准」，趋势答的是「有没有
+        # 在变好」；先有数、再看走向，反了会盯着一条线猜今天怎么样。
+        for line in self._scorecard().change_rates():
+            self._say(line)
         # 趋势（V1.303）：一天一行的数字，只画两样 —— 漏没漏事、账乱不乱。
         for line in self._scorecard().trend():
             self._say(line)
@@ -2507,7 +2512,8 @@ class Repl:
                 else:
                     self._say(f"常设指令：{len(orders)} 条在役，交过的都打开看过。")
         self._say(
-            "数只看当下，不累计：误记率靠回归测试钉住，不在运行时算。"
+            "改动率不是误记率：字段被改不等于我判错（需求会变、人也会改口），"
+            "所以只报「你动过手」，不报「我错了」。"
         )
 
     def _scorecard(self) -> ScorecardService:

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
@@ -212,3 +213,76 @@ class TestScorecardCommand:
         assert "不漏事" in text, "一项坏了，别项照出"
 
 
+class TestChangeRates:
+    """改动率（V1.313）：分母是「新记的」，分母不足只报件数，读不出来不报 0。"""
+
+    def _service(self, app: App) -> ScorecardService:
+        return ScorecardService(
+            nudge=app.nudge, today=app.today, memory=app.memory,
+            pending=app.pending, approvals=app.approvals, clock=app.clock,
+            corrections=app.corrections, task_repo=app.task_repo,
+        )
+
+    def test_small_sample_reports_counts_only(self, env) -> None:
+        app, _repl, _buf, _clock, _role = env
+        entry = app.memory.add("汇报先给结论", kind="偏好")
+        app.memory.edit(entry.id, "汇报先给结论，再给依据")
+        lines = self._service(app).change_rates()
+        assert any("先不报比率" in line for line in lines)
+        assert not any("改动率 " in line and "%" in line for line in lines)
+
+    def test_rate_is_computed_on_a_real_base(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        ids = [
+            app.memory.add(f"第 {i} 条偏好", kind="偏好").id
+            for i in range(6)
+        ]
+        app.memory.edit(ids[0], "第 0 条偏好（改过）")
+        clock.advance(minutes=30)     # 越过 10 分钟去抖窗口
+        app.memory.edit(ids[1], "第 1 条偏好（改过）")
+        lines = self._service(app).change_rates()
+        assert any("改动率 33%" in line for line in lines), lines
+
+    def test_old_edits_do_not_count(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        ids = [app.memory.add(f"第 {i} 条", kind="偏好").id for i in range(6)]
+        app.memory.edit(ids[0], "第 0 条（改过）")
+        clock.advance(days=30)
+        for i in range(6):
+            app.memory.add(f"后加的第 {i} 条", kind="偏好")
+        lines = self._service(app).change_rates()
+        assert any("新增 6 条、被改 0 次" in line for line in lines), lines
+
+    def test_deletes_are_listed_apart(self, env) -> None:
+        app, _repl, _buf, _clock, _role = env
+        ids = [app.memory.add(f"第 {i} 条", kind="偏好").id for i in range(6)]
+        app.memory.delete(ids[0])
+        lines = self._service(app).change_rates()
+        assert any("另删掉 1 条" in line for line in lines)
+
+    def test_task_field_edits_have_their_own_base(self, env) -> None:
+        app, _repl, _buf, _clock, role = env
+        task = app.tasks.create("给张总回合同", [role.id])
+        app.tasks.set_due_time(task.id, datetime(2026, 10, 23, 18, 0))
+        lines = self._service(app).change_rates()
+        assert any("事务字段" in line and "被改 1 次" in line for line in lines)
+
+    def test_broken_ledger_says_so_and_does_not_say_zero(self, env, monkeypatch) -> None:
+        app, _repl, _buf, _clock, _role = env
+
+        def boom(*_a, **_kw):
+            raise sqlite3.OperationalError("no such table: corrections")
+
+        monkeypatch.setattr(app.corrections, "by_kind", boom)
+        lines = self._service(app).change_rates()
+        assert lines and "没算出来" in lines[0]
+        assert "0%" not in lines[0]
+
+    def test_scorecard_screen_shows_it(self, env) -> None:
+        app, repl, buf, _clock, _role = env
+        app.memory.add("汇报先给结论", kind="偏好")
+        buf.truncate(0), buf.seek(0)
+        repl.handle("/scorecard")
+        out = buf.getvalue()
+        assert "改动率" in out
+        assert "改动率不是误记率" in out

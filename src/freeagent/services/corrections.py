@@ -158,6 +158,20 @@ class CorrectionLedger:
         edited = sum(counts.get(kind, 0) for kind in _COUNTED)
         return edited, counts.get(MEMORY_DELETE, 0)
 
+    def by_kind(self, days: int = CORRECTION_DAYS) -> dict[str, int]:
+        """近 ``days`` 天**按类别**分：``{kind: 条数}``（V1.313）。读不出来**抛**。
+
+        改动率要按来源分开算（记忆的基数与事务的基数差一个量级，混成一个
+        分母会让比率没有意义 —— 见《判错信号与误记率设计》§四），所以这里
+        不做 ``counts()`` 那种「合计」，原样把类别交出去。
+        """
+        since = (self._clock.now() - timedelta(days=days)).isoformat()
+        rows = self._conn.execute(
+            "SELECT kind, COUNT(*) FROM corrections WHERE at>=? GROUP BY kind",
+            (since,),
+        ).fetchall()
+        return {row[0]: int(row[1]) for row in rows}
+
     def recent(self, days: int = CORRECTION_DAYS) -> list[Correction]:
         """近 ``days`` 天逐笔，新的在前。屏上不直接用，排查与将来回看时用。"""
         since = (self._clock.now() - timedelta(days=days)).isoformat()

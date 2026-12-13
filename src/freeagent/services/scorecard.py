@@ -26,7 +26,13 @@ from datetime import timedelta
 from typing import Any
 
 from ..domain import TaskState
-from .corrections import CORRECTION_DAYS
+from .corrections import CORRECTION_DAYS, FIELD_EDIT, MEMORY_EDIT
+
+#: 分母低于这个数就**只报件数、不报比率**（V1.313）。
+#:
+#: 周一刚装时「新增 1 条、被改 1 次」= 100%，那个数比没有数更误导人
+#: （与 V1.304「只报件数不报百分比」同一条理由）。
+RATE_MIN_BASE = 5
 
 __all__ = ["CLOSURE_DAYS", "Scorecard", "ScorecardService"]
 
@@ -348,6 +354,55 @@ class ScorecardService:
             return False
         return True
 
+    # -- 改动率（V1.313）---------------------------------------------------- #
+
+    def change_rates(self, days: int = CORRECTION_DAYS) -> tuple[str, ...]:
+        """近 ``days`` 天**改动率**：我记下的东西里，有多少被你自己动手改过。
+
+        两行分开算，**不混成一个分母** —— 记忆与事务的量级差一个数量级，
+        混起来那个比率就没有意义（《判错信号与误记率设计》§四）。
+
+        三条纪律都落在这里：
+
+        * **分母是「新记的」**，不是「库里现有的」：后者装得越久比率越
+          好看，与质量无关；
+        * **分母 < ``RATE_MIN_BASE`` 只报件数**：周一刚装时说「100%」比
+          不说更误导人；
+        * **读不出来就说读不出来**，不报 0 —— 0 是「干净」，那是另一件事。
+
+        删掉的条数**不进比率**（删里一半是收拾，并进去会让「整理得勤」
+        看着像「错得多」），只在这块末尾单列一句。
+        """
+        try:
+            if self._corrections is None:
+                raise LookupError("这一台装配没带改动台账")
+            kinds = self._corrections.by_kind(days)
+            mem_base = self._memory.created_recent(days)
+            if self._task_repo is None:
+                raise LookupError("这一台装配没带事务仓")
+            task_base = self._task_repo.count_created_since(
+                self._clock.now() - timedelta(days=days)
+            )
+        except Exception:            # noqa: BLE001 —— 一块读不出来不拖垮整屏
+            return (f"改动率：这次算不出来（近 {days} 天的账读不全）——"
+                    f" 不是 0，是没算出来。",)
+
+        mem_edits = kinds.get(MEMORY_EDIT, 0)
+        field_edits = kinds.get(FIELD_EDIT, 0)
+        deletes = kinds.get("memory_delete", 0)
+
+        lines = [
+            "改动率：我记下的东西里，有多少被你动手改过（近 "
+            f"{days} 天，删掉的单列不算进来）",
+            "· 记忆："
+            + _rate_text(mem_base, mem_edits, "条", "被改"),
+            "· 事务字段："
+            + _rate_text(task_base, field_edits, "条", "被改"),
+        ]
+        if deletes:
+            lines.append(f"（另删掉 {deletes} 条 —— 删里一半是收拾，不并入比率。）")
+        return tuple(lines)
+
     # -- 趋势 --------------------------------------------------------------- #
 
     def trend(self, days: int = 7) -> list[str]:
@@ -376,6 +431,18 @@ class ScorecardService:
             _trend_line("近七天办成", [r.closed_7d for r in rows]),
             _trend_line("其中逾期才办成", [r.late_closed_7d for r in rows]),
         ]
+
+
+def _rate_text(base: int, edits: int, base_unit: str, edit_unit: str) -> str:
+    """一格改动率。分母不足就只报件数（V1.313）。"""
+    if base < RATE_MIN_BASE:
+        return (
+            f"新增 {base} {base_unit}、{edit_unit} {edits} 次"
+            f" —— 不到 {RATE_MIN_BASE} 条先不报比率（样本太小，"
+            f"一个 100% 可能只建立在一条上）"
+        )
+    pct = round(100 * edits / base)
+    return f"新增 {base} {base_unit}、{edit_unit} {edits} 次 —— 改动率 {pct}%"
 
 
 def _trend_line(label: str, values: list[int | None]) -> str:

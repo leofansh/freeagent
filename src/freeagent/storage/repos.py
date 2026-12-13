@@ -625,6 +625,19 @@ class TaskRepo(_RepoBase):
         )
         return [self._hydrate(r) for r in rows]
 
+    def count_created_since(self, start: datetime) -> int:
+        """``start`` 之后**新建**的事务条数（改动率的分母，V1.313）。
+
+        只数「新记的」：改动率的问法是「我记下的这些里有多少要你动手改」，
+        分母如果换成「库里现有多少条」，装得越久比率越小，那个数只会
+        一路向好，跟质量无关。
+        """
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE created_at >= ?",
+            (start.isoformat(),),
+        ).fetchone()
+        return int(row[0])
+
     def list_open(self) -> list[Task]:
         """未结束的事务，按创建顺序。
 
