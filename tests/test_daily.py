@@ -190,6 +190,7 @@ class TestMigration:
         # v46（V1.303）：scorecard_days 秘书自评日快照（一天一行）。
         # v47-v49（V1.304）：scorecard_days 加 closed_7d / late_closed_7d /
         # dropped_7d 三列，一版一列（ADD COLUMN 没有 IF NOT EXISTS）。
+        # v54（V1.312）：standing_orders 加 last_fingerprint / same_streak。
         # v53（V1.310）：standing_orders 加 last_report（交出去的账要能回看）。
-        assert SCHEMA_VERSION == 53
+        assert SCHEMA_VERSION == 54
 

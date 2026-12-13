@@ -460,6 +460,10 @@ class StandingOrder:
     #: 上一次交账的**原文**（V1.310）。回看要的是「上次它说了什么」；
     #: 只留最后一次，历史不在这里堆 —— 定期产出不是流水账仓库。
     last_report: str = ""
+    #: 上次交账的内容指纹（V1.312），只含被报出来的 id
+    last_fingerprint: str = ""
+    #: 连着几期内容一个样（V1.312，0 = 上期变了或只交过一次）
+    same_streak: int = 0
     revoked_at: datetime | None = None
 
     @property

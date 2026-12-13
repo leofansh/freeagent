@@ -313,12 +313,20 @@ class StandingService:
                 skipped=f"本期已交（{period}）",
             )
 
-        counts, body = self._collect(moment)
+        counts, body, fingerprint = self._collect(moment)
         quiet = bool(order.quiet_when) and counts == (0, 0, 0)
+        # 连着几期一个样（V1.312）：只**数**，不自动改周期。周期定得太细
+        # 是人的决定，机器只负责让这件事看得见 —— 每周一份「还是那两笔」
+        # 而没人说，等于这个产出已经废了还在占位。
+        streak = 0
+        if order.last_period and fingerprint == order.last_fingerprint:
+            streak = order.same_streak + 1
+        if streak >= 2:
+            body = body + (self._too_frequent_line(order, streak),)
         # 交出去的原文一起落库（V1.310）：只写宿主日志等于没交到人眼前。
         # 静默的那份也存 —— 「上次查了、没事」本身就是结论。
         self._repo.mark_run(
-            order.id, period, moment, "\n".join(body),
+            order.id, period, moment, "\n".join(body), fingerprint, streak,
         )
         return StandingReport(
             order_id=order.id,
@@ -332,10 +340,28 @@ class StandingService:
             quiet=quiet,
         )
 
+    @staticmethod
+    def _too_frequent_line(order, streak: int) -> str:
+        """连着三期一个样时那一句：**只说事实与出口，不替人改周期**。"""
+        n = streak + 1
+        return (
+            f"连着 {n} 期报的是同一批事 —— 周期可能定得太细。"
+            f"要改：/standing revoke <序号> 撤掉，再 add 时换个宽周期"
+            f"（daily / weekly:mon / monthly:1-28）。不自动改，决定权在你。"
+        )
+
     # ------------------------------------------------------------------ 内
 
-    def _collect(self, moment: datetime) -> tuple[tuple[int, int, int], tuple[str, ...]]:
-        """按三处口径收事实。**不做任何建议** —— 建议要另开一项能力。"""
+    def _collect(
+        self, moment: datetime
+    ) -> tuple[tuple[int, int, int], tuple[str, ...], str]:
+        """按三处口径收事实，外加一个**内容指纹**（V1.312）。
+
+        指纹只由「被报出来的那几笔的 id」组成：不含 ``截至 …`` 的时刻、
+        也不含 ``· 3 天`` 这种经过时长 —— 带上它们每期都不同，指纹就永远
+        不相等，「每期都一样」这条信号等于没有。换句话说它答的是
+        「要报的东西换没换」，不是「这份文本一不一样」。
+        """
         targets = self._nudge.targets(now=moment)
         waiting = [t for t in targets if t.direction == "wait"]
         owing = [t for t in targets if t.direction == "promise"]
@@ -374,4 +400,7 @@ class StandingService:
         if counts == (0, 0, 0):
             lines.append("本周期没有该报的事。三处都是 0 —— 是查过了，不是没跑。")
         lines.append("（以上全部来自库内既有事务，没有推测行；要外部信息得先接检索。）")
-        return counts, tuple(lines)
+        marks = [f"w:{t.task.id}" for t in waiting]
+        marks += [f"o:{t.task.id}" for t in owing]
+        marks += [f"p:{p.id}" for p in open_promises]
+        return counts, tuple(lines), "|".join(marks)

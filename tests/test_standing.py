@@ -607,3 +607,79 @@ class TestTodayHint:
         repl.handle("/today")
         fresh = app.standing.get(order.id)
         assert fresh.last_period == ""  # 只看不跑：交账是 run / run-due 的事
+
+
+class TestTooFrequent:
+    """连着几期一个样（V1.312）：只**数**、只说，不替人改周期。"""
+
+    def test_first_run_says_nothing(self, env) -> None:
+        app, _repl, _buf, _clock, _role = env
+        order = _add(app)
+        report = app.standing.run(order.id)
+        assert not any("同一批事" in line for line in report.lines)
+        assert app.standing.get(order.id).same_streak == 0
+
+    def test_two_identical_periods_are_not_yet_enough(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        order = _add(app)
+        app.standing.run(order.id)
+        clock.advance(days=7)
+        report = app.standing.run(order.id)
+        assert not any("同一批事" in line for line in report.lines)
+        assert app.standing.get(order.id).same_streak == 1
+
+    def test_third_identical_period_says_it(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        order = _add(app)
+        for _ in range(2):
+            app.standing.run(order.id)
+            clock.advance(days=7)
+        report = app.standing.run(order.id)
+        text = "\n".join(report.lines)
+        assert "连着 3 期报的是同一批事" in text
+        assert "不自动改" in text
+
+    def test_content_change_resets_the_streak(self, env) -> None:
+        app, _repl, _buf, clock, role = env
+        order = _add(app)
+        for _ in range(2):
+            app.standing.run(order.id)
+            clock.advance(days=7)
+        _waiting(app, role, follow_up_at=datetime(2026, 12, 1, 9, 0))
+        report = app.standing.run(order.id)
+        assert not any("同一批事" in line for line in report.lines)
+        assert app.standing.get(order.id).same_streak == 0
+
+    def test_the_line_is_kept_for_looking_back(self, env) -> None:
+        app, repl, buf, clock, _role = env
+        order = _add(app)
+        for _ in range(2):
+            app.standing.run(order.id)
+            clock.advance(days=7)
+        app.standing.run(order.id)
+        buf.truncate(0), buf.seek(0)
+        repl.handle("/standing show 1")
+        assert "连着 3 期" in buf.getvalue()
+
+    def test_nothing_is_auto_changed(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        order = _add(app)
+        for _ in range(2):
+            app.standing.run(order.id)
+            clock.advance(days=7)
+        app.standing.run(order.id)
+        fresh = app.standing.get(order.id)
+        assert fresh.is_active                              # 没被自动撤
+        assert fresh.cadence == "weekly:mon"                 # 周期没被自动改宽
+        assert fresh.same_streak == 2
+
+    def test_run_due_counts_the_same_streak(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        order = _add(app)
+        for _ in range(2):
+            run_due(app, out=lambda _line: None)
+            clock.advance(days=7)
+        buf = []
+        run_due(app, out=buf.append)
+        assert app.standing.get(order.id).same_streak == 2
+        assert any("同一批事" in line for line in buf)

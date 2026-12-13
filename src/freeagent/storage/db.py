@@ -131,7 +131,7 @@ __all__ = [
 #:      「判错」：字段被改不等于我判错了（需求会变、人会改口），屏上只敢说
 #:      「你改过我 N 次」。append-only，old_value 存全文 —— 只存 diff 没法
 #:      回答「当初记的是什么」。
-SCHEMA_VERSION = 53
+SCHEMA_VERSION = 54
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -1552,8 +1552,33 @@ def _state_key_is_the_session(conn: sqlite3.Connection) -> None:
 #:
 #: 与另外两个通道共用 :func:`migrate` 的同一个循环与同一个版本推进，所以
 #: 「一步一版」的不变量仍然成立；跳过的责任在步骤自己（见 :func:`_rename_column`）。
+def _v54_standing_same_columns(conn: sqlite3.Connection) -> None:
+    """v53 → v54：``standing_orders`` 加两列（连着几期一个样，V1.312）。
+
+    两列一版：``last_fingerprint`` 只留**被报出来的那几笔的 id** ——
+    不含 ``截至 …`` 时刻、也不含 ``· 3 天`` 这种经过时长：带上它们每期
+    都不同，指纹永远不相等，「每期都一样」这条信号等于没有。
+    ``same_streak`` 是「连着几期一个样」，0 表示上期变了（或只交过一次）。
+
+    走 Python 步而不是 :data:`_DOMAIN_STEPS`，是因为两条 ``ADD COLUMN``
+    **不是天然幂等**的脚本（重复跑报 duplicate column），而
+    :func:`_run_idempotent` 单条认得出来 —— 各过一遍就干净了。
+    """
+    _run_idempotent(
+        conn,
+        "ALTER TABLE standing_orders"
+        " ADD COLUMN last_fingerprint TEXT NOT NULL DEFAULT ''",
+    )
+    _run_idempotent(
+        conn,
+        "ALTER TABLE standing_orders"
+        " ADD COLUMN same_streak INTEGER NOT NULL DEFAULT 0",
+    )
+
+
 _PY_STEPS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (43, _state_key_is_the_session),
+    (54, _v54_standing_same_columns),
 )
 
 #: 覆盖默认数据目录的环境变量名。**这是一个别名**：真值在

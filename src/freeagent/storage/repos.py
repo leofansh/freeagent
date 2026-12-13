@@ -2343,7 +2343,13 @@ class StandingOrderRepo(_RepoBase):
         return [self._from_row(r) for r in rows]
 
     def mark_run(
-        self, order_id: str, period: str, ts: datetime, report: str = ""
+        self,
+        order_id: str,
+        period: str,
+        ts: datetime,
+        report: str = "",
+        fingerprint: str = "",
+        same_streak: int = 0,
     ) -> None:
         """记「这一周期交了」，并把交出去的原文一起落下来（V1.310）。
 
@@ -2353,8 +2359,9 @@ class StandingOrderRepo(_RepoBase):
         with self._tx():
             self._conn.execute(
                 "UPDATE standing_orders SET last_run_at = ?, last_period = ?,"
-                " last_report = ? WHERE id = ?",
-                (ts.isoformat(), period, report, order_id),
+                " last_report = ?, last_fingerprint = ?, same_streak = ?"
+                " WHERE id = ?",
+                (ts.isoformat(), period, report, fingerprint, same_streak, order_id),
             )
 
     def mark_viewed(self, ts: datetime) -> None:
@@ -2391,5 +2398,7 @@ class StandingOrderRepo(_RepoBase):
             if row["last_viewed_at"] is None
             else _dt_in(row["last_viewed_at"]),
             last_report=row["last_report"] or "",
+            last_fingerprint=row["last_fingerprint"] or "",
+            same_streak=int(row["same_streak"] or 0),
             revoked_at=None if revoked is None else _dt_in(revoked),
         )
