@@ -222,7 +222,7 @@ _USAGE: dict[str, str] = {
     # 常设指令（V1.307）：「定期交什么」，不是定时任务。触发交给宿主，
     # 这里只负责交代、查、手动跑一次、撤销。
     "/standing": (
-        "/standing [list|add <名字> ; <报什么> ; <周期>|run <序号> [--force]|revoke <序号>]"
+        "/standing [list|show <序号>|add <名字> ; <报什么> ; <周期>|run <序号> [--force]|revoke <序号>]"
         "  常设指令：定期按同一口径交一次账（周期 daily / weekly:mon / monthly:1）"
     ),
     # 秘书自评（V1.302）：三条验收各一项当下账面数。只读、不新增判定。
@@ -2279,10 +2279,40 @@ class Repl:
                 self._say("")
                 self._say(f"（另有 {len(revoked)} 条已撤销："
                           f"{'、'.join(o.title for o in revoked)}）")
+            self._say("")
+            self._say("回看上次交了什么：/standing show <序号>")
             return
 
         sub = args[0]
         rest = args[1:]
+
+        if sub in ("show", "cat"):
+            if not rest:
+                self._usage("/standing")
+                return
+            order = self._standing_pick(rest[0])
+            if order is None:
+                self._say(f"没找到这条（序号/名字）：{rest[0]}。先 /standing list 看看。")
+                return
+            if not order.last_report:
+                self._say(
+                    f"「{order.title}」还没交过账 —— 到了这一期宿主会跑；"
+                    f"要现在看：/standing run {rest[0]}。"
+                )
+                return
+            when = (
+                f"{order.last_run_at:%Y-%m-%d %H:%M}"
+                if order.last_run_at
+                else "某次"
+            )
+            self._say(
+                f"「{order.title}」上次交账（{when}，本期 {order.last_period}）："
+            )
+            self._say("")
+            for line in order.last_report.splitlines():
+                self._say(line)
+            svc.mark_viewed()  # 回看也是看
+            return
 
         if sub == "add":
             raw = " ".join(rest).strip()

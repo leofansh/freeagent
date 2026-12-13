@@ -2307,8 +2307,8 @@ class StandingOrderRepo(_RepoBase):
             self._conn.execute(
                 "INSERT INTO standing_orders (id, title, question, cadence,"
                 " quiet_when, created_at, last_run_at, last_period,"
-                " last_viewed_at, revoked_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+                " last_viewed_at, last_report, revoked_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?)",
                 (
                     order.id,
                     order.title,
@@ -2342,13 +2342,19 @@ class StandingOrderRepo(_RepoBase):
         ).fetchall()
         return [self._from_row(r) for r in rows]
 
-    def mark_run(self, order_id: str, period: str, ts: datetime) -> None:
-        """记「这一周期交了」。**只写，不判** —— 判过没交过在服务层。"""
+    def mark_run(
+        self, order_id: str, period: str, ts: datetime, report: str = ""
+    ) -> None:
+        """记「这一周期交了」，并把交出去的原文一起落下来（V1.310）。
+
+        **只写，不判** —— 判过没交过在服务层。``report`` 缺省空串：
+        调用方没有正文可存时不该被这个字段挡住。
+        """
         with self._tx():
             self._conn.execute(
-                "UPDATE standing_orders SET last_run_at = ?, last_period = ?"
-                " WHERE id = ?",
-                (ts.isoformat(), period, order_id),
+                "UPDATE standing_orders SET last_run_at = ?, last_period = ?,"
+                " last_report = ? WHERE id = ?",
+                (ts.isoformat(), period, report, order_id),
             )
 
     def mark_viewed(self, ts: datetime) -> None:
@@ -2384,5 +2390,6 @@ class StandingOrderRepo(_RepoBase):
             last_viewed_at=None
             if row["last_viewed_at"] is None
             else _dt_in(row["last_viewed_at"]),
+            last_report=row["last_report"] or "",
             revoked_at=None if revoked is None else _dt_in(revoked),
         )

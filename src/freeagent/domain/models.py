@@ -457,6 +457,9 @@ class StandingOrder:
     #: 上次**有人打开看**的时刻（V1.309）。只记「打开过列表」，不记
     #: 「看了哪一条」—— 后者记不到，假装记到比不记更坏。
     last_viewed_at: datetime | None = None
+    #: 上一次交账的**原文**（V1.310）。回看要的是「上次它说了什么」；
+    #: 只留最后一次，历史不在这里堆 —— 定期产出不是流水账仓库。
+    last_report: str = ""
     revoked_at: datetime | None = None
 
     @property

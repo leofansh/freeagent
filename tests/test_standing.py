@@ -501,3 +501,66 @@ class TestViewed:
         app.standing.mark_viewed()
         repl.handle("/scorecard")
         assert "交过的都打开看过" in buf.getvalue()
+
+
+class TestReportKept:
+    """交出去的账要能回看（V1.310）：只写宿主日志等于没交到人眼前。"""
+
+    def test_run_keeps_the_text(self, env) -> None:
+        app, _, _, _, role = env
+        _waiting(app, role, follow_up_at=datetime(2026, 12, 5, 9, 0))
+        order = _add(app)
+        app.standing.run(order.id)
+        fresh = app.standing.get(order.id)
+        assert "逾期等对方回：1 件" in fresh.last_report
+        assert "截至 2026-12-09 09:00" in fresh.last_report
+
+    def test_run_due_keeps_it_too(self, env) -> None:
+        app, *_ = env
+        order = _add(app)
+        run_due(app, out=lambda _line: None)
+        assert app.standing.get(order.id).last_report
+
+    def test_quiet_run_keeps_the_text_as_well(self, env) -> None:
+        app, *_ = env
+        order = _add(app, quiet_when="没有逾期件")
+        app.standing.run(order.id)
+        assert "查过了，不是没跑" in app.standing.get(order.id).last_report
+
+    def test_skipped_run_does_not_overwrite(self, env) -> None:
+        app, *_ = env
+        order = _add(app)
+        app.standing.run(order.id)
+        first = app.standing.get(order.id).last_report
+        app.standing.run(order.id)  # 本期已交，跳过
+        assert app.standing.get(order.id).last_report == first
+
+    def test_show_prints_the_last_report(self, env) -> None:
+        app, repl, buf, _, role = env
+        _waiting(app, role, follow_up_at=datetime(2026, 12, 5, 9, 0))
+        repl.handle("/standing add 客户承诺周报 ; 我欠谁 ; daily")
+        repl.handle("/standing run 1")
+        buf.truncate(0), buf.seek(0)
+        repl.handle("/standing show 1")
+        out = buf.getvalue()
+        assert "上次交账" in out
+        assert "逾期等对方回：1 件" in out
+
+    def test_show_before_any_run_explains(self, env) -> None:
+        _app, repl, buf, _, _role = env
+        repl.handle("/standing add 甲 ; 报什么 ; daily")
+        repl.handle("/standing show 1")
+        assert "还没交过账" in buf.getvalue()
+
+    def test_list_points_at_show(self, env) -> None:
+        _app, repl, buf, _, _role = env
+        repl.handle("/standing add 甲 ; 报什么 ; daily")
+        repl.handle("/standing list")
+        assert "/standing show" in buf.getvalue()
+
+    def test_show_counts_as_viewed(self, env) -> None:
+        app, repl, _, _, _role = env
+        _add(app)
+        run_due(app, out=lambda _line: None)
+        repl.handle("/standing show 1")
+        assert app.standing.unread() == []

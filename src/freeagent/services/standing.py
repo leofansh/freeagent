@@ -315,7 +315,11 @@ class StandingService:
 
         counts, body = self._collect(moment)
         quiet = bool(order.quiet_when) and counts == (0, 0, 0)
-        self._repo.mark_run(order.id, period, moment)
+        # 交出去的原文一起落库（V1.310）：只写宿主日志等于没交到人眼前。
+        # 静默的那份也存 —— 「上次查了、没事」本身就是结论。
+        self._repo.mark_run(
+            order.id, period, moment, "\n".join(body),
+        )
         return StandingReport(
             order_id=order.id,
             title=order.title,
