@@ -117,7 +117,14 @@ __all__ = [
 #:      一天一行、主键是日期（同一天多次开工覆盖同一行）；只存数字不存明细。
 #:      为什么值得落库：「成熟度可见」若只有当下那一屏，就分不出「一直
 #:      不拖」和「从拖到不拖」—— 而后者才是秘书在长本事。
-SCHEMA_VERSION = 46
+#: 47 → scorecard_days.closed_7d（近 7 天办成，V1.304 闭环率）。
+#: 48 → scorecard_days.late_closed_7d（近 7 天里**逾期才办成**的件数）。
+#: 49 → scorecard_days.dropped_7d（近 7 天弃掉，**不算办成**）。
+#:      三列一版一列，理由同 v27/v28：ADD COLUMN 没有 IF NOT EXISTS，
+#:      一版塞三条语句要么走域通道（裸 executescript），要么写不出幂等。
+#:      这三格是「滚动件数」，与上面那七格「当下存量」同表不同口径 ——
+#:      刻意放一起：它们是同一次开机算出来的同一件事的两面。
+SCHEMA_VERSION = 49
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -874,6 +881,24 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         "captured INTEGER, "
         "approvals INTEGER, "
         "taken_at TEXT NOT NULL)",
+    ),
+    (
+        "46 → 47：scorecard_days 加「近 7 天办成 / 逾期才办成 / 弃掉」（V1.304）",
+        # 闭环率的日快照。**与当日那两列不同**：那两列是「此刻的存量」，
+        # 这三列是「过去 7 天的滚动件数」—— 一行里两种口径并存是刻意的，
+        # 分开两表会让「同一天的账」要读两处再对齐，而它们本来就是
+        # 同一次开机算出来的东西。
+        #
+        # 可空：加列时历史行没有这三格，读侧按「不知道」处理（不补 0）。
+        "ALTER TABLE scorecard_days ADD COLUMN closed_7d INTEGER",
+    ),
+    (
+        "47 → 48：scorecard_days 加 late_closed_7d（逾期才办成）",
+        "ALTER TABLE scorecard_days ADD COLUMN late_closed_7d INTEGER",
+    ),
+    (
+        "48 → 49：scorecard_days 加 dropped_7d（弃掉，不算办成）",
+        "ALTER TABLE scorecard_days ADD COLUMN dropped_7d INTEGER",
     ),
 )
 

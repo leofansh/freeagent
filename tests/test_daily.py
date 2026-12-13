@@ -188,4 +188,7 @@ class TestMigration:
         # v44（V1.248）：conversations.archived_at —— 归档（收起来，一句不删）。
         # v45（V1.278）：user_name_events 显示名变更留痕。
         # v46（V1.303）：scorecard_days 秘书自评日快照（一天一行）。
-        assert SCHEMA_VERSION == 46
+        # v47-v49（V1.304）：scorecard_days 加 closed_7d / late_closed_7d /
+        # dropped_7d 三列，一版一列（ADD COLUMN 没有 IF NOT EXISTS）。
+        assert SCHEMA_VERSION == 49
+

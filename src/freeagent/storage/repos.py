@@ -1502,6 +1502,13 @@ class ScorecardDay:
     review_open: int | None = None
     captured: int | None = None
     approvals: int | None = None
+    #: 近 7 天**滚动件数**（V1.304）：办成 / 逾期才办成 / 弃掉。
+    #: 与上面七格「当下存量」同表不同口径 —— 它们是同一次开机算的同一件事。
+    #: 可空：V1.303 那批历史行没有这三格（加列不补 0，补 0 等于说「那几天
+    #: 一件也没办成」，而事实是那几天没记）。
+    closed_7d: int | None = None
+    late_closed_7d: int | None = None
+    dropped_7d: int | None = None
 
     @property
     def overdue(self) -> int | None:
@@ -1529,6 +1536,9 @@ class ScorecardRepo(_RepoBase):
         review_open: int | None,
         captured: int | None,
         approvals: int | None,
+        closed_7d: int | None = None,
+        late_closed_7d: int | None = None,
+        dropped_7d: int | None = None,
         ts: datetime,
     ) -> None:
         """覆盖当天那一行（没有就插入）。"""
@@ -1536,7 +1546,8 @@ class ScorecardRepo(_RepoBase):
             self._conn.execute(
                 "INSERT INTO scorecard_days (day, overdue_wait, overdue_promise,"
                 " due_today, memory_total, review_open, captured, approvals,"
-                " taken_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " closed_7d, late_closed_7d, dropped_7d, taken_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(day) DO UPDATE SET"
                 " overdue_wait=excluded.overdue_wait,"
                 " overdue_promise=excluded.overdue_promise,"
@@ -1545,10 +1556,14 @@ class ScorecardRepo(_RepoBase):
                 " review_open=excluded.review_open,"
                 " captured=excluded.captured,"
                 " approvals=excluded.approvals,"
+                " closed_7d=excluded.closed_7d,"
+                " late_closed_7d=excluded.late_closed_7d,"
+                " dropped_7d=excluded.dropped_7d,"
                 " taken_at=excluded.taken_at",
                 (
                     day, overdue_wait, overdue_promise, due_today, memory_total,
-                    review_open, captured, approvals, ts.isoformat(),
+                    review_open, captured, approvals, closed_7d,
+                    late_closed_7d, dropped_7d, ts.isoformat(),
                 ),
             )
 
@@ -1578,6 +1593,9 @@ class ScorecardRepo(_RepoBase):
             review_open=row["review_open"],
             captured=row["captured"],
             approvals=row["approvals"],
+            closed_7d=row["closed_7d"],
+            late_closed_7d=row["late_closed_7d"],
+            dropped_7d=row["dropped_7d"],
         )
 
 

@@ -22,9 +22,16 @@
 from __future__ import annotations
 
 import dataclasses
+from datetime import timedelta
 from typing import Any
 
-__all__ = ["Scorecard", "ScorecardService"]
+from ..domain import TaskState
+
+__all__ = ["CLOSURE_DAYS", "Scorecard", "ScorecardService"]
+
+#: 闭环率的窗口（天）。7 天是刻意的：更短会被一个周末清空，更长则「本周
+#: 办成几件」这种问法对不上；而这个数是给「这周怎么样」用的。
+CLOSURE_DAYS = 7
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -43,6 +50,12 @@ class Scorecard:
     review_open: int | None = 0
     captured: int | None = 0
     approvals: int | None = 0
+    #: 近 ``CLOSURE_DAYS`` 天**滚动件数**（V1.304 闭环率）：
+    #: 办成 / 其中逾期才办成 / 弃掉。弃掉**不算办成** —— 它是「决定不办」，
+    #: 与「办成了」是两件事，合在一起会把放弃包装成成绩。
+    closed_recent: int | None = 0
+    late_closed_recent: int | None = 0
+    dropped_recent: int | None = 0
     gaps: tuple[str, ...] = ()
 
     @property
@@ -71,7 +84,35 @@ class Scorecard:
             tail = "；今天到期几件没算出来"
         else:
             tail = f"；今天到期 {self.due_today} 件"
-        return head + tail
+        return head + tail + self._closure()
+
+    def _closure(self) -> str:
+        """闭环率（V1.304）：近 N 天办成几件、其中几件是逾期才办成、弃掉几件。
+
+        这是「不漏事」唯一能算出**率**的地方，所以措辞要克制：分母只是
+        「这几天关掉的事」，不是「这几天该办的事」—— 后者需要计划基线，
+        本仓没有。把「办成 / 弃掉」分开报，是因为弃掉不是成绩。
+        """
+        if self.closed_recent is None:
+            return "；近几天办成几件没算出来"
+        if self.closed_recent == 0 and not self.dropped_recent:
+            return f"；近 {CLOSURE_DAYS} 天没有关掉的事"
+        late = self.late_closed_recent
+        on_time = (
+            self.closed_recent - late if late is not None else None
+        )
+        text = f"；近 {CLOSURE_DAYS} 天办成 {self.closed_recent} 件"
+        if on_time is None:
+            text += "（其中几件逾期才办成没算出来"
+        elif late:
+            text += f"（逾期才办成 {late}，按期 {on_time}"
+        else:
+            text += "（全部按期"
+        if self.dropped_recent:
+            text += f"，另弃掉 {self.dropped_recent} 件）"
+        else:
+            text += "）"
+        return text
 
     def _no_false(self) -> str:
         parts = [
@@ -113,6 +154,10 @@ class ScorecardService:
         today: Any,
         memory: Any,
         pending: Any,
+        #: 事务仓（:class:`~freeagent.storage.repos.TaskRepo`）。闭环率要按
+        #: 「结束时间落在窗口内」查，那是仓储的能力（``list_closed_between``），
+        #: 不是某个用例的。``None`` = 这一台不报闭环率（说「没算出来」，不报 0）。
+        task_repo: Any = None,
         approvals: Any,
         clock: Any,
         repo: Any = None,
@@ -123,6 +168,7 @@ class ScorecardService:
         self._memory = memory
         self._pending = pending
         self._approvals = approvals
+        self._task_repo = task_repo
         #: 快照仓（:class:`~freeagent.storage.repos.ScorecardRepo`）。
         #: ``None`` = 这一台装配不带趋势；那时 ``record()`` 空转、``trend()``
         #: 不说话 —— 不假装有数据。
@@ -174,6 +220,14 @@ class ScorecardService:
         except Exception:            # noqa: BLE001
             gaps.append("待你点头")
 
+        closed = late = dropped = None
+        try:
+            if self._task_repo is None:
+                raise LookupError("这一台装配没带事务仓")
+            closed, late, dropped = self._closure_counts()
+        except Exception:            # noqa: BLE001
+            gaps.append("近来办成件数")
+
         return Scorecard(
             overdue_wait=wait,
             overdue_promise=promise,
@@ -182,8 +236,36 @@ class ScorecardService:
             review_open=review_open,
             captured=captured,
             approvals=approvals,
+            closed_recent=closed,
+            late_closed_recent=late,
+            dropped_recent=dropped,
             gaps=tuple(gaps),
         )
+
+    def _closure_counts(self) -> tuple[int, int, int]:
+        """近 ``CLOSURE_DAYS`` 天：办成 / 其中逾期才办成 / 弃掉。
+
+        「逾期才办成」的判据只有一条：``completed_at > due_time``。
+        **不用 scheduled_for 判**：排期是「打算哪天做」，与承诺的到期时刻
+        不是一回事（9.1 / 12.6 的区分），拿排期算迟到会把顺延过的事全算成迟到。
+        没设 ``due_time`` 的事**不算迟到也不算按期** —— 没有到期时刻就没有
+        「是否按期」这回事，硬归类是编数据。
+        """
+        now = self._clock.now()
+        # 仓储的区间是**右开**的 ``[start, end)``，而「刚刚关掉的那一件」正好
+        # 落在 ``end == now`` 上 —— 差一秒就把它漏掉，屏上于是显示「没有关掉的
+        # 事」，而用户手边刚点完 /done。这里把右端补一秒，让「此刻」属于窗口。
+        rows = self._task_repo.list_closed_between(
+            now - timedelta(days=CLOSURE_DAYS), now + timedelta(seconds=1)
+        )
+        done = [t for t in rows if t.state is TaskState.DONE]
+        late = sum(
+            1 for t in done
+            if t.due_time is not None and t.completed_at is not None
+            and t.completed_at > t.due_time
+        )
+        dropped = sum(1 for t in rows if t.state is TaskState.DROPPED)
+        return len(done), late, dropped
 
     # -- 落一笔（趋势用） --------------------------------------------------- #
 
@@ -211,6 +293,9 @@ class ScorecardService:
                 review_open=card.review_open,
                 captured=card.captured,
                 approvals=card.approvals,
+                closed_7d=card.closed_recent,
+                late_closed_7d=card.late_closed_recent,
+                dropped_7d=card.dropped_recent,
                 ts=self._clock.now(),
             )
         except Exception:            # noqa: BLE001 —— 见 docstring：永不抛
@@ -241,6 +326,9 @@ class ScorecardService:
             _trend_line("逾期件数", [r.overdue for r in rows]),
             _trend_line("待整理处数", [r.review_open for r in rows]),
             _trend_line("记忆条数", [r.memory_total for r in rows]),
+            # 闭环率（V1.304）：先看「办成」有没有量，再看「逾期才办成」有没有降。
+            _trend_line("近七天办成", [r.closed_7d for r in rows]),
+            _trend_line("其中逾期才办成", [r.late_closed_7d for r in rows]),
         ]
 
 

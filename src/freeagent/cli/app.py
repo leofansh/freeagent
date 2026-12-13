@@ -2289,6 +2289,7 @@ class Repl:
             approvals=self.app.approvals,
             clock=self.app.clock,
             repo=self.app.scorecard_repo,
+            task_repo=self.app.task_repo,
         )
 
     def _cmd_feedback(self, args: list[str]) -> None:

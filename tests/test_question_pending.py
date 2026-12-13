@@ -152,7 +152,9 @@ class TestMigration:
         # v44（V1.248）：conversations.archived_at（归档）。
         # v45（V1.278）：user_name_events（显示名变更留痕，append-only）。
         # v46（V1.303）：scorecard_days（秘书自评日快照，一天一行、只存数字）。
-        assert SCHEMA_VERSION == 46
+        # v47-v49（V1.304）：scorecard_days 加 closed_7d / late_closed_7d /
+        # dropped_7d（闭环率的滚动件数），一版一列。
+        assert SCHEMA_VERSION == 49
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}
@@ -577,3 +579,4 @@ class TestPurge:
         assert store.get(item.credential) is not None      # 过期但还在
         store.purge_expired(older_than_seconds=0)
         assert store.get(item.credential) is None
+
