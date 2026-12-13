@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..app import App
+from ..services import hints
 from . import (
     endpoints_agent,
     endpoints_agent_files,
@@ -129,11 +130,17 @@ READ_ROUTES: dict[str, Callable[..., Any]] = {
     # 一句话起手的前提探测（V1.147）：纯只读、不花模型。前端据此在打字之前
     # 就把「没授权项目 / 没连模型」说出来，不让人白输一句才被拒。
     "/api/agent/intake/ready": endpoints_agent_intake.agent_intake_ready,
-    "/api/today": lambda app, q: serialize.today_payload(
-        app.today.view(),
-        endpoints_read.role_names(app),
-        pending_count=app.pending.count(),
-    ),
+    # 今日页（V1.326）：列表之外还带几行「话」——承诺临期、该催了、今天
+    # 几件事。文案出自 ``services/hints``，与终端 / 每日 9:00 那份同一处，
+    # 免得同一个「快到期」在网页上换个说法。
+    "/api/today": lambda app, q: {
+        **serialize.today_payload(
+            app.today.view(),
+            endpoints_read.role_names(app),
+            pending_count=app.pending.count(),
+        ),
+        "hints": hints.today_hints(app),
+    },
     # 周回顾（6.5 / V1.133）：纯只读，服务层算完窗口，这里只投影。
     "/api/week": lambda app, q: serialize_week.week_payload(
         app.week.view(), endpoints_read.role_names(app)

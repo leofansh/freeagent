@@ -1,6 +1,5 @@
 """启动与视图切换。
 
-
 """
 
 from __future__ import annotations
@@ -213,6 +212,7 @@ async function load(next) {
       const data = await api("/api/today");
       if (superseded()) return;
       renderList(data, "今天没有排进来的事务。在上面记下一件事并填日期，就会排进来；已有事务打开后可排到今天。");
+      (data.hints || []).reverse().forEach((l) => root.insertBefore(el("div", "note", esc(l)), root.firstChild)); // V1.326：文案同 services/hints
       await mountAdvisor(root, () => !superseded());
     } else if (view === "roles") {
       const data = await api("/api/roles");

@@ -41,6 +41,7 @@ from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
 from ..services.focus import Focus, FocusState, focus_of
+from ..services.hints import brief_line, promise_due_line, waiting_due_line
 from ..services.intent import (
     DEFER_REPLY,
     UNDO_EMPTY_REPLY,
@@ -5410,79 +5411,6 @@ def _force_utf8_streams() -> None:
             pass
 
 
-def waiting_due_line(app) -> str:
-    """该催的那几件（V1.325）：跟进日过了的等候，一句；没有就空串。
-
-    排序层早就在算 ``OVERDUE_WAIT``，但那条信号只在排序里体现 —— 一件
-    排到第五位的事务，用户看不出「它是被该催了才排上来的」。承诺那一行
-    管「我欠别人」，这一行管反向的「别人欠我」，两边对称。
-
-    三条边界：**只读**（不动状态、不发草稿）、**判据与排序层同一个**
-    （``waiting_on.follow_up_at`` 已过；不新造窗口）、**只说一句**
-    （前两件带标题与等待对象，多的只报数）。
-    """
-    svc = getattr(app, "tasks", None)
-    if svc is None:
-        return ""
-    try:
-        now = app.clock.now()
-        items = [
-            task
-            for task in svc.list_open()
-            if task.waiting_on is not None
-            and task.waiting_on.follow_up_at is not None
-            and task.waiting_on.follow_up_at <= now
-        ]
-        if not items:
-            return ""
-        items.sort(key=lambda t: t.waiting_on.follow_up_at)
-        parts: list[str] = []
-        for task in items[:2]:
-            waited = now - task.waiting_on.follow_up_at
-            days = waited.days
-            span = f"已过 {days} 天" if days >= 1 else f"已过 {max(1, waited.seconds // 3600)} 小时"
-            parts.append(f"{task.title}（等{task.waiting_on.who_or_what}，{span}）")
-        more = f" 等 {len(items)} 件" if len(items) > 2 else ""
-        return f"该催了：{len(items)} 件（{'；'.join(parts)}{more}）—— /nudge 出草稿"
-    except Exception as exc:  # noqa: BLE001 —— 见 docstring 最后一句
-        log.info("【该催】等候读不出来：%s", exc)
-        return "该催了：判断不了（读不出来），/nudge 可手动看"
-
-
-def promise_due_line(app) -> str:
-    """承诺临期那一行（V1.319）：N 小时内到期几条，一句；没有就空串。
-
-    为什么挂在这里而不是只留在 ``/promise`` 列表里：``/promise`` 是
-    **人想起来才去看** 的地方，而「答应别人的事快到期了」恰恰是最容易
-    被忘掉的那一类 —— 它不在自己的待办里，它在**别人脑子里**。所以
-    借两处每天都出现的地方露面：``/today`` 屏尾与每天 9:00 的 ``run-due``。
-
-    三条边界：**只读**（不改状态、不判违约）、**只说一句**（几条都只报数，
-    前两条带上人名与那句话）、**坏了自己吞**（今天视图与宿主日志都不为
-    一格陪葬；读不出来时明说判不了，而不是安静显示「没有」）。
-    """
-    svc = getattr(app, "promise", None)
-    if svc is None:
-        return ""
-    try:
-        items = svc.due_soon()
-        if not items:
-            return ""
-        names = {c.id: c.name for c in svc.contacts()}
-        parts: list[str] = []
-        for item in items[:2]:
-            who = names.get(item.contact_id or "", "")
-            parts.append(f"{who} · {item.statement}" if who else item.statement)
-        more = f" 等 {len(items)} 条" if len(items) > 2 else ""
-        return (
-            f"承诺：{DUE_SOON_HOURS} 小时内到期 {len(items)} 条"
-            f"（{'；'.join(parts)}{more}）—— 看一眼：/promise"
-        )
-    except Exception as exc:  # noqa: BLE001 —— 见 docstring 最后一句
-        log.info("【承诺】临期读不出来：%s", exc)
-        return "承诺：判断不了这两天有没有到期的（读不出来），/promise 可手动看"
-
-
 #: 飞书桥接的单实例锁端口（与 ``feishu.bridge.DEFAULT_LOCK_PORT`` 同值）。
 #:
 #: 刻意在这里写死一个常量、而不是 import bridge —— 宿主检查（每天 9:00
@@ -5553,25 +5481,12 @@ def run_due(app, *, out=None, verbose: bool = False) -> int:
     waiting_due = waiting_due_line(app)
     if waiting_due:
         say(waiting_due)
-    # 晨报抬头（V1.322）：每天 9:00 这条是「主动上门」的唯一时刻，先说清
-    # 今天到底有多少事。**只报 TodayView 已有的数**，不另算逾期 ——
-    # 一旦这里自己算一遍「什么算逾期」，就会与 /today 的口径漂移。
-    try:
-        view = app.today.view()
-        extras: list[str] = []
-        if view.unscheduled_count:
-            extras.append(f"另有 {view.unscheduled_count} 条没排期")
-        if view.future_count:
-            when = f"，最早 {view.earliest_future}" if view.earliest_future else ""
-            extras.append(f"{view.future_count} 条排在后面{when}")
-        tail = "；" + "；".join(extras) if extras else ""
-        # 空的一天不说（V1.322 与 V1.308 的静默原则对齐）：日志里每天一句
-        # 「0 件事」会稀释真正该看的那几行。抬头只在**有内容**时出现。
-        if view.items or extras:
-            say(f"今天 · {view.day} · {len(view.items)} 件事{tail}")
-    except Exception as exc:  # noqa: BLE001 —— 日志不为抬头陪葬
-        log.info("【run-due】今天视图读不出来：%s", exc)
-        say("今天：读不出来（今天视图查询失败），/today 可手动看")
+    # 晨报抬头（V1.322；V1.326 起文案与 Web 共用 services/hints）：
+    # 每天 9:00 这条是「主动上门」的唯一时刻，先说清今天到底有多少事。
+    # **只报 TodayView 已有的数**，不另算逾期；空的一天不说话（静默契约）。
+    brief = brief_line(app)
+    if brief:
+        say(brief)
     svc = getattr(app, "standing", None)
     if svc is None:
         say("这一台装配里没有接常设指令（App.standing 为空）。")

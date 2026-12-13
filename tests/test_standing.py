@@ -392,6 +392,15 @@ class TestCli:
 class TestRunDue:
     """宿主一次性检查：跑完就退，摘要行必出，静默的只记账不出声。"""
 
+    @pytest.fixture(autouse=True)
+    def _bridge_running(self, monkeypatch) -> None:
+        # run-due 会探一次飞书桥接（V1.318），探不到就多说一行。那是**这台
+        # 机器此刻的状态**，不该拿来决定「静默」这条契约 —— 否则同一份代码
+        # 在桥接开着的机器上绿、关着的机器上红。这里固定成「在跑」。
+        monkeypatch.setattr(
+            "freeagent.cli.app._feishu_bridge_running", lambda *a, **k: True
+        )
+
     def test_nothing_due_is_silent(self, env) -> None:
         app, *_ = env
         _add(app)
