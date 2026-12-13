@@ -283,10 +283,15 @@ class Config:
     #: 再把它默认打开。**量出来的结论就照着量，别凭「架构上更该这样」。**
     llm_view_routing: bool = False
     #: 让**模型**做开放说法的意图粗分类（``LLMProvider.classify_intent``）。
-    #: **默认关。** 与 :attr:`llm_view_routing` 同一条纪律：开关默认取值必须
-    #: 有探针数字支撑，量出模型没赢就保持关；不进设置页。规则意图基线
-    #: （招呼闸 / read_intent）始终在线，离线 / 降级时行为不变。
-    llm_intent_routing: bool = False
+    #: **V1.332 起默认开。** 与 :attr:`llm_view_routing` 同一条纪律：默认
+    #: 取值必须有探针数字支撑 —— 翻默认的依据是 2026-12-14 的 99 条复测：
+    #: 规则 79%、模型原始 95%、对账后 85%（**主线口径不含委派 94% vs 79%**），
+    #: 两套误记均为 0，模型 unknown 14%。规则意图基线（招呼闸 / read_intent）
+    #: 始终在前，离线 / 降级 / 关掉时行为逐字一致。
+    #:
+    #: 代价写明：每句自由文本多一次模型往返（超时 20s，失败回落规则），
+    #: 且 unknown 变多意味着**多问一句**而不是多记一条 —— 这是刻意的方向。
+    llm_intent_routing: bool = True
     #: 允许委派到的项目目录（绝对路径）。**空 = 禁用委派**。
     #:
     #: 这是整个委派链路最硬的安全约束：链路的终点是「在你的机器上执行代码」，
@@ -516,7 +521,8 @@ def load_config(home: str | Path | None = None) -> Config:
         allow_fallback=allow_fallback,
         # 缺省 False：这条路上实测没赢（见字段注释），所以「没配」= 不开。
         llm_view_routing=bool(llm.get("view_routing", False)),
-        llm_intent_routing=bool(llm.get("intent_routing", False)),
+        # 缺省 True（V1.332 翻默认）；显式写 false 仍尊重 —— 那是用户自己的选择。
+        llm_intent_routing=bool(llm.get("intent_routing", True)),
         delegate_projects=tuple(delegate_projects),
         delegate_browse_roots=tuple(delegate_browse_roots),
         delegate_model=delegate_model,

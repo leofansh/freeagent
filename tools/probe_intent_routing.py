@@ -184,6 +184,22 @@ def main() -> int:
     rc_ok = scored["对账后"].correct
     print(f"\n  原始差值：{l_ok - r_ok:+d}　对账差值：{rc_ok - r_ok:+d}")
 
+    #: **主线口径**：委派在**意图分类之前**就被接走了 —— Repl 走
+    #: ``_maybe_delegation``、Web 走 ``wants_code_change``，两边都问模型
+    #: 「这是不是要我改代码」。所以「对账把委派压回记事」这 10 条**不会
+    #: 发生在主线上**，把它们算进对账失分，量的是一个不存在的路径。
+    #: 剔掉这一格再看对账命中率，才是用户实际感受到的那个数。
+    main_cases = [c for c in GOLDEN if c.expect is not IntentKind.DELEGATION]
+    main_rules = sum(1 for c in main_cases if rules_actual[c.text] == c.expect)
+    main_reconciled = sum(
+        1 for c in main_cases if llm_reconciled[c.text] == c.expect
+    )
+    print(
+        f"  主线口径（不含委派 {len(GOLDEN) - len(main_cases)} 条）："
+        f"规则 {main_rules}/{len(main_cases)}　"
+        f"对账 {main_reconciled}/{len(main_cases)}"
+    )
+
     #: 分项对账表：看清模型赢在哪一格、规则输在哪一格。总准确率只给一个
     #: 平均数，掩盖「委派全输 / 提问不输」这类结构差异；分项是翻默认决策的依据。
     cats = sorted(set().union(*(set(s.per_category) for s in scored.values())))

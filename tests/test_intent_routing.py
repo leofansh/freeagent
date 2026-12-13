@@ -160,11 +160,36 @@ class TestDegradation:
 
 
 # --------------------------------------------------------------------------- #
-# 开关：默认关，且刻意不进设置页
+# 开关：V1.332 起默认开（数字依据见 config 字段注释），刻意不进设置页
 # --------------------------------------------------------------------------- #
 class TestSwitch:
-    def test_config_default_is_off(self):
-        assert Config().llm_intent_routing is False
+    def test_config_default_is_on(self):
+        """V1.332 翻默认：99 条复测规则 79% / 模型原始 95% / 对账后 85%、
+        主线口径 94%，两套误记 0 —— 量出模型赢了，就该按纪律翻。"""
+        assert Config().llm_intent_routing is True
+
+    def test_missing_key_in_config_file_means_on(self, tmp_path):
+        """老配置里没有这个键 = 没表过态 → 跟着新默认走。"""
+        home = tmp_path / "old"
+        home.mkdir()
+        (home / "config.json").write_text(
+            '{"llm": {"provider": "deepseek"}}', encoding="utf-8"
+        )
+        from freeagent.config import load_config
+
+        assert load_config(home).llm_intent_routing is True
+
+    def test_explicit_off_is_respected(self, tmp_path):
+        """显式写 false 是用户自己的选择，升级不许替他扳回来。"""
+        home = tmp_path / "off"
+        home.mkdir()
+        (home / "config.json").write_text(
+            '{"llm": {"provider": "deepseek", "intent_routing": false}}',
+            encoding="utf-8",
+        )
+        from freeagent.config import load_config
+
+        assert load_config(home).llm_intent_routing is False
 
     def test_flag_round_trips_through_config_file(self, tmp_path):
         home = tmp_path / "home"

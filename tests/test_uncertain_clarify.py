@@ -117,8 +117,8 @@ def _repl(tmp_path, llm, *, routing=True) -> tuple[Repl, io.StringIO, App]:
 
     a = build_app(tmp_path / "r.db", llm=llm)
     # ``Config`` 是 frozen 的：要改开关就换一份，别去改字段。
-    if routing:
-        a.config = replace(a.config, llm_intent_routing=True)
+    # V1.332 起默认开，所以关掉这一路也必须**显式**写 False。
+    a.config = replace(a.config, llm_intent_routing=routing)
     buf = io.StringIO()
     return Repl(a, out=buf), buf, a
 
