@@ -110,3 +110,27 @@ class TestPointerStillWins:
         repl._natural("记错了")
         assert [t.title for t in app.tasks.list_all()] == ["更早的一件事"]
         assert UNDO_EMPTY_REPLY in buf.getvalue()
+class TestWebPathColdStart:
+    """Web / 飞书走 ``ChatService.respond`` —— 刷新页面后也要能撤（V1.324）。"""
+
+    def _add(self, app, role, title):
+        return app.tasks.create(title, [role.id])
+
+    def test_single_recent_capture_is_dropped(self, env) -> None:
+        app, role, _ = env
+        self._add(app, role, "周三前给报价")
+        reply = app.chat.respond("记错了")
+        assert app.tasks.list_all() == []
+        assert "撤掉了" in reply.text
+
+    def test_two_recent_captures_refuse_to_guess(self, env) -> None:
+        app, role, _ = env
+        self._add(app, role, "第一件")
+        self._add(app, role, "第二件")
+        reply = app.chat.respond("记错了")
+        assert len(app.tasks.list_all()) == 2
+        assert UNDO_RECENT_AMBIGUOUS_REPLY in reply.text
+
+    def test_nothing_recent_says_so(self, env) -> None:
+        app, _, _ = env
+        assert UNDO_EMPTY_REPLY in app.chat.respond("记错了").text

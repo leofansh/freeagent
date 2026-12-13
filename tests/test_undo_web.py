@@ -22,7 +22,7 @@ from freeagent.app import build_app
 from freeagent.domain import FreeAgentError
 from freeagent.services.chat import ChatReplyKind
 from freeagent.services.clock import FrozenClock
-from freeagent.services.intent import UNDO_AMBIGUOUS_REPLY, UNDO_EMPTY_REPLY
+from freeagent.services.intent import UNDO_AMBIGUOUS_REPLY
 from freeagent.services.sorting import EnergyWindows
 
 NOW = datetime(2026, 12, 9, 9, 0)
@@ -49,12 +49,14 @@ class TestUndoInChat:
         assert reply.text.startswith("撤掉了")
         assert "报价单" in reply.text
 
-    def test_no_ids_means_nothing_to_undo(self, env) -> None:
+    def test_no_ids_falls_back_to_the_recent_one(self, env) -> None:
+        """没有 context_ids（刷新 / 换设备）不再直接说「没东西可撤」（V1.324）：
+        回库找最近十分钟那条，恰好一条就撤。"""
         app, role = env
         _task(app, role)
         reply = app.chat.respond("记错了")
-        assert reply.text == UNDO_EMPTY_REPLY
-        assert len(app.tasks.list_all()) == 1
+        assert reply.text.startswith("撤掉了")
+        assert app.tasks.list_all() == []
 
     def test_several_ids_refuses_to_guess(self, env) -> None:
         """上一轮列了七条，说「记错了」—— 猜一条就等于删错一条。"""

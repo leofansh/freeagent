@@ -52,6 +52,8 @@ from ..services.intent import (
     is_greeting,
     is_undo,
     pleasantry_reply,
+    UNDO_RECENT_AMBIGUOUS_REPLY,
+    UNDO_RECENT_MINUTES,
 )
 
 if TYPE_CHECKING:  # 环：capability 要 ChatReply，这里只出现在标注里
@@ -526,7 +528,9 @@ class ChatService:
         """撤掉上一轮答复里的**那一条**（V1.317）。撤不到就说为什么。"""
         ids = [str(i) for i in context_ids if str(i)]
         if not ids:
-            return ChatReply(ChatReplyKind.ANSWER, UNDO_EMPTY_REPLY, suggestions=CAN_DO)
+            # 客户端没回传（刷新过页面 / 换了设备 / 首轮）时回库找（V1.324）：
+            # 与终端 V1.323 同一口径 —— 十分钟窗口、恰好一条才动手。
+            return self._undo_recent_capture()
         if len(ids) > 1:
             return ChatReply(
                 ChatReplyKind.CLARIFY, UNDO_AMBIGUOUS_REPLY, suggestions=CAN_DO
@@ -539,6 +543,36 @@ class ChatService:
         return ChatReply(
             ChatReplyKind.ANSWER,
             f"撤掉了：{gone.title}\n（刚才记的那条已经删了；要重新记，把原话再说一遍就行。）",
+            suggestions=CAN_DO,
+        )
+
+    def _undo_recent_capture(self) -> ChatReply:
+        """上一轮 id 丢了也认「记错了」（V1.324）：回库找最近十分钟那条。
+
+        与终端 ``Repl._undo_recent_capture`` 同一条口径：十分钟窗口、
+        **恰好一条才动手**、多了拒绝猜。Web 与飞书都走这里，所以
+        「刷新一下页面就不能撤了」这个洞在这里补，而不是在页面里补。
+        """
+        since = self._clock.now() - timedelta(minutes=UNDO_RECENT_MINUTES)
+        try:
+            candidates = self._tasks.created_since(since)
+        except Exception as exc:  # noqa: BLE001 —— 查不出来就如实说
+            return ChatReply(ChatReplyKind.CANNOT, f"刚才记了什么：现在查不出来（{exc}）。")
+        if not candidates:
+            return ChatReply(ChatReplyKind.ANSWER, UNDO_EMPTY_REPLY, suggestions=CAN_DO)
+        if len(candidates) > 1:
+            return ChatReply(
+                ChatReplyKind.CLARIFY, UNDO_RECENT_AMBIGUOUS_REPLY, suggestions=CAN_DO
+            )
+        task = candidates[0]
+        try:
+            gone = self._tasks.delete_task(task.id)
+        except FreeAgentError as exc:
+            return ChatReply(ChatReplyKind.CANNOT, f"这条现在撤不掉：{exc}")
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"撤掉了：{gone.title}\n"
+            f"（{UNDO_RECENT_MINUTES} 分钟内刚记的那条已经删了；要重新记，把原话再说一遍就行。）",
             suggestions=CAN_DO,
         )
 
