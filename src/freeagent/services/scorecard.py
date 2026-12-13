@@ -93,10 +93,14 @@ class Scorecard:
 
 
 class ScorecardService:
-    """读三个方向、算一屏数。**构造只为读**，没有写入口。
+    """读三个方向、算一屏数；可选地把当天那笔记下来（趋势用）。
 
     依赖都用现成服务（不自己拼 SQL），理由同 :meth:`NudgeService.targets`：
     同一件事只留一份口径，自评才不会变成第二个真相。
+
+    **只有 ``record()`` 会写库**，而且只写 ``scorecard_days`` 一行数字
+    （同一天覆盖同一行）。``snapshot()`` 与 ``trend()`` 都是只读 ——
+    「看一眼自评」绝不能顺手改台账。
     """
 
     #: 待整理 = 「好久没动静」候选 + 内容相近对子 + 只差一处处子。
@@ -111,6 +115,7 @@ class ScorecardService:
         pending: Any,
         approvals: Any,
         clock: Any,
+        repo: Any = None,
     ) -> None:
         self._clock = clock
         self._nudge = nudge
@@ -118,6 +123,10 @@ class ScorecardService:
         self._memory = memory
         self._pending = pending
         self._approvals = approvals
+        #: 快照仓（:class:`~freeagent.storage.repos.ScorecardRepo`）。
+        #: ``None`` = 这一台装配不带趋势；那时 ``record()`` 空转、``trend()``
+        #: 不说话 —— 不假装有数据。
+        self._repo = repo
 
     def snapshot(self) -> Scorecard:
         gaps: list[str] = []
@@ -175,3 +184,81 @@ class ScorecardService:
             approvals=approvals,
             gaps=tuple(gaps),
         )
+
+    # -- 落一笔（趋势用） --------------------------------------------------- #
+
+    def record(self) -> bool:
+        """把当天的数记一行（同一天覆盖同一行）。写成功返回 ``True``。
+
+        **永不抛**：它挂在开工流程上，一条趋势账记不上不该让秘书开不了工。
+        失败返回 ``False``，由调用方决定要不要说一句 —— 而大多数情况下
+        不说也合理（明天还会再记一次）。
+
+        算不出来的那项**落 NULL 而不是 0**：趋势线上 ``NULL`` 是断点，
+        0 是「确实没有」；把「没算出来」记成 0，一条下跌的线可能只是
+        那一天库坏了。
+        """
+        if self._repo is None:
+            return False
+        card = self.snapshot()
+        try:
+            self._repo.save(
+                self._clock.today().isoformat(),
+                overdue_wait=card.overdue_wait,
+                overdue_promise=card.overdue_promise,
+                due_today=card.due_today,
+                memory_total=card.memory_total,
+                review_open=card.review_open,
+                captured=card.captured,
+                approvals=card.approvals,
+                ts=self._clock.now(),
+            )
+        except Exception:            # noqa: BLE001 —— 见 docstring：永不抛
+            return False
+        return True
+
+    # -- 趋势 --------------------------------------------------------------- #
+
+    def trend(self, days: int = 7) -> list[str]:
+        """近 ``days`` 天的两条线：逾期件数、待整理处数。读不出来就直说。
+
+        只画两样，理由：这两样是「秘书有没有长本事」的直接读数
+        （漏没漏事、账乱不乱）；今天到期与待归属每天随工作量抖动，
+        画出来只是噪音。
+        """
+        if self._repo is None:
+            return []
+        try:
+            rows = self._repo.recent(days, upto=self._clock.today().isoformat())
+        except Exception:            # noqa: BLE001
+            return ["（近几天的记录这次读不出来 —— 不是没变化，是没读到。）"]
+        if len(rows) < 2:
+            return [
+                f"（趋势要看两天以上：今天这笔已经记下了，"
+                f"过几天再敲 /scorecard 就能看出走向。）"
+            ]
+        return [
+            _trend_line("逾期件数", [r.overdue for r in rows]),
+            _trend_line("待整理处数", [r.review_open for r in rows]),
+            _trend_line("记忆条数", [r.memory_total for r in rows]),
+        ]
+
+
+def _trend_line(label: str, values: list[int | None]) -> str:
+    """一条趋势线。``None`` 画成「—」，不补 0、也不跳过那一天。
+
+    跳过会让人以为那几天没数据是「没变化」；补 0 更糟 —— 那是在编数据。
+    """
+    shown = " → ".join("—" if v is None else str(v) for v in values)
+    known = [v for v in values if v is not None]
+    if len(known) < 2:
+        verdict = "还看不出走向"
+    elif known[-1] < known[0]:
+        verdict = "往下走"
+    elif known[-1] > known[0]:
+        verdict = "往上走"
+    elif len(set(known)) == 1:
+        verdict = "持平"
+    else:
+        verdict = "有起伏"
+    return f"近 {len(values)} 天{label}：{shown}（{verdict}）"

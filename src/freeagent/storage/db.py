@@ -113,7 +113,11 @@ __all__ = [
 #:      append-only 事件表：记 old / new / 依据 / 谁改的 / 时间，不覆盖旧值。
 #:      与 link / merge 的 evidence 同款纪律：「这个人叫什么」也是断言，
 #:      将来要能回指「当初凭什么这么叫」。
-SCHEMA_VERSION = 45
+#: 46 → scorecard_days（秘书自评的日快照，V1.303）。
+#:      一天一行、主键是日期（同一天多次开工覆盖同一行）；只存数字不存明细。
+#:      为什么值得落库：「成熟度可见」若只有当下那一屏，就分不出「一直
+#:      不拖」和「从拖到不拖」—— 而后者才是秘书在长本事。
+SCHEMA_VERSION = 46
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -849,6 +853,27 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         "evidence TEXT NOT NULL, "
         "linked_by TEXT NOT NULL DEFAULT '', "
         "created_at TEXT NOT NULL)",
+    ),
+    (
+        "45 → 46：scorecard_days（秘书自评的日快照，V1.303）",
+        # 一天一行，主键是日期：同一天开几次工都是同一行（upsert 覆盖），
+        # 行数不会随开工次数膨胀 —— 「开工」是每天都会发生的事，
+        # 拿它当写入时机就必须保证幂等，否则一个月就多出几十行。
+        #
+        # 只存数字，不存明细：明细（哪些件、哪些对子）当天在 /scorecard
+        # 与 /memory review 上看得见，留在这里只会变成一份会过期的副本。
+        # 可空：算不出来的那项落 NULL 而不是 0 —— 0 与「没算出来」
+        # 在趋势线上是两件事（一个是不拖了，一个是不知道）。
+        "CREATE TABLE IF NOT EXISTS scorecard_days ("
+        "day TEXT PRIMARY KEY NOT NULL, "
+        "overdue_wait INTEGER, "
+        "overdue_promise INTEGER, "
+        "due_today INTEGER, "
+        "memory_total INTEGER, "
+        "review_open INTEGER, "
+        "captured INTEGER, "
+        "approvals INTEGER, "
+        "taken_at TEXT NOT NULL)",
     ),
 )
 

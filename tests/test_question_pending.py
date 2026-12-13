@@ -151,7 +151,8 @@ class TestMigration:
         # 从位置（chat_id）换成会话 id（session_key），走新开的 _PY_STEPS 通道；
         # v44（V1.248）：conversations.archived_at（归档）。
         # v45（V1.278）：user_name_events（显示名变更留痕，append-only）。
-        assert SCHEMA_VERSION == 45
+        # v46（V1.303）：scorecard_days（秘书自评日快照，一天一行、只存数字）。
+        assert SCHEMA_VERSION == 46
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}

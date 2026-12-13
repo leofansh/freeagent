@@ -187,4 +187,5 @@ class TestMigration:
         # 幂等 SQL**（SQLite 没有条件 DDL），故走新开的 _PY_STEPS 通道。
         # v44（V1.248）：conversations.archived_at —— 归档（收起来，一句不删）。
         # v45（V1.278）：user_name_events 显示名变更留痕。
-        assert SCHEMA_VERSION == 45
+        # v46（V1.303）：scorecard_days 秘书自评日快照（一天一行）。
+        assert SCHEMA_VERSION == 46

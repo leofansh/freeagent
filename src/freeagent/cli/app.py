@@ -609,6 +609,10 @@ class Repl:
         report = self._startup_report()
         if report:
             self._say(report)
+        # 日快照（V1.303）：开工时把今天的数记一笔，趋势才有料。
+        # **先记再进主循环**，且不因为记不上就说一句 —— 它只是天气记录，
+        # 不是「今天能不能开工」的条件（record() 自己永不抛）。
+        self._scorecard().record()
         while True:
             try:
                 line = input("> ").strip()
@@ -2251,14 +2255,7 @@ class Repl:
         「误记率」同理 —— 它靠回归钉住（2693 条），不在运行时算，
         屏上要说清这一点，否则会被当成「没测过」。
         """
-        card = ScorecardService(
-            nudge=self.app.nudge,
-            today=self.app.today,
-            memory=self.app.memory,
-            pending=self.app.pending,
-            approvals=self.app.approvals,
-            clock=self.app.clock,
-        ).snapshot()
+        card = self._scorecard().snapshot()
         self._say("秘书自评 · 三条验收，今天这几笔（只读，不改任何东西）")
         self._say("")
         for line in card.lines():
@@ -2270,9 +2267,28 @@ class Repl:
         if card.gaps:
             self._say(f"（这几项这次读不出来：{'、'.join(card.gaps)}"
                       f" —— 不是 0，是没算出来。）")
+        # 趋势（V1.303）：一天一行的数字，只画两样 —— 漏没漏事、账乱不乱。
+        for line in self._scorecard().trend():
+            self._say(line)
         self._say(
-            "数只看当下，不累计：误记率靠回归测试钉住，不在运行时算；"
-            "要看趋势，隔几天再敲一次。"
+            "数只看当下，不累计：误记率靠回归测试钉住，不在运行时算。"
+        )
+
+    def _scorecard(self) -> ScorecardService:
+        """自评服务的唯一构造点。
+
+        `/scorecard` 与开工记账**必须共用同一个构造**：两处各建一个，
+        迟早出现「屏上这三行」与「库里那一行」口径不同 —— 而那正是
+        趋势最不能有的错（它会把一次装配失误画成一次进步）。
+        """
+        return ScorecardService(
+            nudge=self.app.nudge,
+            today=self.app.today,
+            memory=self.app.memory,
+            pending=self.app.pending,
+            approvals=self.app.approvals,
+            clock=self.app.clock,
+            repo=self.app.scorecard_repo,
         )
 
     def _cmd_feedback(self, args: list[str]) -> None:

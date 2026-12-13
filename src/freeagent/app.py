@@ -56,6 +56,7 @@ from .storage.repos import (
     PromiseRepo,
     RecordRepo,
     RoleRepo,
+    ScorecardRepo,
     TaskRepo,
     WorkbenchProjectRepo,
     WorkbenchTurnRepo,
@@ -124,6 +125,9 @@ class App:
     #: 待批/待答（12.8）。装配里只有一个实例，``has_pending`` 与自评**共用它**：
     #: 「桌上几件等你点头」必须只有一份读取口径（V1.302）。
     approvals: ApprovalStore | None = None
+    #: 秘书自评的日快照（V1.303）。一天一行，只存数字 —— 见
+    #: :class:`~freeagent.storage.repos.ScorecardRepo`。
+    scorecard_repo: ScorecardRepo | None = None
     #: 安静窗口（9.8）。``None`` = 不启用。与 ``energy_windows`` **并列而不嵌套**——
     #: 见 :class:`~freeagent.config.Config` 与设计文档 9.8 的「为什么不复用」。
     quiet_hours: QuietHours | None = None
@@ -373,6 +377,8 @@ def build_app(
     contact_repo = ContactRepo(conn)
     promise_repo = PromiseRepo(conn)
     daily_digest_repo = DailyDigestRepo(conn)
+    # 秘书自评的日快照（V1.303）：纯存取，没有业务判断，装配在这里就够。
+    scorecard_repo = ScorecardRepo(conn)
     # 到点提醒的去重令牌（V1.234，表 reminder_sends）：与 daily_digests
     # 同一条占坑语义的另一半。跨进程去重必须原子占坑 —— V1.233 真机
     # 事故（同一天总览连推四条）的根因就是先查后写，这一类到此铲完。
@@ -547,6 +553,7 @@ def build_app(
         record_repo=record_repo,
         artifact_repo=artifact_repo,
         daily_digests=daily_digest_repo,
+        scorecard_repo=scorecard_repo,
         turn_repo=turn_repo,
         project_repo=project_repo,
         chat_session_repo=chat_session_repo,

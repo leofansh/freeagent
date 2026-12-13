@@ -50,6 +50,8 @@ __all__ = [
     "PromiseRepo",
     "WorkbenchProjectRepo",
     "LearningItemRepo",
+    "ScorecardDay",
+    "ScorecardRepo",
 ]
 
 _TERMINAL_VALUES = (TaskState.DONE.value, TaskState.DROPPED.value)
@@ -1477,6 +1479,106 @@ class DailyDigestRepo(_RepoBase):
         """
         with self._tx():
             self._conn.execute("DELETE FROM daily_digests WHERE day = ?", (day,))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ScorecardDay:
+    """一天的秘书自评数字（表 ``scorecard_days``）。
+
+    **只有数字，没有明细。** 明细（哪些件在拖、哪些对子像）当天在
+    ``/scorecard`` 与 ``/memory review`` 上看得见；把它抄进来只会得到
+    一份会过期的副本，而读到过期副本的人没有理由怀疑它。
+
+    各字段可空：算不出来的那一项落 ``NULL`` 而不是 0。趋势线上
+    ``None`` 是断点（画不出来的那天），0 是「确实没有」—— 混在一起的
+    后果是「从不知道变成不拖了」看起来像进步。
+    """
+
+    day: str
+    overdue_wait: int | None = None
+    overdue_promise: int | None = None
+    due_today: int | None = None
+    memory_total: int | None = None
+    review_open: int | None = None
+    captured: int | None = None
+    approvals: int | None = None
+
+    @property
+    def overdue(self) -> int | None:
+        if self.overdue_wait is None or self.overdue_promise is None:
+            return None
+        return self.overdue_wait + self.overdue_promise
+
+
+class ScorecardRepo(_RepoBase):
+    """秘书自评的日快照（V1.303，表 ``scorecard_days``）。
+
+    一天一行、主键是日期：同一天开几次工都是**同一行被覆盖**。
+    这一点不是顺手写的 —— 「开工时记一笔」意味着一天可能记很多次，
+    不做幂等，一个月就是几十行，而趋势图上会出现一堆同一天的尖点。
+    """
+
+    def save(
+        self,
+        day: str,
+        *,
+        overdue_wait: int | None,
+        overdue_promise: int | None,
+        due_today: int | None,
+        memory_total: int | None,
+        review_open: int | None,
+        captured: int | None,
+        approvals: int | None,
+        ts: datetime,
+    ) -> None:
+        """覆盖当天那一行（没有就插入）。"""
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO scorecard_days (day, overdue_wait, overdue_promise,"
+                " due_today, memory_total, review_open, captured, approvals,"
+                " taken_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(day) DO UPDATE SET"
+                " overdue_wait=excluded.overdue_wait,"
+                " overdue_promise=excluded.overdue_promise,"
+                " due_today=excluded.due_today,"
+                " memory_total=excluded.memory_total,"
+                " review_open=excluded.review_open,"
+                " captured=excluded.captured,"
+                " approvals=excluded.approvals,"
+                " taken_at=excluded.taken_at",
+                (
+                    day, overdue_wait, overdue_promise, due_today, memory_total,
+                    review_open, captured, approvals, ts.isoformat(),
+                ),
+            )
+
+    def recent(self, days: int, *, upto: str) -> list[ScorecardDay]:
+        """最近 ``days`` 天（含 ``upto`` 当天）的快照，**按日期升序**。
+
+        按日期升序是因为它只服务于「趋势」：调用方要的是从旧到新的一条线，
+        自己 reverse 一次没有意义。缺的日子**不补行** —— 补 0 就是编数据。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM scorecard_days WHERE day <= ?"
+            " ORDER BY day DESC LIMIT ?",
+            (upto, max(1, int(days))),
+        ).fetchall()
+        out = [self._from_row(r) for r in rows]
+        out.reverse()
+        return out
+
+    @staticmethod
+    def _from_row(row: sqlite3.Row) -> ScorecardDay:
+        return ScorecardDay(
+            day=row["day"],
+            overdue_wait=row["overdue_wait"],
+            overdue_promise=row["overdue_promise"],
+            due_today=row["due_today"],
+            memory_total=row["memory_total"],
+            review_open=row["review_open"],
+            captured=row["captured"],
+            approvals=row["approvals"],
+        )
 
 
 class ReminderSendsRepo(_RepoBase):
