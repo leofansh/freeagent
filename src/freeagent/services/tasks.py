@@ -23,6 +23,7 @@ from ..domain import (
 )
 from ..storage.repos import RecordRepo, TaskRepo
 from .clock import Clock
+from .corrections import FIELD_EDIT, CorrectionLedger
 from .recurrence import RecurrenceError, RecurrenceRule, parse_rule
 
 __all__ = [
@@ -38,6 +39,11 @@ _T = TypeVar("_T")
 
 def _replace(obj: _T, **changes: object) -> _T:
     return cast(_T, dataclasses.replace(obj, **changes))
+
+
+def _fmt_moment(value: datetime | None) -> str:
+    """台账里的时间一律 ISO 字符串；没有就是空串（本仓「没有」不写成 ``None``）。"""
+    return value.isoformat() if value is not None else ""
 
 
 #: 合法状态迁移表（设计文档 4.4）。刻意宽松，不做死板流转。
@@ -150,6 +156,7 @@ class TaskService:
         *,
         has_pending: Callable[[str], bool] | None = None,
         leases: "LeaseRepo | None" = None,
+        corrections: "CorrectionLedger | None" = None,
     ) -> None:
         self._tasks = tasks
         self._records = records
@@ -165,6 +172,10 @@ class TaskService:
         #: —— 判断一条「在跑」形状的事务是不是**失联**。没传就是「不知道」，
         #: 而「不知道」按「可能还在跑」处理（拒绝重派），与判定的保守方向一致。
         self._leases = leases
+        #: 「被改动」台账（V1.305）。**可空**：没传就退化成「不记账」——
+        #: 纯事务层的测试与脚本不必为了改一个到期时间先造一本账。但这意味着
+        #: 那些路径上「你改过我几次」会偏小，所以装配处（app.py）一律传。
+        self._corrections = corrections
 
     # -- 创建 --------------------------------------------------------------- #
     def create(
@@ -521,10 +532,30 @@ class TaskService:
         self.rebuild_progress_note(task_id)
         return saved
 
-    def set_due_time(self, task_id: str, due_time: datetime | None) -> Task:
+    def set_due_time(
+        self,
+        task_id: str,
+        due_time: datetime | None,
+        *,
+        via: str = "repl",
+        by_system: bool = False,
+    ) -> Task:
+        """改到期时间。**人改才记账**（V1.305）。
+
+        到期时间是「我答应的那一刻」，改它是最典型的「听岔了 / 记岔了」信号
+        —— 所以人改一次就记一笔。但系统侧（重排、批量迁移）改它不是纠错，
+        而这里**分不出调用者是谁**，所以由调用方显式声明 ``by_system=True``：
+        宁可漏记，也不把机器自己的动作算成「你改过我」。
+
+        值没变就不记（重复下发同一条指令不是纠错）。
+        """
         now = self._clock.now()
         current = self._tasks.get(task_id)
-        return self._tasks.update(_replace(current, due_time=due_time), now)
+        old = current.due_time
+        saved = self._tasks.update(_replace(current, due_time=due_time), now)
+        if not by_system and old != due_time:
+            self._note_field_edit(task_id, "due_time", old, due_time, via)
+        return saved
 
     def set_reminder_time(self, task_id: str, reminder_time: datetime | None) -> Task:
         now = self._clock.now()
@@ -569,10 +600,21 @@ class TaskService:
     def set_blocked_by(self, task_id: str, blocked_by: Sequence[str]) -> Task:
         return self._tasks.set_dependencies(task_id, blocked_by)
 
-    def set_followup(self, task_id: str, follow_up_at: datetime | None) -> Task:
+    def set_followup(
+        self,
+        task_id: str,
+        follow_up_at: datetime | None,
+        *,
+        via: str = "repl",
+        by_system: bool = False,
+    ) -> Task:
         """更新等候件的跟进时间（驱动 OVERDUE_WAIT 信号，文档 9.5）。
 
         必须是 BLOCKED 事务才有意义；非等候件会先要求提供 ``waiting_on``。
+
+        **改到另一个时间才记账**（V1.305）。**取消（``None``）不算**：
+        那是「不再等了」这个决定，与 :meth:`drop` 同源，不是纠错 ——
+        把它算进「你改过我几次」，会让人一收拾等候件就看着像在纠错。
         """
         now = self._clock.now()
         current = self._tasks.get(task_id)
@@ -580,6 +622,7 @@ class TaskService:
             raise InvariantViolation(
                 f"「{current.title}」没有在等什么，无法设跟进时间（先 /wait <id> <等谁>）"
             )
+        old = current.waiting_on.follow_up_at
         updated = _replace(
             current,
             waiting_on=_replace(current.waiting_on, follow_up_at=follow_up_at),
@@ -590,7 +633,30 @@ class TaskService:
             task_id, RecordType.NOTE, f"跟进 {current.waiting_on.who_or_what}：{when}", now
         )
         self.rebuild_progress_note(task_id)
+        if not by_system and follow_up_at is not None and old != follow_up_at:
+            self._note_field_edit(task_id, "follow_up_at", old, follow_up_at, via)
         return saved
+
+    def _note_field_edit(
+        self,
+        task_id: str,
+        field: str,
+        old: datetime | None,
+        new: datetime | None,
+        via: str,
+    ) -> None:
+        """把一次字段改动写进台账。没接台账就什么也不做（见 ``__init__``）。"""
+        if self._corrections is None:
+            return
+        self._corrections.record(
+            FIELD_EDIT,
+            target="task",
+            target_id=task_id,
+            field=field,
+            old_value=_fmt_moment(old),
+            new_value=_fmt_moment(new),
+            via=via,
+        )
 
     def note(self, task_id: str, content: str) -> Task:
         now = self._clock.now()

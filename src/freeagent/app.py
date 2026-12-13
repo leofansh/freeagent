@@ -22,6 +22,7 @@ from .services.care import CareService
 from .services.chat import ChatService
 from .services.clock import Clock, SystemClock
 from .services.conversation_log import ConversationLog
+from .services.corrections import CorrectionLedger
 from .services.decision import DecisionService
 from .services.principal import PrincipalService
 from .services.knowledge import KnowledgeService
@@ -128,6 +129,10 @@ class App:
     #: 秘书自评的日快照（V1.303）。一天一行，只存数字 —— 见
     #: :class:`~freeagent.storage.repos.ScorecardRepo`。
     scorecard_repo: ScorecardRepo | None = None
+    #: 「被改动」台账（V1.305）。**一本账两个写入口**：记忆层（`memory.edit`
+    #: / `delete`）与事务字段（`set_due_time` / `set_followup`）各写各的，
+    #: 但自评要合成一个数 —— 所以装配在这里共用一个实例，不在各服务里自建。
+    corrections: "CorrectionLedger | None" = None
     #: 安静窗口（9.8）。``None`` = 不启用。与 ``energy_windows`` **并列而不嵌套**——
     #: 见 :class:`~freeagent.config.Config` 与设计文档 9.8 的「为什么不复用」。
     quiet_hours: QuietHours | None = None
@@ -407,6 +412,11 @@ def build_app(
     # 两条口径漂移的症状就是「自评说有 1 件待批，任务却说没有」。
     approval_store = ApprovalStore(conn, clock=the_clock.now)
 
+    # 「被改动」台账（V1.305）。**先于两个写入口建**：记忆层与事务字段各写
+    # 各的，但记的是同一本账 —— 自评要合成一个数，两本账迟早漂移。
+    # 构造失败就让装配失败：这一版之后，账是自评的一部分，不是可选装饰。
+    correction_ledger = CorrectionLedger(conn, the_clock)
+
     def _has_pending(task_id: str) -> bool:
         return any(p.task_id == task_id for p in approval_store.pending_for_web())
 
@@ -415,6 +425,9 @@ def build_app(
         # 租约（12.11.3 / V1.94）：只用来判断一条「在跑」形状的事务是不是
         # **失联**。装配在这里，是因为判定要读墙上时钟，而时钟属于 app。
         leases=LeaseRepo(conn),
+        # 「被改动」台账（V1.305）：改到期时间 / 跟进时间时记一笔。
+        # **只记人改** —— 系统侧的调用必须显式传 ``by_system=True``。
+        corrections=correction_ledger,
     )
     artifact_service = ArtifactService(
         artifact_repo, task_repo, record_repo, the_clock
@@ -466,7 +479,9 @@ def build_app(
     # 记忆（3.7）与角色知识**共用同一套检索机制**（bigram + BM25 + tail +
     # 来源自报），但作用域不同：知识按角色，记忆分 global / role:<id>。
     # 同样只需要连接与角色仓储（role:<id> 要校验角色存在）。
-    memory_service = MemoryService(conn, role_repo, the_clock)
+    memory_service = MemoryService(
+        conn, role_repo, the_clock, corrections=correction_ledger
+    )
     # 连续性个人模型（11.17 / V1.59）：纯只读聚合，复用既有的 TaskRepo /
     # RecordRepo，不建表、不写库。V1.59 起再并入关系账与承诺/目标，所以
     # 也要拿 PromiseService（读 contacts / open_promises）与 MemoryService
@@ -554,6 +569,7 @@ def build_app(
         artifact_repo=artifact_repo,
         daily_digests=daily_digest_repo,
         scorecard_repo=scorecard_repo,
+        corrections=correction_ledger,
         turn_repo=turn_repo,
         project_repo=project_repo,
         chat_session_repo=chat_session_repo,

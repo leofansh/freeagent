@@ -47,6 +47,7 @@ def _svc(app: App, clock) -> ScorecardService:
     return ScorecardService(
         nudge=app.nudge, today=app.today, memory=app.memory,
         pending=app.pending, approvals=app.approvals, clock=clock,
+        corrections=app.corrections,
         repo=app.scorecard_repo, task_repo=app.task_repo,
     )
 
@@ -137,6 +138,7 @@ class TestClosureText:
         svc = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
             pending=app.pending, approvals=app.approvals, clock=clock,
+        corrections=app.corrections,
         )
         card = svc.snapshot()
         assert card.closed_recent is None

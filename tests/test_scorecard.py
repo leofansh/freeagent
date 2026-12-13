@@ -67,7 +67,8 @@ class TestScorecardFacts:
         app, _repl, _buf, _clock, _role = env
         card = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
-            pending=app.pending, approvals=app.approvals, clock=app.clock, task_repo=app.task_repo,
+            pending=app.pending, approvals=app.approvals, clock=app.clock,
+            corrections=app.corrections, task_repo=app.task_repo,
         ).snapshot()
         assert card.overdue == 0
         assert card.due_today == 0
@@ -84,7 +85,8 @@ class TestScorecardFacts:
         _promised(app, role, promised_for=datetime(2026, 10, 16, 18, 0))
         card = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
-            pending=app.pending, approvals=app.approvals, clock=app.clock, task_repo=app.task_repo,
+            pending=app.pending, approvals=app.approvals, clock=app.clock,
+            corrections=app.corrections, task_repo=app.task_repo,
         ).snapshot()
         assert (card.overdue_wait, card.overdue_promise) == (2, 1)
         assert card.overdue == 3
@@ -95,7 +97,8 @@ class TestScorecardFacts:
         app.tasks.create("明天要做", [role.id], scheduled_for=date(2026, 10, 22))
         card = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
-            pending=app.pending, approvals=app.approvals, clock=app.clock, task_repo=app.task_repo,
+            pending=app.pending, approvals=app.approvals, clock=app.clock,
+            corrections=app.corrections, task_repo=app.task_repo,
         ).snapshot()
         assert card.due_today == 1
 
@@ -112,7 +115,8 @@ class TestScorecardFacts:
         before = app.conn.total_changes
         card = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
-            pending=app.pending, approvals=app.approvals, clock=app.clock, task_repo=app.task_repo,
+            pending=app.pending, approvals=app.approvals, clock=app.clock,
+            corrections=app.corrections, task_repo=app.task_repo,
         ).snapshot()
         assert app.conn.total_changes == before
         assert card.due_today == 0, "过期的不算今天到期（它该走 /today 的顺延）"
@@ -126,7 +130,8 @@ class TestScorecardFacts:
         )
         card = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
-            pending=app.pending, approvals=app.approvals, clock=app.clock, task_repo=app.task_repo,
+            pending=app.pending, approvals=app.approvals, clock=app.clock,
+            corrections=app.corrections, task_repo=app.task_repo,
         ).snapshot()
         assert card.approvals == 1
 
@@ -141,6 +146,7 @@ class TestScorecardFacts:
         card = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
             pending=_Boom(), approvals=app.approvals, clock=app.clock, task_repo=app.task_repo,
+            corrections=app.corrections,
         ).snapshot()
         assert card.captured is None
         assert "待归属" in card.gaps
@@ -166,7 +172,8 @@ class TestScorecardText:
         app.memory.add("汇报先给结论，再给依据啊", kind="偏好")
         card = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
-            pending=app.pending, approvals=app.approvals, clock=app.clock, task_repo=app.task_repo,
+            pending=app.pending, approvals=app.approvals, clock=app.clock,
+            corrections=app.corrections, task_repo=app.task_repo,
         ).snapshot()
         assert card.memory_total == 2
         assert card.review_open == 1

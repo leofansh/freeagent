@@ -72,6 +72,7 @@ from typing import Any, Callable, Literal
 from ..domain import new_id
 from ..storage.repos import RoleRepo
 from .clock import Clock
+from .corrections import MEMORY_DELETE, MEMORY_EDIT, CorrectionLedger
 from .knowledge import (
     DEFAULT_LIMIT,
     TAIL_LIMIT,
@@ -105,21 +106,7 @@ __all__ = [
     "NEAR_DUPLICATE_THRESHOLD",
     "MINIMAL_DIFF_MIN_SHARED",
     "MINIMAL_DIFF_MIN_OVERLAP",
-    "CORRECTION_DAYS",
-    "CORRECTION_DEBOUNCE_MINUTES",
 ]
-
-#: 「被改动」台账的两个窗口（V1.305）。
-#:
-#: 台账叫 ``corrections`` 而**不叫** ``mistakes``：字段被改不等于我判错了 ——
-#: 可能是需求变了、可能是他自己上次说错。所以系统只报它知道的那一半
-#: （「你改过我 3 次」），不替人下「这是判错」的结论。
-#:
-#: ``DEBOUNCE_MINUTES``：同一条记忆在这个窗口里被连续改写，只算**一次**。
-#: 人一边看一边改，十分钟内三次改动是一次改动 —— 没有去抖的计数，
-#: 量的是手速，不是质量（与 V1.299「一对确认过就不再问」同源）。
-CORRECTION_DAYS = 7
-CORRECTION_DEBOUNCE_MINUTES = 10
 
 #: 全局作用域的 ``scope`` 取值。
 GLOBAL_SCOPE = "global"
@@ -463,6 +450,7 @@ class MemoryService:
         clock: Clock,
         *,
         online: Callable[[str], OnlineLeg] | None = None,
+        corrections: CorrectionLedger | None = None,
     ) -> None:
         self._conn = conn
         self._roles = roles
@@ -471,6 +459,10 @@ class MemoryService:
         # 测试传一个 lambda 就**永不联网**。刻意不做成构造时读一次配置：
         # 那样「改配置要重启」，而这条腿本来就是给人在试的。
         self._online = online
+        #: 「被改动」台账（V1.305）。**注入而不是自建**：事务字段的改动也记
+        #: 同一本账，而屏上要把两类改动合成一个数 —— 两本账各写各的迟早漂移
+        #: （装配处见 ``app.py``）。缺省自建，只是为了纯记忆层的测试少传一个参数。
+        self.corrections = corrections or CorrectionLedger(conn, clock)
 
     # -- 写 ------------------------------------------------------------------ #
     def add(
@@ -569,9 +561,10 @@ class MemoryService:
         )
         self._conn.commit()      # 同 add：不提交 = 回滚（V1.98）
         if stripped != old:
-            self._record_correction(
-                "memory_edit",
-                entry_id,
+            self.corrections.record(
+                MEMORY_EDIT,
+                target="memory",
+                target_id=entry_id,
                 field="content",
                 old_value=old,
                 new_value=stripped,
@@ -600,9 +593,10 @@ class MemoryService:
             old = row["content"] if isinstance(row, sqlite3.Row) else (
                 row[0] if row is not None else ""
             )
-            self._record_correction(
-                "memory_delete",
-                entry_id,
+            self.corrections.record(
+                MEMORY_DELETE,
+                target="memory",
+                target_id=entry_id,
                 field="",
                 old_value=old,
                 new_value="",
@@ -610,74 +604,16 @@ class MemoryService:
             )
         return deleted
 
-    def _record_correction(
-        self,
-        kind: str,
-        target_id: str,
-        *,
-        field: str,
-        old_value: str,
-        new_value: str,
-        via: str,
-    ) -> None:
-        """记一笔「被改动」，带 ``CORRECTION_DEBOUNCE_MINUTES`` 去抖。
+    def correction_counts(self, days: int | None = None) -> tuple[int, int]:
+        """近几天（正文被改 / 字段被改）次数与删掉条数。转发给台账。
 
-        **永不抛**：它挂在写入路径上，一笔账记不上不该让「改这条记忆」
-        本身失败（与 V1.303 的 ``record()`` 同款纪律）。写失败就是没记上，
-        屏上那个数会偏小 —— 但偏小的数好过一个改不动的记忆。
+        留在记忆服务上，是因为「我记的东西被改了几次」这个问法天然属于记忆；
+        账本身归 :class:`~freeagent.services.corrections.CorrectionLedger`
+        —— 事务字段的改动也记同一本，所以口径只在那里实现一次。
         """
-        try:
-            now = self._clock.now()
-            since = (now - timedelta(minutes=CORRECTION_DEBOUNCE_MINUTES)).isoformat()
-            row = self._conn.execute(
-                "SELECT id FROM corrections"
-                " WHERE kind=? AND target_id=? AND field=? AND at>=?"
-                " ORDER BY at DESC LIMIT 1",
-                (kind, target_id, field, since),
-            ).fetchone()
-            if row is not None:
-                # 窗口里已有这一笔：只把「改成了什么」和时刻往前推，
-                # 不新增行 —— 否则连打三次退格就记成三次纠错。
-                self._conn.execute(
-                    "UPDATE corrections SET new_value=?, at=? WHERE id=?",
-                    (new_value, now.isoformat(), row[0]),
-                )
-            else:
-                self._conn.execute(
-                    "INSERT INTO corrections"
-                    " (id, kind, target, target_id, field, old_value,"
-                    "  new_value, at, via)"
-                    " VALUES (?, ?, 'memory', ?, ?, ?, ?, ?, ?)",
-                    (
-                        new_id(),
-                        kind,
-                        target_id,
-                        field,
-                        old_value,
-                        new_value,
-                        now.isoformat(),
-                        via,
-                    ),
-                )
-            self._conn.commit()
-        except Exception:            # noqa: BLE001 —— 见 docstring：永不抛
-            return
-
-    def correction_counts(self, days: int = CORRECTION_DAYS) -> tuple[int, int]:
-        """近 ``days`` 天：（正文被改次数，删掉条数）。读不出来**抛**。
-
-        两个数分开返回，因为它们的意义相反：改了是「记岔了」，删了
-        有一半是「收拾完了」。屏上「另删掉 N 条」正是这个区分。
-        读不出来就让调用方说「没算出来」—— 这里不吞异常、也不返回 0。
-        """
-        since = (self._clock.now() - timedelta(days=days)).isoformat()
-        rows = self._conn.execute(
-            "SELECT kind, COUNT(*) FROM corrections WHERE at>=?"
-            " GROUP BY kind",
-            (since,),
-        ).fetchall()
-        counts = {row[0]: row[1] for row in rows}
-        return counts.get("memory_edit", 0), counts.get("memory_delete", 0)
+        if days is None:
+            return self.corrections.counts()
+        return self.corrections.counts(days)
 
     def merge(
         self,

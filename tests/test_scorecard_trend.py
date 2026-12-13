@@ -46,6 +46,7 @@ def _svc(app: App, clock) -> ScorecardService:
     return ScorecardService(
         nudge=app.nudge, today=app.today, memory=app.memory,
         pending=app.pending, approvals=app.approvals, clock=clock,
+        corrections=app.corrections,
         repo=app.scorecard_repo,
     )
 
@@ -101,6 +102,7 @@ class TestRecord:
         svc = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
             pending=app.pending, approvals=app.approvals, clock=clock,
+        corrections=app.corrections,
         )
         assert svc.record() is False
 
@@ -115,6 +117,7 @@ class TestRecord:
         svc = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
             pending=app.pending, approvals=app.approvals, clock=clock,
+        corrections=app.corrections,
             repo=_BadRepo(),
         )
         assert svc.record() is False
@@ -187,6 +190,7 @@ class TestTrend:
         svc = ScorecardService(
             nudge=app.nudge, today=app.today, memory=app.memory,
             pending=app.pending, approvals=app.approvals, clock=clock,
+        corrections=app.corrections,
             repo=_BadRepo(),
         )
         assert "读不出来" in svc.trend()[0]

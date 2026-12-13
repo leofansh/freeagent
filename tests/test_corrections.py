@@ -24,7 +24,9 @@ import pytest
 from freeagent.app import build_app
 from freeagent.cli.app import Repl
 from freeagent.services.clock import FrozenClock
-from freeagent.services.memory import CORRECTION_DAYS, MemoryService
+from freeagent.services.corrections import CORRECTION_DAYS
+from freeagent.domain import TaskKind, WaitingKind, WaitingOn
+from freeagent.services.tasks import TaskService
 from freeagent.services.scorecard import ScorecardService
 from freeagent.services.sorting import EnergyWindows
 
@@ -50,6 +52,7 @@ def _card(app, clock):
     return ScorecardService(
         nudge=app.nudge, today=app.today, memory=app.memory,
         pending=app.pending, approvals=app.approvals, clock=clock,
+        corrections=app.corrections,
         task_repo=app.task_repo,
     ).snapshot()
 
@@ -230,3 +233,111 @@ class TestThroughTheCli:
 
         assert app.memory.correction_counts() == (1, 0)
         assert "你改过我 1 次" in _card(app, clock).lines()[1]
+
+
+class TestTaskFields:
+    """事务字段（V1.305 第二步）：改到期 / 跟进时间也算「你改过我」。"""
+
+    def test_due_time_change_is_recorded(self, env) -> None:
+        app, _clock = env
+        role = app.roles.create("工作")
+        task = app.tasks.create("交报价单", [role.id], due_time=datetime(2026, 12, 16, 18, 0))
+        app.tasks.set_due_time(task.id, datetime(2026, 12, 18, 18, 0))
+
+        rows = _rows(app)
+        assert len(rows) == 1
+        kind, target_id, field, old, new, _via = rows[0]
+        assert (kind, target_id, field) == ("field_edit", task.id, "due_time")
+        assert old.startswith("2026-12-16")
+        assert new.startswith("2026-12-18")
+        assert app.corrections.counts() == (1, 0)
+
+    def test_same_value_is_not_a_correction(self, env) -> None:
+        """重复下发同一条指令不是纠错。"""
+        app, _clock = env
+        role = app.roles.create("工作")
+        task = app.tasks.create("交报价单", [role.id], due_time=datetime(2026, 12, 16, 18, 0))
+        app.tasks.set_due_time(task.id, datetime(2026, 12, 16, 18, 0))
+        assert app.corrections.counts() == (0, 0)
+
+    def test_system_change_is_not_attributed_to_the_user(self, env) -> None:
+        """系统自己重排不算「你改过我」—— 宁可漏记，也不替机器记人的账。"""
+        app, _clock = env
+        role = app.roles.create("工作")
+        task = app.tasks.create("交报价单", [role.id], due_time=datetime(2026, 12, 16, 18, 0))
+        app.tasks.set_due_time(
+            task.id, datetime(2026, 12, 20, 18, 0), by_system=True
+        )
+        assert app.corrections.counts() == (0, 0)
+
+    def test_followup_change_is_recorded(self, env) -> None:
+        app, _clock = env
+        role = app.roles.create("工作")
+        task = app.tasks.create(
+            "等张总回合同", [role.id], kind=TaskKind.WAIT,
+            waiting_on=WaitingOn(
+                kind=WaitingKind.PERSON,
+                who_or_what="张总回合同",
+                since=datetime(2026, 12, 10, 9, 0),
+                follow_up_at=datetime(2026, 12, 14, 9, 0),
+            ),
+        )
+        app.tasks.set_followup(task.id, datetime(2026, 12, 16, 9, 0))
+
+        rows = _rows(app)
+        assert [r[0] for r in rows] == ["field_edit"]
+        assert rows[0][2] == "follow_up_at"
+        assert app.corrections.counts() == (1, 0)
+
+    def test_cancelling_followup_is_a_decision_not_a_correction(self, env) -> None:
+        """把跟进日取消 = 「不再等了」，那是决定，与 /drop 同源。"""
+        app, _clock = env
+        role = app.roles.create("工作")
+        task = app.tasks.create(
+            "等张总回合同", [role.id], kind=TaskKind.WAIT,
+            waiting_on=WaitingOn(
+                kind=WaitingKind.PERSON,
+                who_or_what="张总回合同",
+                since=datetime(2026, 12, 10, 9, 0),
+                follow_up_at=datetime(2026, 12, 14, 9, 0),
+            ),
+        )
+        app.tasks.set_followup(task.id, None)
+        assert app.corrections.counts() == (0, 0)
+
+    def test_task_service_without_a_ledger_still_works(self, env) -> None:
+        """没接台账的装配退化成「不记」，不是崩 —— 纯事务层测试不必先造账。"""
+        app, _clock = env
+        role = app.roles.create("工作")
+        task = app.tasks.create("交报价单", [role.id], due_time=datetime(2026, 12, 16, 18, 0))
+        bare = TaskService(app.task_repo, app.record_repo, app.clock)
+        bare.set_due_time(task.id, datetime(2026, 12, 18, 18, 0))
+        assert app.corrections.counts() == (0, 0)
+
+    def test_scorecard_adds_both_kinds(self, env) -> None:
+        """记忆改动与事务改动合成一个数 —— 但删除仍单列。"""
+        app, clock = env
+        role = app.roles.create("工作")
+        entry = app.memory.add("周三和张总开会", kind="修正")
+        gone = app.memory.add("王工负责验收", kind="修正")
+        task = app.tasks.create("交报价单", [role.id], due_time=datetime(2026, 12, 16, 18, 0))
+        app.memory.edit(entry.id, "周四和张总开会")
+        app.memory.delete(gone.id)
+        app.tasks.set_due_time(task.id, datetime(2026, 12, 18, 18, 0))
+
+        line = _card(app, clock).lines()[1]
+        assert "你改过我 2 次" in line
+        assert "另删掉 1 条" in line
+
+
+class TestNotWired:
+    def test_missing_ledger_says_unknown(self, env) -> None:
+        """没接台账的装配说「没算出来」，不报 0。"""
+        app, clock = env
+        card = ScorecardService(
+            nudge=app.nudge, today=app.today, memory=app.memory,
+            pending=app.pending, approvals=app.approvals, clock=clock,
+            task_repo=app.task_repo,
+        ).snapshot()
+        assert card.edited_recent is None
+        assert "改过几次" in card.gaps

@@ -26,7 +26,7 @@ from datetime import timedelta
 from typing import Any
 
 from ..domain import TaskState
-from .memory import CORRECTION_DAYS
+from .corrections import CORRECTION_DAYS
 
 __all__ = ["CLOSURE_DAYS", "Scorecard", "ScorecardService"]
 
@@ -193,6 +193,9 @@ class ScorecardService:
         approvals: Any,
         clock: Any,
         repo: Any = None,
+        #: 「被改动」台账（:class:`~freeagent.services.corrections.CorrectionLedger`，
+        #: V1.305）。``None`` = 这一台装配没带台账 → 说「没算出来」，不报 0。
+        corrections: Any = None,
     ) -> None:
         self._clock = clock
         self._nudge = nudge
@@ -201,6 +204,7 @@ class ScorecardService:
         self._pending = pending
         self._approvals = approvals
         self._task_repo = task_repo
+        self._corrections = corrections
         #: 快照仓（:class:`~freeagent.storage.repos.ScorecardRepo`）。
         #: ``None`` = 这一台装配不带趋势；那时 ``record()`` 空转、``trend()``
         #: 不说话 —— 不假装有数据。
@@ -262,7 +266,9 @@ class ScorecardService:
 
         edited = deleted = None
         try:
-            edited, deleted = self._memory.correction_counts()
+            if self._corrections is None:
+                raise LookupError("这一台装配没带改动台账")
+            edited, deleted = self._corrections.counts()
         except Exception:            # noqa: BLE001
             gaps.append("改过几次")
 
