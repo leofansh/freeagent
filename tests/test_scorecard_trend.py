@@ -210,3 +210,43 @@ class TestTrend:
         before = app.conn.total_changes
         repl.handle("/scorecard")
         assert app.conn.total_changes == before
+
+
+class TestCorrectionsTrend:
+    """改动率那条线（V1.314）：画的是滚动件数，不是比率；历史行留断点。"""
+
+    def test_record_keeps_the_rolling_count(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        entry = app.memory.add("汇报先给结论", kind="偏好")
+        app.memory.edit(entry.id, "汇报先给结论，再给依据")
+        assert _svc(app, clock).record() is True
+        row = app.scorecard_repo.recent(7, upto="2026-10-21")[0]
+        assert row.corrections_7d == 1
+
+    def test_trend_draws_the_line(self, env) -> None:
+        app, _repl, _buf, clock, _role = env
+        for day, count in (("2026-10-19", 3), ("2026-10-21", 1)):
+            app.scorecard_repo.save(
+                day, overdue_wait=0, overdue_promise=0, due_today=0,
+                memory_total=0, review_open=0, captured=0, approvals=0,
+                corrections_7d=count, ts=NOW,
+            )
+        line = next(
+            ln for ln in _svc(app, clock).trend() if "近七天被改动" in ln
+        )
+        assert "3 → 1" in line
+        assert "往下走" in line
+
+    def test_old_rows_show_a_gap_not_a_zero(self, env) -> None:
+        """V1.303 那批历史行没有这一格 —— 画成「—」，不补 0。"""
+        app, _repl, _buf, clock, _role = env
+        for day in ("2026-10-19", "2026-10-20"):
+            app.scorecard_repo.save(
+                day, overdue_wait=0, overdue_promise=0, due_today=0,
+                memory_total=0, review_open=0, captured=0, approvals=0,
+                ts=NOW,
+            )
+        line = next(
+            ln for ln in _svc(app, clock).trend() if "近七天被改动" in ln
+        )
+        assert "— → —" in line

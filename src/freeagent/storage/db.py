@@ -131,7 +131,7 @@ __all__ = [
 #:      「判错」：字段被改不等于我判错了（需求会变、人会改口），屏上只敢说
 #:      「你改过我 N 次」。append-only，old_value 存全文 —— 只存 diff 没法
 #:      回答「当初记的是什么」。
-SCHEMA_VERSION = 54
+SCHEMA_VERSION = 55
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -965,6 +965,15 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         # 存**最后一次交账的原文**（含截止时间），一个字段够用：回看要的是
         # 「上次它说了什么」，不是全部历史（历史在 task_records 那种地方才该有）。
         "ALTER TABLE standing_orders ADD COLUMN last_report TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "54 → 55：scorecard_days 加 corrections_7d（改动率的趋势线，V1.314）",
+        # 存的是**近 7 天被改动次数**（滚动件数），不是「今天的改动率」：
+        # 比率要分母，而分母那一格如果也塞进来，历史行就得同时解释两列；
+        # 件数自己就够画一条线，含义也不容易读歪。
+        # 可空：V1.303 那批历史行没有这一格（不补 0 —— 0 是「一条没改」，
+        # 而事实是那几天没记）。
+        "ALTER TABLE scorecard_days ADD COLUMN corrections_7d INTEGER",
     ),
 )
 

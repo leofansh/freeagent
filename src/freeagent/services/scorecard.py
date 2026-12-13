@@ -348,6 +348,7 @@ class ScorecardService:
                 closed_7d=card.closed_recent,
                 late_closed_7d=card.late_closed_recent,
                 dropped_7d=card.dropped_recent,
+                corrections_7d=card.edited_recent,
                 ts=self._clock.now(),
             )
         except Exception:            # noqa: BLE001 —— 见 docstring：永不抛
@@ -430,6 +431,10 @@ class ScorecardService:
             # 闭环率（V1.304）：先看「办成」有没有量，再看「逾期才办成」有没有降。
             _trend_line("近七天办成", [r.closed_7d for r in rows]),
             _trend_line("其中逾期才办成", [r.late_closed_7d for r in rows]),
+            # 改动率那条线（V1.314）：画的是「近 7 天被改动次数」这个滚动件数。
+            # 不画比率 —— 比率的分母每天在变，画出来的折线会把「分母小了」
+            # 画成「变准了」。
+            _trend_line("近七天被改动", [r.corrections_7d for r in rows]),
         ]
 
 
