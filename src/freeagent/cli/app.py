@@ -1201,7 +1201,9 @@ class Repl:
         # 纯致谢 / 纯应答（「谢谢」「好的」「收到」）先接住（V1.321）：
         # 它们没有可记的内容，进分类只会换来一句「放到哪个脉络」。
         # 放在能力路由**之前** —— 润滑剂不该先问模型「你想干啥」。
-        pleasantry = pleasantry_reply(text)
+        pleasantry = (
+            None if self._pending_delegate is not None else pleasantry_reply(text)
+        )
         if pleasantry is not None:
             self._say(pleasantry)
             return True
@@ -5468,6 +5470,25 @@ def run_due(app, *, out=None, verbose: bool = False) -> int:
     due_promise = promise_due_line(app)
     if due_promise:
         say(due_promise)
+    # 晨报抬头（V1.322）：每天 9:00 这条是「主动上门」的唯一时刻，先说清
+    # 今天到底有多少事。**只报 TodayView 已有的数**，不另算逾期 ——
+    # 一旦这里自己算一遍「什么算逾期」，就会与 /today 的口径漂移。
+    try:
+        view = app.today.view()
+        extras: list[str] = []
+        if view.unscheduled_count:
+            extras.append(f"另有 {view.unscheduled_count} 条没排期")
+        if view.future_count:
+            when = f"，最早 {view.earliest_future}" if view.earliest_future else ""
+            extras.append(f"{view.future_count} 条排在后面{when}")
+        tail = "；" + "；".join(extras) if extras else ""
+        # 空的一天不说（V1.322 与 V1.308 的静默原则对齐）：日志里每天一句
+        # 「0 件事」会稀释真正该看的那几行。抬头只在**有内容**时出现。
+        if view.items or extras:
+            say(f"今天 · {view.day} · {len(view.items)} 件事{tail}")
+    except Exception as exc:  # noqa: BLE001 —— 日志不为抬头陪葬
+        log.info("【run-due】今天视图读不出来：%s", exc)
+        say("今天：读不出来（今天视图查询失败），/today 可手动看")
     svc = getattr(app, "standing", None)
     if svc is None:
         say("这一台装配里没有接常设指令（App.standing 为空）。")
