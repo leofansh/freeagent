@@ -30,6 +30,7 @@ from ..domain import (
     RecordType,
     Role,
     StaleRevisionError,
+    StandingOrder,
     Task,
     TaskKind,
     TaskRecord,
@@ -52,6 +53,7 @@ __all__ = [
     "LearningItemRepo",
     "ScorecardDay",
     "ScorecardRepo",
+    "StandingOrderRepo",
 ]
 
 _TERMINAL_VALUES = (TaskState.DONE.value, TaskState.DROPPED.value)
@@ -2284,3 +2286,89 @@ class LearningItemRepo(_RepoBase):
 def _replace(obj: _T, **changes: object) -> _T:
     """``dataclasses.replace`` 的薄封装，避免各处重复 import。"""
     return cast(_T, dataclasses.replace(obj, **changes))
+
+
+class StandingOrderRepo(_RepoBase):
+    """常设指令（V1.307，表 ``standing_orders``）。
+
+    三件事刻意做简单：
+
+    * **不删行**：``revoke`` 只落 ``revoked_at``。撤销过的指令还要在
+      ``/standing list`` 里看得见「已撤」，否则「我明明撤了怎么还在跑」
+      与「我撤了没撤对」分不出来。
+    * **周期是字符串**：解析规在 :mod:`freeagent.services.standing`，
+      仓储只管存取原文 —— 换周期词表不该动库。
+    * **``mark_run`` 单独一个写口**：跑过就落 ``last_period``，
+      幂等判断在服务层做，库这层不做。
+    """
+
+    def add(self, order: StandingOrder) -> None:
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO standing_orders (id, title, question, cadence,"
+                " quiet_when, created_at, last_run_at, last_period, revoked_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    order.id,
+                    order.title,
+                    order.question,
+                    order.cadence,
+                    order.quiet_when,
+                    order.created_at.isoformat(),
+                    None if order.last_run_at is None else order.last_run_at.isoformat(),
+                    order.last_period,
+                    None,
+                ),
+            )
+
+    def get(self, order_id: str) -> StandingOrder | None:
+        row = self._conn.execute(
+            "SELECT * FROM standing_orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        return None if row is None else self._from_row(row)
+
+    def active(self) -> list[StandingOrder]:
+        """未撤销的指令，按建的时间升序（先交代的排在前面）。"""
+        rows = self._conn.execute(
+            "SELECT * FROM standing_orders WHERE revoked_at IS NULL"
+            " ORDER BY rowid ASC"
+        ).fetchall()
+        return [self._from_row(r) for r in rows]
+
+    def all(self) -> list[StandingOrder]:
+        rows = self._conn.execute(
+            "SELECT * FROM standing_orders ORDER BY rowid ASC"
+        ).fetchall()
+        return [self._from_row(r) for r in rows]
+
+    def mark_run(self, order_id: str, period: str, ts: datetime) -> None:
+        """记「这一周期交了」。**只写，不判** —— 判过没交过在服务层。"""
+        with self._tx():
+            self._conn.execute(
+                "UPDATE standing_orders SET last_run_at = ?, last_period = ?"
+                " WHERE id = ?",
+                (ts.isoformat(), period, order_id),
+            )
+
+    def revoke(self, order_id: str, ts: datetime) -> None:
+        with self._tx():
+            self._conn.execute(
+                "UPDATE standing_orders SET revoked_at = ? WHERE id = ?",
+                (ts.isoformat(), order_id),
+            )
+
+    @staticmethod
+    def _from_row(row: sqlite3.Row) -> StandingOrder:
+        run_at = row["last_run_at"]
+        revoked = row["revoked_at"]
+        return StandingOrder(
+            id=row["id"],
+            title=row["title"],
+            question=row["question"],
+            cadence=row["cadence"],
+            created_at=_dt_in(row["created_at"]),
+            quiet_when=row["quiet_when"] or "",
+            last_run_at=None if run_at is None else _dt_in(run_at),
+            last_period=row["last_period"] or "",
+            revoked_at=None if revoked is None else _dt_in(revoked),
+        )

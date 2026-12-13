@@ -428,6 +428,40 @@ class Promise:
 
 
 @dataclass(frozen=True, slots=True)
+class StandingOrder:
+    """常设指令（V1.307）：你交代一次的「定期交什么」。
+
+    **它不是提醒**：提醒回答「我该什么时候看」，常设指令回答「每隔多久
+    按什么口径给你看什么」。所以它有 ``question``（口径，一句话）和
+    ``cadence``（周期），而没有「提醒时刻」。
+
+    **周期只给三档**（日 / 周几 / 每月几号），不给 cron 表达式：
+    能表达的周期就这三档够秘书用，而 cron 表达式会让人写进「每 5 分钟」，
+    然后这个功能就被关掉了。
+
+    ``last_period`` 是**幂等键**：同一周期只交一次账。宿主一天调十遍
+    检查也不会重复交。``revoked_at`` 而不是删行 —— 撤销要留痕。
+    """
+
+    id: str
+    title: str
+    question: str
+    cadence: str
+    created_at: datetime
+    #: 什么情况下不出声（空串 = 一直出声）。
+    quiet_when: str = ""
+    #: 上次**真的跑过**的时刻。
+    last_run_at: datetime | None = None
+    #: 上次交的是哪个周期（如 ``2026-W50`` / ``2026-12`` / ``2026-12-13``）。
+    last_period: str = ""
+    revoked_at: datetime | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return self.revoked_at is None
+
+
+@dataclass(frozen=True, slots=True)
 class SortSignal:
     """一条透明弱信号。``reason`` 面向用户，必须随任务一起展示。"""
 

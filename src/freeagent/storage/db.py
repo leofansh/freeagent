@@ -131,7 +131,7 @@ __all__ = [
 #:      「判错」：字段被改不等于我判错了（需求会变、人会改口），屏上只敢说
 #:      「你改过我 N 次」。append-only，old_value 存全文 —— 只存 diff 没法
 #:      回答「当初记的是什么」。
-SCHEMA_VERSION = 50
+SCHEMA_VERSION = 51
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -928,6 +928,29 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         "new_value TEXT NOT NULL DEFAULT '', "
         "at TEXT NOT NULL, "
         "via TEXT NOT NULL DEFAULT '')",
+    ),
+    (
+        "50 → 51：standing_orders（常设指令，V1.307）",
+        # 「定期交什么」的账本。与提醒表分开：提醒回答「我该什么时候看」，
+        # 常设指令回答「每隔多久按什么口径给你看什么」。
+        #
+        # ``cadence`` 只存三档写法（daily / weekly:mon / monthly:1），
+        # 不给 cron 表达式 —— 能表达的周期三档够秘书用，cron 会让人写进
+        # 「每 5 分钟」，然后这个功能就被关掉了。
+        #
+        # ``last_period`` 是幂等键（如 2026-12-13 / 2026-W50 / 2026-12），
+        # 同一周期只交一次账：宿主一天检查十遍也只会交一次。
+        # 撤销用 ``revoked_at`` 而不是删行 —— 撤销要留痕。
+        "CREATE TABLE IF NOT EXISTS standing_orders ("
+        "id TEXT PRIMARY KEY NOT NULL, "
+        "title TEXT NOT NULL, "
+        "question TEXT NOT NULL, "
+        "cadence TEXT NOT NULL, "
+        "quiet_when TEXT NOT NULL DEFAULT '', "
+        "created_at TEXT NOT NULL, "
+        "last_run_at TEXT, "
+        "last_period TEXT NOT NULL DEFAULT '', "
+        "revoked_at TEXT)",
     ),
 )
 

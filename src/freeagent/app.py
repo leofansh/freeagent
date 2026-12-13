@@ -38,6 +38,7 @@ from .services.reminders import QuietHours, ReminderEngine
 from .services.restore import RestoreService
 from .services.roles import RoleService
 from .services.sorting import EnergyWindows
+from .services.standing import StandingService
 from .services.tasks import TaskService
 from .services.today import TodayService
 from .services.week import WeekService
@@ -58,6 +59,7 @@ from .storage.repos import (
     RecordRepo,
     RoleRepo,
     ScorecardRepo,
+    StandingOrderRepo,
     TaskRepo,
     WorkbenchProjectRepo,
     WorkbenchTurnRepo,
@@ -133,6 +135,8 @@ class App:
     #: / `delete`）与事务字段（`set_due_time` / `set_followup`）各写各的，
     #: 但自评要合成一个数 —— 所以装配在这里共用一个实例，不在各服务里自建。
     corrections: "CorrectionLedger | None" = None
+    #: 常设指令（V1.307）：定期交什么。**只由 CLI 装配**，不用就留 None。
+    standing: "StandingService | None" = None
     #: 安静窗口（9.8）。``None`` = 不启用。与 ``energy_windows`` **并列而不嵌套**——
     #: 见 :class:`~freeagent.config.Config` 与设计文档 9.8 的「为什么不复用」。
     quiet_hours: QuietHours | None = None
@@ -450,6 +454,10 @@ def build_app(
     nudge_service = NudgeService(
         task_service, promise_repo, contact_repo, the_clock
     )
+    # 常设指令（V1.307）：口令解析与口径都在服务里，这里只接线。
+    standing_service = StandingService(
+        StandingOrderRepo(conn), nudge_service, promise_service, the_clock
+    )
     # 人生角色关注面（11.24 / V1.68）。拿角色仓储（校验角色存在 + 翻名字），
     # 不碰任务 —— 关注面不是事务。care_repo 只做存储，到期现算在服务里。
     care_service = CareService(care_repo, role_repo, the_clock)
@@ -570,6 +578,7 @@ def build_app(
         daily_digests=daily_digest_repo,
         scorecard_repo=scorecard_repo,
         corrections=correction_ledger,
+        standing=standing_service,
         turn_repo=turn_repo,
         project_repo=project_repo,
         chat_session_repo=chat_session_repo,

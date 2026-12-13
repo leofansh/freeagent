@@ -66,6 +66,7 @@ from ..services.llm import (
 from ..services.llm.deepseek import DeepSeekProvider
 from ..services.principal import PrincipalService
 from ..services.scorecard import ScorecardService
+from ..services.standing import cadence_label
 from ..services.sorting import DISCLAIMER_MARKER, score_and_sort
 from ..services.weigh import weigh
 from . import parse, render
@@ -217,6 +218,12 @@ _USAGE: dict[str, str] = {
     "/nudge": (
         "/nudge [序号]  该催的事务；给序号就出草稿"
         "（**只铺事实、正文留白，绝不代发**）"
+    ),
+    # 常设指令（V1.307）：「定期交什么」，不是定时任务。触发交给宿主，
+    # 这里只负责交代、查、手动跑一次、撤销。
+    "/standing": (
+        "/standing [list|add <名字> ; <报什么> ; <周期>|run <序号> [--force]|revoke <序号>]"
+        "  常设指令：定期按同一口径交一次账（周期 daily / weekly:mon / monthly:1）"
     ),
     # 秘书自评（V1.302）：三条验收各一项当下账面数。只读、不新增判定。
     "/scorecard": (
@@ -1691,6 +1698,8 @@ class Repl:
             "/scorecard": self._cmd_scorecard,
             # 人生角色关注面（11.24 / V1.68）：给角色定义「该周期性关心的东西」。
             "/care": self._cmd_care,
+            # 常设指令（V1.307）：定期交什么。
+            "/standing": self._cmd_standing,
         }
 
     # ---- 视图 ---- #
@@ -2200,6 +2209,145 @@ class Repl:
             if waiting is not None and waiting.contact_id:
                 counts[waiting.contact_id] = counts.get(waiting.contact_id, 0) + 1
         return counts
+
+    # -- 常设指令（V1.307）--------------------------------------------------- #
+
+    def _standing_service(self):
+        """常设指令服务；这一台装配里没有就明说，不静默当空列表。"""
+        svc = self.app.standing
+        if svc is None:
+            self._say("这一台装配里没有接常设指令（App.standing 为空）。")
+        return svc
+
+    def _standing_pick(self, token: str):
+        """按序号（从 1 起）或名字挑一条**未撤销**的常设指令。
+
+        序号与 ``/standing list`` 的编号严格一致 —— 两张屏对不上号，
+        人就会按错东西，而这里按错是会跑给人看的。
+        """
+        svc = self.app.standing
+        active = svc.active() if svc is not None else []
+        if token.isdigit():
+            index = int(token)
+            if 1 <= index <= len(active):
+                return active[index - 1]
+            return None
+        for order in active:
+            if order.title == token:
+                return order
+        matches = [o for o in active if o.title.startswith(token)]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def _cmd_standing(self, args: list[str]) -> None:
+        """常设指令（V1.307）：定期交什么。
+
+        四个子命令：无参/``list`` 列出、``add`` 交代一条、``run`` 手动交一次、
+        ``revoke`` 撤销。**没有 ``edit``** —— 改口径要重新交代，因为「改」
+        会让人以为旧账也跟着改了口径，而历史产出的口径是当时那一条。
+        """
+        svc = self._standing_service()
+        if svc is None:
+            return
+        if not args or args[0] in ("list", "ls"):
+            orders = svc.all()
+            if not orders:
+                self._say(
+                    "还没有常设指令。交代一条："
+                    "/standing add 客户承诺周报 ; 我欠谁、谁欠我、承诺到期没有 ; weekly:mon"
+                )
+                return
+            self._say("常设指令（只报库内既有事实；触发由宿主负责，这里不会自己跑）")
+            self._say("")
+            active = svc.active()
+            for i, order in enumerate(active, 1):
+                state = (
+                    f"上次交账 {order.last_period}" if order.last_period
+                    else "还没交过"
+                )
+                self._say(
+                    f"  {i}. {order.title} · {cadence_label(order.cadence)}"
+                    f" · {state}"
+                )
+                self._say(f"     口径：{order.question}")
+                if order.quiet_when:
+                    self._say(f"     静默：{order.quiet_when}")
+            revoked = [o for o in orders if not o.is_active]
+            if revoked:
+                self._say("")
+                self._say(f"（另有 {len(revoked)} 条已撤销："
+                          f"{'、'.join(o.title for o in revoked)}）")
+            return
+
+        sub = args[0]
+        rest = args[1:]
+
+        if sub == "add":
+            raw = " ".join(rest).strip()
+            if not raw:
+                self._usage("/standing")
+                return
+            parts = [p.strip() for p in raw.replace("|", ";").split(";")]
+            parts = [p for p in parts if p]
+            if len(parts) < 3:
+                self._say(
+                    "三样都得给：名字 ; 报什么 ; 周期。例："
+                    "/standing add 客户承诺周报 ; 我欠谁、谁欠我、承诺到期没有 ; weekly:mon"
+                )
+                return
+            title, question, cadence = parts[0], parts[1], parts[2]
+            quiet_when = parts[3] if len(parts) > 3 else ""
+            try:
+                order = svc.add(
+                    title, question, cadence, quiet_when=quiet_when
+                )
+            except FreeAgentError as exc:
+                self._say(f"没记上：{exc}")
+                return
+            self._say(
+                f"已记下「{order.title}」——{cadence_label(order.cadence)}"
+                f" 按「{order.question}」交一次账。"
+            )
+            self._say(
+                "要现在先看一眼：/standing run 1。正式按周期跑要等宿主接上 "
+                "run-due —— 这一版不会自己起定时器。"
+            )
+            return
+
+        if sub == "run":
+            if not rest:
+                self._usage("/standing")
+                return
+            force = "--force" in rest
+            token = next(a for a in rest if a != "--force")
+            order = self._standing_pick(token)
+            if order is None:
+                self._say(f"没找到这条（序号/名字）：{token}。先 /standing list 看看。")
+                return
+            report = svc.run(order.id, force=force)
+            self._say(report.headline())
+            self._say("")
+            for line in report.lines:
+                self._say(line)
+            return
+
+        if sub in ("revoke", "rm", "off"):
+            if not rest:
+                self._usage("/standing")
+                return
+            order = self._standing_pick(rest[0])
+            if order is None:
+                self._say(f"没找到这条（序号/名字）：{rest[0]}")
+                return
+            svc.revoke(order.id)
+            self._say(
+                f"已撤销「{order.title}」—— 以后不再交账。历史产出不删："
+                "撤销停的是往后，不是抹掉过去。"
+            )
+            return
+
+        self._usage("/standing")
 
     def _cmd_nudge(self, args: list[str]) -> None:
         """该催的事务 / 出催办草稿（设计文档 20.1.4）。
