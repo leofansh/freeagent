@@ -44,10 +44,12 @@ from typing import TYPE_CHECKING
 from ..services.clock import Clock
 from ..services.capture import capture_task
 from ..services.intent import (
+    CLARIFY_OPTIONS,
     DEFER_REPLY,
     GREETING_REPLY,
     UNDO_AMBIGUOUS_REPLY,
     UNDO_EMPTY_REPLY,
+    clarify_option_reply,
     is_deferred,
     is_greeting,
     is_undo,
@@ -408,6 +410,7 @@ class ChatService:
         context_ids: Sequence[str] = (),
         context: str = "",
         speaker: str = "",
+        uncertain: bool = False,
     ) -> ChatReply:
         """回一句话。
 
@@ -415,6 +418,12 @@ class ChatService:
         ``context`` 是组装好的近期对话文本（空串 = 无），只用于模型理解
         指代 / 省略；服务本身不存状态 —— 这样多轮能接上，同时服务端仍无状态、
         可测、重启不丢。上下文只改善「听懂」，不改写库闸门。
+
+        ``uncertain=True`` 表示**上游已经问过模型、模型说拿不准**（V1.329）。
+        这时这里不再自己重分一遍类：重分就是让规则层推翻模型意见，那条
+        ``unknown`` 等于从未发生，最终仍可能把一句话记成事务。留着精确的
+        规则闸（招呼 / 致谢 / 撤回 / 帮助 / 指代）先走，其余一律转中性澄清 ——
+        失败方向必须是「问」，不是「记」。
         """
         # 能力类问题（「有哪些项目」「你能做什么」「在吗」）**在这里**接，
         # 而不是在 :meth:`Repl._natural`。
@@ -469,11 +478,25 @@ class ChatService:
         if self._is_help_request(stripped):
             return ChatReply(ChatReplyKind.HELP, self._help_text(), suggestions=CAN_DO)
 
+        # 澄清卡上的按钮被点了（V1.330）。这一步必须在**所有分类之前**：
+        # 「都不是」若落进记事路径，会建出一条叫「都不是」的事务；
+        # 「记一件事」则会被再问一遍同一句 —— 点了却回到同一张卡。
+        option_reply = clarify_option_reply(stripped)
+        if option_reply is not None:
+            return ChatReply(ChatReplyKind.ANSWER, option_reply)
+
         # 指代优先于意图：上一轮给了 7 条，现在问「第二个」不该被当成
         # 一个新任务（`read_intent` 只会说它不是问句）—— 先试着接上下文。
         referred = self._resolve_reference(stripped, context_ids)
         if referred is not None:
             return self._answer_about(stripped, referred)
+
+        # 模型已说拿不准（V1.329）：到这儿就不再猜了。上面的招呼 / 致谢 /
+        # 暂缓 / 撤回 / 帮助 / 指代都是**精确规则**（命中就确定），照走；
+        # 从这里开始的「只读视图先试」与「RECORD 需要正向信号」都是**猜**，
+        # 拿不准时连猜都不该猜 —— 直接问一句，两个方向都摆出来。
+        if uncertain:
+            return self._clarify(stripped)
 
         # **只读视图先试**，然后才谈写。
         #
@@ -586,7 +609,7 @@ class ChatService:
         选项里既有读类也有写类 —— 因为此刻**我分不清**他要读还是要记，
         那就两个都给，让他点/回一句即可。**分不清就别替他决定。**
         """
-        options = ("记一件事", "今天该做什么", "全部未结束的事", "都不是")
+        options = CLARIFY_OPTIONS
         return ChatReply(
             ChatReplyKind.CLARIFY,
             f"「{text}」我没把握 —— 你是要记一件事，还是想看点什么？\n"

@@ -18,7 +18,6 @@ import io
 from ..app import App
 from ..cli.app import CHANNEL_WEB
 from ..domain import FreeAgentError
-from ..services.context import assemble_context
 from ..services.sorting import score_and_sort
 from .commands import WEB_CHAT_ID, command_payload, is_planning, wants_repl
 from . import serialize, serialize_api
@@ -34,14 +33,10 @@ __all__ = [
     "role_names",
     "settings",
     "chat_menu",
-    "chat",
     "vision_status",
     "vision_identify",
     "with_actions",
 ]
-
-MAX_CHAT_TEXT = 500
-MAX_CONTEXT_IDS = 20
 
 
 def role_names(app: App) -> dict[str, str]:
@@ -162,42 +157,6 @@ def chat_menu(app: App) -> dict:
         "draft_note": TASK_DRAFTS_NOTE,
         "notice": "我能读你已记的事，也能记新的；不改已有事务。",
     }
-
-
-def chat(app: App, body: dict) -> dict:
-    """真的问一句。**可能新建事务**（当这句话是在记事时）。
-
-    ``last_items`` 是上一轮答复里的事务 id，**由客户端回传**。
-    服务端不存对话状态：这样多轮能接上，同时服务端无状态、
-    重启不丢、也便于测试。
-    """
-    text = str(body.get("text") or "").strip()
-    if len(text) > MAX_CHAT_TEXT:
-        raise FreeAgentError(f"太长了（上限 {MAX_CHAT_TEXT} 字）")
-    raw_context = body.get("last_items") or []
-    if not isinstance(raw_context, list):
-        raise FreeAgentError("last_items 必须是数组")
-    context = [str(x) for x in raw_context[:MAX_CONTEXT_IDS] if isinstance(x, str)]
-    # 什么该走 Repl、什么该走只读问答，三种情形都写在
-    # :func:`.commands.wants_repl` 的 docstring 里（含代价说明）——
-    # 三种都在它内部判完了，这里只问一次。重复问同一件事不只是冗余：
-    # 两处判据若哪天漂成不一致，命令就会走岔路而没人发现。
-    if wants_repl(app, text, is_planning=is_planning(app)):
-        return command_payload(app, text)
-    # Web 只有一个位置，键就是 WEB_CHAT_ID；组装这条线的近期对话，
-    # 帮模型理解指代 / 省略（读不到账本 → 空上下文，行为与从前一致）。
-    # 顺带带上 global 相关 core 记忆与上一轮引用的事务标题；空则不注入。
-    ctx = assemble_context(
-        app,
-        channel=CHANNEL_WEB,
-        external_key=WEB_CHAT_ID,
-        query=text,
-        item_ids=context,
-        consumer="web",
-    )
-    return serialize_api.chat_payload(
-        app.chat.respond(text, context_ids=context, context=ctx)
-    )
 
 
 # -- 拍照识物 ---------------------------------------------------------------

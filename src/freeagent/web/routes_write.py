@@ -26,6 +26,7 @@ from ..app import App
 from . import (
     endpoints_agent,
     endpoints_artifact,
+    endpoints_chat,
     endpoints_delegate_action,
     endpoints_delegate_projects,
     endpoints_feishu_config,
@@ -80,7 +81,7 @@ def dispatch_post(
         return HTTPStatus.OK, llm_probe.llm_models(app, read_body())
 
     if parts == ["api", "chat"]:
-        return HTTPStatus.OK, endpoints_read.chat(app, read_body())
+        return HTTPStatus.OK, endpoints_chat.chat(app, read_body())
 
     if parts == ["api", "vision"]:
         # 照片体积大，这里单独放宽；其他端点不受影响。

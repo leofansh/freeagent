@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from freeagent.app import build_app  # noqa: E402
 from freeagent.cli.app import MODE_BUILD, MODE_PLAN  # noqa: E402
-from freeagent.web import endpoints_read as E  # noqa: E402
+from freeagent.web import endpoints_chat as E  # noqa: E402
 
 
 @pytest.fixture()

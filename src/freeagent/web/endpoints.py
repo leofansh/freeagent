@@ -2,7 +2,8 @@
 
 真正的实现在两个模块里：
 
-* :mod:`endpoints_read` —— 只读 + 设置 + 对话（无副作用）
+* :mod:`endpoints_read` —— 只读 + 设置（无副作用）
+* :mod:`endpoints_chat` —— 自然语言对话那一路（**可能建事务**）
 * :mod:`endpoints_write` —— 新建事务、状态迁移、排期（会改数据）
 
 这个文件只做**再导出**，让 ``endpoints.mutate`` 这类引用不必改。
@@ -12,9 +13,9 @@
 from __future__ import annotations
 
 from .actions import ACTION_FOR_STATE, with_actions
+from .endpoints_chat import chat
 from .endpoints_read import (
     all_tasks,
-    chat,
     chat_menu,
     health,
     resolve_task,

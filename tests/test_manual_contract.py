@@ -63,15 +63,31 @@ def _commands_in(text: str) -> set[str]:
     """抽出手册里所有反引号包裹的斜杠命令 token。"""
     found = set(re.findall(r"`(/[a-z][a-z-]*)`", text))
     found |= set(re.findall(r"`(/[a-z][a-z-]*)(?: [^`]*)`", text))
+    # 两段式命令（``/subject archive``）：上面那条只取第一个词，第二段永远
+    # 认不出来 —— 于是「`/subject archive` 没写进手册」会永远红，而它其实
+    # 写了（registry 里它就是一个独立条目）。这里专门取完整两段形态；
+    # 子命令（`/memory review` 之类）由下面两条测试按「词头是注册命令」放行。
+    found |= set(re.findall(r"`(/[a-z][a-z-]* [a-z][a-z-]*)(?: [^`]*)?`", text))
     # 反引号表格里成组出现的裸命令，例如 ```/start``` `/pause` `/done` `/drop` <id>
     found |= set(re.findall(r"^\s*(/start|/pause|/done|/drop)\b", text, re.M))
     return found
 
 
+def _head(token: str) -> str:
+    """``/subject archive`` → ``/subject``；单词命令原地返回。"""
+    return token.split(" ", 1)[0]
+
+
 def test_manual_has_no_unknown_commands(manual: str) -> None:
-    """手册不能提到不存在的命令 —— 那会让用户敲一个永远没反应的东西。"""
+    """手册不能提到不存在的命令 —— 那会让用户敲一个永远没反应的东西。
+
+    两段式 token 只在**词头不是注册命令**时才算未知：``/memory review`` 是
+    已注册命令的子命令（合法说明），``/ask hermes`` 也是；而 ``/foo bar``
+    这种词头根本不存在的东西仍要报。
+    """
     known = set(_USAGE) | CONVERSATIONAL_ESCAPES | CHANNEL_ONLY_COMMANDS
-    unknown = sorted(_commands_in(manual) - known)
+    heads = {_head(c) for c in known}
+    unknown = sorted(t for t in _commands_in(manual) - known if _head(t) not in heads)
     assert not unknown, f"手册提到不存在的命令：{unknown}"
 
 

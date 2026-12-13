@@ -119,8 +119,12 @@ class TestReplyActuallyClarifies:
     def test_clarify_offers_both_read_and_write(self, svc):
         """分不清他要读还是要记，就**两个都给**，别替他决定。"""
         app, chat = svc
-        # 用非招呼的短句「收到」走澄清卡 —— 「你好」已由问候入口接走。
-        reply = chat.respond("收到")
+        # 用一句「没有动作、也问不出哪一类」的短句走澄清卡。
+        # 这句曾是「收到」—— V1.321 把纯致谢 / 纯应答（谢谢 / 好的 / 收到）
+        # 划进寒暄闸：回一句就够、**刻意不给建议清单**（对「谢谢」推一串
+        # 功能像自助机）。契约被有意改写，这里换成「那个」：它仍是需要反问
+        # 的那一类，而它不是寒暄。
+        reply = chat.respond("那个")
         joined = " ".join(reply.suggestions or ())
         assert "记一件事" in joined, reply.suggestions
         assert any(k in joined for k in ("今天", "全部未结束")), reply.suggestions

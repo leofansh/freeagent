@@ -41,12 +41,22 @@ from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
 from ..services.focus import Focus, FocusState, focus_of
-from ..services.hints import brief_line, promise_due_line, waiting_due_line
+# 屏尾与晨报那几行收在服务层（V1.326/V1.327）：Web 今日页要用同一份实现，
+# 长在这里就只有终端看得见。``promise_due_line`` / ``waiting_due_line`` 仍
+# 从这里可导入，是**有意保留的公开名**（既有测试与外部脚本这么取），别删。
+from ..services.hints import (
+    brief_line,
+    first_look_line,
+    promise_due_line,
+    screen_hints,
+    waiting_due_line,
+)
 from ..services.intent import (
     DEFER_REPLY,
     UNDO_EMPTY_REPLY,
     UNDO_RECENT_AMBIGUOUS_REPLY,
     UNDO_RECENT_MINUTES,
+    clarify_option_reply,
     is_deferred,
     is_undo,
     pleasantry_reply,
@@ -1211,6 +1221,14 @@ class Repl:
             self._say(pleasantry)
             return True
 
+        # 澄清卡按钮（V1.330）：与 ChatService 同一个判据、同一份文案。
+        # 放在这里而不是只放 ChatService —— Repl 的自由文本只有**拿不准**时
+        # 才转 ChatService，其余直接记事，于是「都不是」会被记成一条事务。
+        option_reply = clarify_option_reply(text)
+        if option_reply is not None:
+            self._say(option_reply)
+            return True
+
         # 能力类与招呼先走 ChatService 同一道模型路由（与 Web / 飞书对齐）：
         # 接住就回，措辞由模型组织；接不住再进下面的意图分流。不在此用规则
         # 词表写死招呼话术 —— 那是退回规则应答的老路。
@@ -1276,9 +1294,12 @@ class Repl:
         guess = resolve_intent(text, self.app.llm, enabled=intent_enabled, context=ctx)
         if guess.kind is IntentKind.UNKNOWN:
             # 模型拿不准：交同一份 ChatService 出中性澄清，不强行记一条事务。
+            # ``uncertain=True`` 是关键（V1.329）：否则 ChatService 会**重新
+            # 分一遍类**，规则层很容易把它判成 RECORD —— 模型那句 unknown
+            # 等于白问，最终还是记了一条事务，只是没人知道。
             reply = self.app.chat.respond(
                 text, context_ids=self._last_items, context=ctx,
-                speaker=self._speaker(),
+                speaker=self._speaker(), uncertain=True,
             )
             self._say(reply.text)
             self._last_items = [item.task_id for item in reply.items]
@@ -1887,87 +1908,10 @@ class Repl:
             self._last_task_action = (
                 top.id, top.title, STATE_LABELS[top.state],
             )
-        due_promise = promise_due_line(self.app)
-        if due_promise:
-            self._say(due_promise)
-        waiting_due = waiting_due_line(self.app)
-        if waiting_due:
-            self._say(waiting_due)
-        hint = self._stale_memory_hint()
-        if hint:
-            self._say(hint)
-        standing_hint = self._standing_hint()
-        if standing_hint:
-            self._say(standing_hint)
-
-    def _stale_memory_hint(self) -> str:
-        """今天视图末尾那一行「有 N 条记忆好久没确认」，没有就空串（V1.296）。
-
-        ``/memory review`` 的 docstring 早就写着「候选要自己找上门」，可它此前
-        **只在人主动敲这条命令时才露面** —— 没有人会无缘无故去翻一个诊断命令，
-        于是「该整理了」这件事永远不会被它自己说出来。这里把它挂到每天都会看的
-        那块屏上，一行，且只报数、不给动作。
-
-        三条边界：**只读**（渲染视图时顺带一算，不改任何数据）、**超时才报**
-        （零候选不占一行，否则每天一句「0 条」就成了噪音）、**报坏也说**
-        （统计本身读不出来时明说判不了，而不是安静地显示「没有」—— 后者会让人
-        以为记忆很干净）。异常一律吞掉：今天视图不该因为记忆统计而开不出来。
-        """
-        try:
-            report = self.app.memory.review_candidates()
-        except Exception as exc:  # noqa: BLE001 - 视图不为统计陪葬
-            log.info("【今天】记忆整理候选读不出来：%s", exc)
-            return "记忆：判断不了哪些该整理（统计读不出来），/memory review 可手动看"
-        if report.degraded_reason:
-            return f"记忆：判断不了哪些该整理（{report.degraded_reason}），/memory review 可手动看"
-        count = (
-            len(report.candidates)
-            + len(report.near_duplicates)
-            + len(report.minimal_pairs)
-        )
-        if not count:
-            return ""
-        return (
-            f"记忆：{count} 处待整理（{report.days} 天没动静 / 内容相近 / 只差一处）"
-            " —— 看一眼：/memory review"
-        )
-
-    def _standing_hint(self) -> str:
-        """今天视图末尾那一行常设指令（V1.311），没有就空串。
-
-        V1.310 之后「上次交了什么」查得到了，但**没人会想起来去查** ——
-        和记忆整理那个坑同一个形状（V1.296）。所以挂到每天都看的那块屏上。
-
-        三条边界：**只读**（判断该不该交，不落账、不代跑 —— 跑不跑是
-        ``/standing run`` 或宿主 ``run-due`` 的事）、**只说一句**（十几条
-        常设指令也只报数，不铺列表）、**坏了自己吞**（今天视图不为一格陪葬）。
-        """
-        svc = getattr(self.app, "standing", None)
-        if svc is None:
-            return ""
-        try:
-            orders = svc.active()
-            if not orders:
-                return ""
-            due = [o for o in orders if svc.is_due(o)]
-            if due:
-                names = "、".join(o.title for o in due[:2])
-                more = f" 等 {len(due)} 条" if len(due) > 2 else ""
-                return (
-                    f"常设指令：这一期该交账的有 {len(due)} 条（{names}{more}）"
-                    " —— /standing run <序号>；上次交了什么：/standing show <序号>"
-                )
-            unread = svc.unread()
-            if unread:
-                names = "、".join(o.title for o in unread[:2])
-                return (
-                    f"常设指令：{len(unread)} 条交过账后没人打开（{names}）"
-                    " —— 回看：/standing show <序号>，不看就撤"
-                )
-            return ""
-        except Exception as exc:  # noqa: BLE001 - 视图不为这一格陪葬
-            log.info("【今天】常设指令该不该交判断不了：%s", exc)
-            return "常设指令：判断不了这一期该不该交（读不出来），/standing list 可手动看"
+        # 屏尾那几行（V1.326/V1.327）：承诺临期、该催了、记忆待整理、常设指令
+        # —— 判据全在 services.hints 一份实现里，Web 今日页同一个出口。
+        for line in screen_hints(self.app):
+            self._say(line)
 
     def _cmd_weigh(self, args: list[str]) -> None:
         """代价对照（设计文档 7.5 / 20.1.14）。
@@ -5487,6 +5431,12 @@ def run_due(app, *, out=None, verbose: bool = False) -> int:
     brief = brief_line(app)
     if brief:
         say(brief)
+    # 「先看哪件」（V1.328）：报数回答不了「先干哪个」，而早上真正要的是
+    # 一句能照着动的判断。判据直接来自 AdvisorService（与 /today 同源），
+    # 这里只管打印 —— 不新造优先级。
+    first_look = first_look_line(app)
+    if first_look:
+        say(first_look)
     svc = getattr(app, "standing", None)
     if svc is None:
         say("这一台装配里没有接常设指令（App.standing 为空）。")

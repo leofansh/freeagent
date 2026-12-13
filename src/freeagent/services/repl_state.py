@@ -44,6 +44,8 @@ __all__ = [
     "REPL_STATE_TTL_SECONDS",
     "ReplState",
     "ReplStateStore",
+    "recall_items",
+    "remember_items",
 ]
 
 #: 待答状态的存活时间。半天足够「说一句、忙完再回来答」，再长就是另一件事。
@@ -146,6 +148,35 @@ class ReplStateStore:
             row["updated_at"],
         )
 
+    def touch_items(
+        self,
+        session_key: str,
+        last_items: tuple[str, ...],
+        now: datetime.datetime | None = None,
+    ) -> None:
+        """只改「指代」这一列，**保留在等的追问**（V1.331）。
+
+        为什么不能直接用 :meth:`save`：``save`` 是整行覆盖，Web 那条路每说
+        一句话都会调它 —— 而 Web 上同一条线里还可能有 Repl 留下的 ``pending``
+        （「这句归哪条脉络？」）。用 ``save`` 就会把那个悬念清掉，症状是
+        「在网页上点了一下别的，回来答那句归属就被记成新事务」。
+        """
+        stamp = (now or datetime.datetime.now()).isoformat(timespec="seconds")
+        self._conn.execute(
+            "INSERT INTO repl_state "
+            "(session_key, pending_text, pending_kind, last_items, updated_at) "
+            "VALUES (?, '', '', ?, ?) "
+            "ON CONFLICT(session_key) DO UPDATE SET "
+            "last_items=excluded.last_items, "
+            "updated_at=excluded.updated_at",
+            (
+                session_key,
+                json.dumps(list(last_items), ensure_ascii=False),
+                stamp,
+            ),
+        )
+        self._conn.commit()
+
     # V1.251 删掉了 `drop(session_key)`：它从 v42 起就没有调用者（docstring
     # 自己写着「留给『这条线彻底不要了』的将来动作」），而那个将来动作
     # V1.249 已经落地 —— `ConversationLog.purge()` 用一条 DELETE 把
@@ -153,3 +184,44 @@ class ReplStateStore:
     # 留着它等于留第二个写入口：哪天有人顺手调它，盘上那条线的状态会**先**
     # 消失而会话还在，症状是「切回来接不上」。一条没有调用者的方法不是资产，
     # 是一句会被人读成「这里该这么删」的谎言。
+
+# --------------------------------------------------------------------------- #
+# 「这条线上的指代」—— 给不走 Repl 的入口用（V1.331）
+# --------------------------------------------------------------------------- #
+def recall_items(app, channel: str, external_key: str) -> tuple[str, ...]:
+    """读回这个位置上一轮给了哪些事务 id。读不到 / 过期 / 没绑会话 → 空。
+
+    Web 那条自然语言路此前把指代**交给客户端回传** ``last_items``：刷新页面、
+    换设备、旧前端都会丢，症状是「第二个」掉回兜底追问。落盘后它就与
+    Repl 那条路读同一行 —— 一条线两个使用者，这才是 2.6 要的东西。
+    """
+    log = getattr(app, "conversations", None)
+    if log is None:
+        return ()
+    try:
+        bound = log.by_key(channel, external_key)
+        if bound is None:
+            return ()
+        saved = ReplStateStore(app.conn).load(bound.id)
+    except Exception:  # noqa: BLE001 - 读不回就当没在指代
+        return ()
+    return saved.last_items if saved is not None else ()
+
+
+def remember_items(
+    app, channel: str, external_key: str, items: tuple[str, ...] | list[str]
+) -> None:
+    """把这一轮的事务 id 记到这条线上。**只改指代，不动在等的追问**。
+
+    失败静默：存不上退化成「下一句指代掉回兜底」，那本来就是这条路
+    在 V1.331 之前的上限 —— 为存状态报错，会让用户以为自己的话丢了。
+    """
+    log = getattr(app, "conversations", None)
+    if log is None:
+        return
+    try:
+        with app.lock:
+            conv = log.open(channel, external_key)
+            ReplStateStore(app.conn).touch_items(conv.id, tuple(items))
+    except Exception:  # noqa: BLE001 - 见 docstring
+        return

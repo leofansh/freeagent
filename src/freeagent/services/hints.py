@@ -25,7 +25,16 @@ from .promise import DUE_SOON_HOURS
 
 log = logging.getLogger(__name__)
 
-__all__ = ["promise_due_line", "waiting_due_line", "brief_line", "today_hints"]
+__all__ = [
+    "promise_due_line",
+    "waiting_due_line",
+    "brief_line",
+    "memory_review_line",
+    "standing_line",
+    "first_look_line",
+    "screen_hints",
+    "today_hints",
+]
 
 
 def promise_due_line(app) -> str:
@@ -125,7 +134,127 @@ def brief_line(app) -> str:
         return "今天：读不出来（今天视图查询失败），/today 可手动看"
 
 
+def memory_review_line(app) -> str:
+    """记忆待整理那行（V1.296 落地，V1.327 搬来）：有 N 处待整理；没有就空串。
+
+    ``/memory review`` 的 docstring 早就写着「候选要自己找上门」，可它此前
+    只在人主动敲这条命令时才露面 —— 没有人会无缘无故去翻一个诊断命令，
+    于是「该整理了」这件事永远不会被它自己说出来。
+
+    三条边界：**只读**（渲染视图时顺带一算，不改任何数据）、**超时才报**
+    （零候选不占一行，否则每天一句「0 条」就成了噪音）、**报坏也说**
+    （统计读不出来时明说判不了，而不是安静地显示「没有」）。
+    """
+    svc = getattr(app, "memory", None)
+    if svc is None:
+        return ""
+    try:
+        report = svc.review_candidates()
+    except Exception as exc:  # noqa: BLE001 —— 视图不为统计陪葬
+        log.info("【记忆】整理候选读不出来：%s", exc)
+        return "记忆：判断不了哪些该整理（统计读不出来），/memory review 可手动看"
+    if report.degraded_reason:
+        return f"记忆：判断不了哪些该整理（{report.degraded_reason}），/memory review 可手动看"
+    count = (
+        len(report.candidates)
+        + len(report.near_duplicates)
+        + len(report.minimal_pairs)
+    )
+    if not count:
+        return ""
+    return (
+        f"记忆：{count} 处待整理（{report.days} 天没动静 / 内容相近 / 只差一处）"
+        " —— 看一眼：/memory review"
+    )
+
+
+def standing_line(app) -> str:
+    """常设指令那行（V1.311 落地，V1.327 搬来）：该交账 / 交过没人看；否则空串。
+
+    V1.310 之后「上次交了什么」查得到了，但**没人会想起来去查** —— 和记忆
+    整理那个坑同一个形状。所以挂到每天都看的那块屏上。
+
+    三条边界：**只读**（判断该不该交，不落账、不代跑 —— 跑不跑是
+    ``/standing run`` 或宿主 ``run-due`` 的事）、**只说一句**（十几条也只
+    报数，不铺列表）、**坏了自己吞**。
+    """
+    svc = getattr(app, "standing", None)
+    if svc is None:
+        return ""
+    try:
+        orders = svc.active()
+        if not orders:
+            return ""
+        due = [o for o in orders if svc.is_due(o)]
+        if due:
+            names = "、".join(o.title for o in due[:2])
+            more = f" 等 {len(due)} 条" if len(due) > 2 else ""
+            return (
+                f"常设指令：这一期该交账的有 {len(due)} 条（{names}{more}）"
+                " —— /standing run <序号>；上次交了什么：/standing show <序号>"
+            )
+        unread = svc.unread()
+        if unread:
+            names = "、".join(o.title for o in unread[:2])
+            return (
+                f"常设指令：{len(unread)} 条交过账后没人打开（{names}）"
+                " —— 回看：/standing show <序号>，不看就撤"
+            )
+        return ""
+    except Exception as exc:  # noqa: BLE001 —— 视图不为这一格陪葬
+        log.info("【常设】该不该交判断不了：%s", exc)
+        return "常设指令：判断不了这一期该不该交（读不出来），/standing list 可手动看"
+
+
+def first_look_line(app) -> str:
+    """晨报里那句「先看哪件」（V1.328）：参谋报告的头一条；没有就空串。
+
+    为什么这句话必须出现在 9:00 那一趟：报告数（「今天 3 件事」）回答的是
+    「有没有事」，不回答「先干哪个」。而人早上真正要的是一句能照着动的
+    判断 —— 这也是参谋层（``services/advisor.py``）存在的理由。此前它只在
+    ``/today`` 与 Web 面板里，**要人先想起来打开**才算数。
+
+    三条边界：**只读**（不写库、不重排）；**判据不新造**（顺序就是
+    ``AdvisorService.report().top`` 的顺序，来自承诺逾期 > 等候超时 > 今天
+    打分的既有优先级）；**坏了自己吞**（读不出来说「判断不了」，不静默）。
+    """
+    svc = getattr(app, "advisor", None)
+    if svc is None:
+        return ""
+    try:
+        report = svc.report()
+        if report is None or not report.top:
+            return ""
+        head = report.top[0]
+        fact = head.fact if len(head.fact) <= 40 else head.fact[:39] + "…"
+        more = len(report.top) - 1
+        tail = f"；另有 {more} 件排后面" if more else ""
+        return f"先看：{head.title}（{fact}{tail}）—— 完整参谋：/today"
+    except Exception as exc:  # noqa: BLE001 —— 见模块 docstring 第 3 条
+        log.info("【先看】参谋读不出来：%s", exc)
+        return "先看：判断不了先看哪件（参谋读不出来），/today 可手动看"
+
+
+def screen_hints(app) -> list[str]:
+    """终端 ``/today`` 屏尾那几行：承诺 → 该催 → 记忆整理 → 常设指令。
+
+    顺序沿用 V1.319–V1.325 定下的出场顺序（越靠前越容易忘）。**不含抬头**：
+    那块屏本身就在说今天，再顶一句「今天 · N 件事」是重复。
+    """
+    lines = [
+        promise_due_line(app),
+        waiting_due_line(app),
+        memory_review_line(app),
+        standing_line(app),
+    ]
+    return [line for line in lines if line]
+
+
 def today_hints(app) -> list[str]:
-    """Web 今天页要显示的那几行（顺序与终端一致：欠我 → 我讨 → 今天）。"""
-    lines = [promise_due_line(app), waiting_due_line(app), brief_line(app)]
+    """Web 今天页要显示的那几行：抬头 + 屏尾四行。
+
+    抬头放最前，因为网页那一页**没有**终端那块现成的表头；其余顺序与终端
+    一字不差（V1.327：同一份判据、三端同序）。
+    """
+    lines = [brief_line(app), *screen_hints(app)]
     return [line for line in lines if line]

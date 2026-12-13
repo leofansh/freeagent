@@ -72,19 +72,18 @@ class TestModuleIsTheOnlyCopy:
         assert hints.brief_line(app) == ""
         assert hints.today_hints(app) == []
 
-    def test_all_three_speak_once_there_is_content(self, env) -> None:
+    def test_all_speak_once_there_is_content(self, env) -> None:
         app, role = env
         _promise(app, role, "周五前给报价", timedelta(hours=3))
         _waiting(app, role, "等对账单")
         app.tasks.create("写周报", [role.id])
         lines = hints.today_hints(app)
-        # 顺序与终端一致：我欠 → 我讨 → 今天。
-        assert lines[0].startswith("承诺：24 小时内到期 1 条")
-        assert lines[1].startswith("该催了：1 件")
-        # 承诺/等候那两件不带 due_time，所以「今天」是 0 件而另有没排期的 ——
-        # 这里只钉接上的顺序，不重复钉 TodayView 自己的算法。
-        assert lines[2].startswith("今天 · ")
-        assert "没排期" in lines[2]
+        # Web 那页没有终端现成的表头，所以抬头在最前（V1.327 定的顺序）：
+        # 今天 → 承诺（我欠）→ 该催（我讨）。
+        assert lines[0].startswith("今天 · ")
+        assert "没排期" in lines[0]
+        assert lines[1].startswith("承诺：24 小时内到期 1 条")
+        assert lines[2].startswith("该催了：1 件")
 
     def test_brief_is_silent_on_a_day_without_work(self, env) -> None:
         # 空的一天不说话 —— 抬头不能成为每天一条的噪音。
@@ -117,6 +116,7 @@ class TestTodayEndpointCarriesHints:
         _waiting(app, role, "等对账单")
         payload = self._get_today(app)
         assert payload["hints"] == hints.today_hints(app)
+        # 今天（两条都没排期 → 抬头有话说）+ 承诺 + 该催；记忆/常设都空。
         assert len(payload["hints"]) == 3
 
 
@@ -132,3 +132,76 @@ class TestFailsLoudlyNotSilently:
 
         app.promise = _Broken()  # type: ignore[assignment]
         assert "判断不了" in hints.promise_due_line(app)
+
+class TestFourLinesOnScreen:
+    """V1.327：记忆待整理与常设指令也从 REPL 方法搬下来，Web 一起看得见。"""
+
+    def _memory_stub(self, app):
+        class _Report:
+            days = 30
+            degraded_reason = None
+            candidates = [1]
+            near_duplicates = []
+            minimal_pairs = []
+
+        class _Svc:
+            def review_candidates(self):
+                return _Report()
+
+        app.memory = _Svc()  # type: ignore[assignment]
+
+    def test_memory_line_speaks_and_can_be_silent(self, env) -> None:
+        app, _ = env
+        assert hints.memory_review_line(app) == ""
+        self._memory_stub(app)
+        line = hints.memory_review_line(app)
+        assert line.startswith("记忆：1 处待整理")
+        assert "/memory review" in line
+
+    def test_memory_degraded_says_cannot_tell(self, env) -> None:
+        app, _ = env
+
+        class _Report:
+            days = 0
+            degraded_reason = "索引坏了"
+            candidates = []
+            near_duplicates = []
+            minimal_pairs = []
+
+        class _Svc:
+            def review_candidates(self):
+                return _Report()
+
+        app.memory = _Svc()  # type: ignore[assignment]
+        assert "判断不了" in hints.memory_review_line(app)
+        assert "索引坏了" in hints.memory_review_line(app)
+
+    def test_standing_line_speaks_when_due(self, env) -> None:
+        app, _ = env
+        assert hints.standing_line(app) == ""
+        app.standing.add("客户周报", "这周客户那边有什么动静", "weekly:mon")
+        line = hints.standing_line(app)
+        assert line.startswith("常设指令：这一期该交账的有 1 条")
+        assert "客户周报" in line
+
+    def test_screen_hints_order_and_no_brief(self, env) -> None:
+        app, role = env
+        _promise(app, role, "周五前给报价", timedelta(hours=3))
+        self._memory_stub(app)
+        lines = hints.screen_hints(app)
+        # 终端屏幕上不重复「今天几件事」—— 那块屏本身就在说今天。
+        assert not any(line.startswith("今天 · ") for line in lines)
+        assert lines[0].startswith("承诺：")
+        assert lines[1].startswith("记忆：")
+
+    def test_web_shows_all_of_them(self, env) -> None:
+        app, role = env
+        _promise(app, role, "周五前给报价", timedelta(hours=3))
+        self._memory_stub(app)
+        app.standing.add("客户周报", "这周客户那边有什么动静", "weekly:mon")
+        payload = routes.READ_ROUTES["/api/today"](app, {})
+        joined = "\n".join(payload["hints"])
+        assert "今天 · " in joined
+        assert "承诺：" in joined
+        assert "记忆：" in joined
+        assert "常设指令：" in joined
