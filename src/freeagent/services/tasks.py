@@ -842,6 +842,10 @@ class TaskService:
     def get(self, task_id: str) -> Task:
         return self._tasks.get(task_id)
 
+    def created_since(self, since: datetime) -> list[Task]:
+        """``since`` 之后新建的事务（早 → 晚）。冷启动自纠用（V1.323）。"""
+        return self._tasks.list_created_since(since)
+
     def list_all(self) -> list[Task]:
         return self._tasks.list_all()
 

@@ -18,7 +18,7 @@ import socket
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,8 @@ from ..services.focus import Focus, FocusState, focus_of
 from ..services.intent import (
     DEFER_REPLY,
     UNDO_EMPTY_REPLY,
+    UNDO_RECENT_AMBIGUOUS_REPLY,
+    UNDO_RECENT_MINUTES,
     is_deferred,
     is_undo,
     pleasantry_reply,
@@ -1667,21 +1669,57 @@ class Repl:
         条目会被拒。这里不绕它 —— 绕过等于把「能不能删」的业务规则拆成两份。
         """
         if self._last_capture is None:
+            return self._undo_recent_capture()
+        task_id, title = self._last_capture
+        return self._drop_capture(
+            task_id,
+            title,
+            tail="（刚才记的那条已经删了；要重新记，把原话再说一遍就行。）",
+        )
+
+    def _undo_recent_capture(self) -> bool:
+        """指针丢了也认「记错了」（V1.323）：回库里找最近十分钟那条。
+
+        秘书的记性不该跟着进程走 —— 重启一次，昨天说得通的「记错了」
+        今天就变成「刚才我没记下什么」，而用户眼里还是同一个助手。
+
+        边界照旧：**十分钟窗口**（短到不误伤更早的事），**恰好一条才动手**，
+        **多了拒绝猜**（猜错就是删掉用户没见过的那条，与 V1.317 同口径）。
+        """
+        since = self.app.clock.now() - timedelta(minutes=UNDO_RECENT_MINUTES)
+        try:
+            candidates = self.app.tasks.created_since(since)
+        except Exception as exc:  # noqa: BLE001 —— 查不出来就如实说
+            log.info("【撤回】最近新建的事务查不出来：%s", exc)
+            self._say("刚才记了什么：现在查不出来（库读不出来），先 /task list 看一眼。")
+            return True
+        if not candidates:
             self._say(UNDO_EMPTY_REPLY)
             return True
-        task_id, title = self._last_capture
+        if len(candidates) > 1:
+            self._say(UNDO_RECENT_AMBIGUOUS_REPLY)
+            return True
+        task = candidates[0]
+        return self._drop_capture(
+            task.id,
+            task.title,
+            tail=f"（{UNDO_RECENT_MINUTES} 分钟内刚记的那条已经删了；要重新记，把原话再说一遍就行。）",
+        )
+
+    def _drop_capture(self, task_id: str, title: str, *, tail: str) -> bool:
+        """删一条并收拾指针与指代列表。失败时**指针留着**（还能再说一次）。"""
         try:
             self.app.tasks.delete_task(task_id)
         except FreeAgentError as exc:
-            # 没撤成，指针**留着** —— 用户处理完那个原因还能再说一次「撤掉」。
             self._say(f"这条现在撤不掉：{exc}")
             return True
-        self._last_capture = None
+        if self._last_capture is not None and self._last_capture[0] == task_id:
+            self._last_capture = None
         # 指代列表里还挂着这条的话要摘掉，否则下一句「第二个」会指到已删除的。
         if task_id in self._last_items:
             self._last_items = [i for i in self._last_items if i != task_id]
         self._say(f"撤掉了：{title}")
-        self._say("（刚才记的那条已经删了；要重新记，把原话再说一遍就行。）")
+        self._say(tail)
         return True
 
     # -- 命令派发 ----------------------------------------------------------- #

@@ -625,6 +625,20 @@ class TaskRepo(_RepoBase):
         )
         return [self._hydrate(r) for r in rows]
 
+    def list_created_since(self, start: datetime) -> list[Task]:
+        """``start`` 之后**新建**的事务，按创建顺序（早 → 晚）。
+
+        与 :meth:`count_created_since` 同一个起点口径，但返回实体：
+        「记错了」在冷启动后要能回库里找回那一条（V1.323）——
+        指针只在内存里，重启就没了，而用户眼里还是同一个助手。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE created_at >= ?"
+            " ORDER BY created_at ASC, rowid ASC",
+            (start.isoformat(),),
+        )
+        return [self._hydrate(r) for r in rows]
+
     def count_created_since(self, start: datetime) -> int:
         """``start`` 之后**新建**的事务条数（改动率的分母，V1.313）。
 
