@@ -4625,6 +4625,42 @@ class Repl:
                 f"这 {len(args)} 条都记下了「还留着」；"
                 "它们之间若本来是一对（内容相近 / 只差一处），那一对也不再提。"
             )
+        self._review_receipt()
+
+    def _review_receipt(self) -> None:
+        """处理完一处之后报一句「还剩几处」（V1.301）。
+
+        ``/memory review`` 是一个**清单式**的屏：摆出待整理的东西，人在上面
+        逐条 triage。可这里此前没有收尾——确认了几条、合并了一对，屏一关就
+        不知道进度了，只能再敲一遍 review 自己数。真实的整理之所以能推下去，
+        靠的正是「又少了一条」这个反馈；没有它，清单看起来永远一样长。
+
+        三条边界：
+
+        * **只用同一份统计**（:meth:`MemoryService.review_candidates`）：
+          另算一份就会与 review 屏的数字对不上，而对不上的数字比没有更糟。
+        * **零候选说「清了」**：不说数字，因为「剩 0 处」听起来像还有事没办。
+        * **算不出来不许拦动作**：确认 / 合并已经生效，回执只是附言；
+          统计坏了就如实说判不了，绝不因此回滚或报错。
+        """
+        try:
+            report = self.app.memory.review_candidates()
+        except Exception as exc:  # noqa: BLE001 - 回执不为统计陪葬
+            log.info("【记忆】剩余待整理数读不出来：%s", exc)
+            self._say("（还剩几处这次判不了：统计读不出来。）")
+            return
+        if report.degraded_reason:
+            self._say(f"（还剩几处这次判不了：{report.degraded_reason}）")
+            return
+        count = (
+            len(report.candidates)
+            + len(report.near_duplicates)
+            + len(report.minimal_pairs)
+        )
+        if not count:
+            self._say("记忆清单清了（这三组现在都空）。")
+            return
+        self._say(f"还剩 {count} 处待整理 —— /memory review 接着看。")
 
     @staticmethod
     def _minimal_diff_label(pair: MemoryMinimalPair) -> str:
@@ -4688,6 +4724,7 @@ class Repl:
         if merged is None:  # 理论上不会：上面已经查过存在
             raise FreeAgentError(f"没找到这条记忆：{keep_id}")
         self._say(f"收拢好了（{len(drops) + 1} 条并成 1 条）：{merged.content}")
+        self._review_receipt()
 
     def _memory_del(self, args: list[str]) -> None:
         if not args:
