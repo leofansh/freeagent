@@ -23,7 +23,9 @@ JS_PROMISES = r"""async function renderPromises(root) {
     root.appendChild(el("div", "empty", "还没有未兑现的承诺。在对话里记下「答应了谁做什么」，会自动挂到关系账。"));
     return;
   }
-  root.appendChild(el("h2", null, "我欠谁的（未兑现承诺 · " + data.count + " 条）"));
+  let title = "我欠谁的（未兑现承诺 · " + data.count + " 条）";
+  if (data.due_soon_count) title += " · " + data.due_soon_count + " 条 24 小时内到期";
+  root.appendChild(el("h2", null, title));
   // 只摆事实：逾期标「已逾期」，不写「违约」—— 判违约是用户的事（11.19.5）。
   data.items.forEach((p) => {
     const card = el("div", "card");
@@ -32,6 +34,7 @@ JS_PROMISES = r"""async function renderPromises(root) {
     if (p.promised_for) {
       head += " · 期限 " + p.promised_for.slice(0, 16).replace("T", " ");
       if (p.overdue) head += " · 已逾期";
+      else if (p.due_soon) head += " · 24 小时内到期";
     }
     card.appendChild(el("div", "row1", el("span", "title", head)));
     const acts = el("div", "acts");

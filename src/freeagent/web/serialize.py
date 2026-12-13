@@ -13,7 +13,10 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from ..domain import Role, ScoredTask
+from ..services.promise import DUE_SOON_HOURS
 from ..services.sorting import DISCLAIMER_MARKER
 from ..services.today import TodayView
 from ._fields import base_task, signals
@@ -164,6 +167,15 @@ def promises_payload(items, contacts: dict[str, str], now=None) -> dict:
             and promise.promised_for is not None
             and promise.promised_for < now
         )
+        # 临期（V1.320）：与 ``PromiseService.due_soon`` 同一个窗口、同一个
+        # 常量，闭区间；与 ``overdue`` 互不重叠。Web 不自己发明窗口 ——
+        # 一旦两处口径不同，症状就是「终端说快到了，网页上看不出来」。
+        due_soon = (
+            now is not None
+            and promise.promised_for is not None
+            and not overdue
+            and promise.promised_for <= now + timedelta(hours=DUE_SOON_HOURS)
+        )
         rows.append(
             {
                 "index": index,
@@ -178,9 +190,15 @@ def promises_payload(items, contacts: dict[str, str], now=None) -> dict:
                 ),
                 "status": promise.status.value,
                 "overdue": overdue,
+                "due_soon": due_soon,
             }
         )
-    return {"kind": "promises", "count": len(items), "items": rows}
+    return {
+        "kind": "promises",
+        "count": len(items),
+        "due_soon_count": sum(1 for row in rows if row["due_soon"]),
+        "items": rows,
+    }
 
 
 def contacts_payload(
