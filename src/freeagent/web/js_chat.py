@@ -1,8 +1,7 @@
 """对话界面。
 
-存取相关的 ``chatDay`` / ``chatLoad`` / ``chatSave`` / ``clearHistory``
-与两个状态变量在 **:mod:`js_chat_store`** —— 那是另一个职责（刷新后还在不在），
-拆开是为了守住 250 行的体积守卫。
+``chatDay`` / ``chatLoad`` / ``chatSave`` 与两个状态变量在 :mod:`js_chat_store`
+（那是另一个职责：刷新后还在不在），拆开是为了守住 250 行的体积守卫。
 """
 
 from __future__ import annotations
@@ -14,9 +13,8 @@ JS_CHAT = r"""function chatScroll() {
   if (log) log.scrollTop = log.scrollHeight;
 }
 
-// 入参是**条目数组**，不是整份 reply：曾经两种类型混用，发问时 .map 抛错、
-// 回放时读 reply.items 拿到 undefined 又把任务卡片全丢了（测试全绿也没抓到）。
-// 现在两边统一成数组。
+// 入参是**条目数组**，不是整份 reply：两种类型混用过，发问时 .map 抛错、
+// 回放时读 reply.items 拿到 undefined 把任务卡片全丢了（测试全绿没抓到）。
 function chatItems(items) {
   if (!items || !items.length) return null;
   const box = el("div", "items");
@@ -42,12 +40,13 @@ function chatItems(items) {
 function addMsg(who, text, cls, items, store, meta) {
   const log = $("#chatlog");
   if (log) { log.classList.remove("is-empty"); const w = log.querySelector(".chat-welcome"); if (w) w.remove(); }  // 欢迎区与居中态都只在空对话时存在
-  // 回放历史时把生成日期刷新成当天：日期是生成时冻进文本的，
-  // 服务端不会重渲染已存文本。generated_at 只有「今天」类答复才有；
-  // 老存档没有 meta，判空守卫直接跳过（不改写、不报错）。
-  if (who === "bot" && meta && meta.generated_at &&
-      meta.generated_at !== chatDay() && text.indexOf(meta.generated_at) === 0) {
-    text = chatDay() + text.slice(meta.generated_at.length);
+  // 回放过期答复的日期（V1.335 起正文开头不再是 ISO 日期，改说「今天」）：
+  // 老存档按前缀换日期；新答复把开头的「今天」说成「12 月 14 日那天」。
+  // **不能放着** —— 三天后回放一句「今天有 3 件」是假的，人会照着它安排今天。
+  // 老存档没有 meta：判空守卫直接跳过（不改写、不报错）。
+  if (who === "bot" && meta && meta.generated_at && meta.generated_at !== chatDay()) {
+    if (text.indexOf(meta.generated_at) === 0) text = chatDay() + text.slice(meta.generated_at.length);
+    else if (text.indexOf("今天") === 0) text = humanDay(meta.generated_at) + "那天" + text.slice(2);
   }
   const m = el("div", "msg " + (who === "me" ? "me" : "bot " + (cls || "")));
   m.appendChild(el("div", "bubble", esc(text)));

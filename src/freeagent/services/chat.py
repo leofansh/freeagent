@@ -777,17 +777,29 @@ class ChatService:
             suggestions=("今天该做什么", f"/task {view.task.id[:8]}"),
         )
 
-    def _answer_why_for(self, task: Task) -> ChatReply:
-        scored = self._scored_for(task)
-        item = self._item(scored) if scored is not None else self._detail_item(task)
+    def _why_text(self, item) -> str:
+        """「这条为什么排在这儿」的**唯一**说法（V1.335 合并两处副本）。
+
+        原来有两份几乎一样的实现（:meth:`_answer_why_for` 与
+        :meth:`_answer_why`），一处改了另一处不知道 —— 用户点「为什么这条
+        排第一」看到的仍是「15 分，来自：」。**两处都从评分说起**正是
+        「像个工具」的来源：分数是排序器的内部输出，用户要的是理由。
+        """
         body = (
             "\n".join(f"· {r}" for r in item.reasons)
             if item.reasons else "· 没命中任何信号，只是排进了今天"
         )
+        return (
+            f"「{item.title}」排在这儿，是因为：\n{body}\n"
+            "（这些是启发式提示，不是评分 —— 你可以反驳它）"
+        )
+
+    def _answer_why_for(self, task: Task) -> ChatReply:
+        scored = self._scored_for(task)
+        item = self._item(scored) if scored is not None else self._detail_item(task)
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"「{task.title}」{item.total_weight} 分，来自：\n{body}\n"
-            "（启发式提示，不是评分 —— 你可以反驳它）",
+            self._why_text(item),
             items=(item,),
             suggestions=("今天该做什么",),
         )
@@ -1015,6 +1027,23 @@ class ChatService:
         )
 
     # -- 具体回答 ------------------------------------------------------------ #
+    def _day_words(self, when) -> str:
+        """把日期说成人话（V1.335）：「今天 / 明天 / 昨天 / 12 月 15 日」。
+
+        **原先这里是 ``2026-12-14 今天没有…``** —— 一句话里既有 ISO 日期
+        又有「今天」，读起来像报表抬头。人问「今天有什么安排」时，答案
+        开头该是「今天」，不是一串数字。
+        """
+        today = self._clock.today()
+        delta = (when - today).days
+        if delta == 0:
+            return "今天"
+        if delta == 1:
+            return "明天"
+        if delta == -1:
+            return "昨天"
+        return f"{when.month} 月 {when.day} 日"
+
     def _answer_today(self) -> ChatReply:
         view = self._today.view()        # 顺延仍在这里触发
         if not view.items:
@@ -1035,20 +1064,36 @@ class ChatService:
             )
             return ChatReply(
                 ChatReplyKind.ANSWER,
-                f"{view.day} 今天没有排进来的事务。{extra}",
+                f"{self._day_words(view.day)}没有排进来的事务。{extra}",
                 suggestions=("我上周完成了什么", "有什么提醒"),
                 generated_at=view.day.isoformat(),
             )
         items = tuple(self._item(s) for s in view.items)
-        lines = [
-            f"{i}. {it.title}（{it.total_weight} 分）"
-            + (f" —— {it.reasons[0]}" if it.reasons else " —— 无命中信号")
-            for i, it in enumerate(items, 1)
-        ]
+        # V1.335：这一屏原来长这样 ——
+        #   ``2026-12-14 有 1 件事，按信号排：``
+        #   ``1. 明天下午三点给张总回电话（23 分）—— 排在今天``
+        #   ``（启发式提示，不是评分）``
+        # 三处都像**查询结果**而不是人在说话：ISO 日期、「按信号排」这种
+        # 内部口径名、给用户看的「23 分」。分数是排序的内部信号，用户要的
+        # 是「哪件先动、为什么」。所以：日期说人话、一件时不分条、不报分。
+        # **免责标记保留**（12.x 契约：排序必须自报「不是评分」），但落成
+        # 一句人话放在最后，不再夹在列表里。
+        if len(items) == 1:
+            one = items[0]
+            why = f" —— {one.reasons[0]}" if one.reasons else ""
+            head = f"{self._day_words(view.day)}就一件：{one.title}{why}。"
+        else:
+            lines = [
+                f"{i}. {it.title}" + (f" —— {it.reasons[0]}" if it.reasons else "")
+                for i, it in enumerate(items, 1)
+            ]
+            head = (
+                f"{self._day_words(view.day)}有 {len(items)} 件，"
+                "按我觉得该先动的顺序：\n" + "\n".join(lines)
+            )
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"{view.day} 有 {len(items)} 件事，按信号排：\n" + "\n".join(lines)
-            + "\n（启发式提示，不是评分）",
+            head + "\n（顺序只是启发式提示，不是评分）",
             items=items,
             suggestions=("我在等什么", "为什么这条排第一", "有什么提醒"),
             generated_at=view.day.isoformat(),
@@ -1200,14 +1245,9 @@ class ChatService:
         if scored is None:
             scored = view.items[0]
         item = self._item(scored)
-        body = (
-            "\n".join(f"· {r}" for r in item.reasons)
-            if item.reasons else "· 没命中任何信号，只是排进了今天"
-        )
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"「{scored.task.title}」{item.total_weight} 分，来自：\n{body}\n"
-            "（启发式提示，不是评分 —— 你可以反驳它）",
+            self._why_text(item),
             items=(item,),
             suggestions=("今天该做什么",),
         )

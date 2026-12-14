@@ -397,8 +397,11 @@ class TestGeneratedAt:
     def test_today_reply_carries_generated_at(self, chat):
         reply = chat.chat.respond("今天该做什么")
         assert reply.generated_at == "2026-09-26"
-        # 前缀必须能对上：文本以同一日期开头，回放才敢按前缀改写
-        assert reply.text.startswith("2026-09-26")
+        # V1.335：正文改说「今天」，不再以 ISO 日期开头（「2026-09-26 今天…」
+        # 读起来像报表抬头）。**回放仍安全**：``generated_at`` 还在，客户端
+        # 回放过期答复时把开头的「今天」改写成「12 月 14 日那天」
+        # （``js_chat.py`` 的 ② 分支，tests/test_web_replay.py 钉着）。
+        assert reply.text.startswith("今天")
 
     def test_non_today_reply_has_no_generated_at(self, chat):
         """只有 today 这条路嵌了绝对日期 —— 其余答复必须是空串（默认值）。"""
@@ -426,7 +429,7 @@ class TestGeneratedAt:
         chat.clock.set(datetime(2026, 9, 27, 8, 0))
         reply = chat.chat.respond("今天该做什么")
         assert reply.generated_at == "2026-09-27"
-        assert reply.text.startswith("2026-09-27")
+        assert reply.text.startswith("今天")
 
 
 class TestProgressQueryYieldsToTransactions:

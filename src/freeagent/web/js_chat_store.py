@@ -45,6 +45,15 @@ function chatDay(d) {
   return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
 }
 
+// "2026-12-14" → "12 月 14 日"。只用于回放过期答复时把「今天」说清楚，
+// 解析不出来就原样返回 —— 客户端不该为一个装饰性日期抛错。
+function humanDay(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+  if (!m) { return String(iso || ""); }
+  return (m[2].charAt(0) === "0" ? m[2].charAt(1) : m[2]) + " 月 " +
+         (m[3].charAt(0) === "0" ? m[3].charAt(1) : m[3]) + " 日";
+}
+
 function chatLoad() {
   try {
     const raw = localStorage.getItem(chatKey());

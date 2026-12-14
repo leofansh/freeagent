@@ -30,6 +30,8 @@ import pytest
 
 JS = Path(__file__).resolve().parent.parent / "src" / "freeagent" / "web" / "js_chat.py"
 SOURCE = JS.read_text(encoding="utf-8")
+STORE = Path(__file__).resolve().parent.parent / "src" / "freeagent" / "web" / "js_chat_store.py"
+SOURCE_STORE = STORE.read_text(encoding="utf-8")
 
 
 def _body(fn_name: str) -> str:
@@ -159,7 +161,7 @@ class TestStaleDateRefreshOnReplay:
         )
 
     def test_addMsg_refreshes_the_stale_date(self):
-        """改写必须同时满足三个条件：是 bot、日期过期、文本以日期开头。"""
+        """改写必须同时满足：是 bot、日期过期，且文本以**日期或「今天」**开头。"""
         body = _body("addMsg")
         assert "meta.generated_at !== chatDay()" in body, (
             "回放时要比对 generated_at 与当天"
@@ -170,6 +172,19 @@ class TestStaleDateRefreshOnReplay:
         assert "chatDay() + text.slice(meta.generated_at.length)" in body, (
             "改写应当只替换日期前缀，其余文本原样保留"
         )
+
+    def test_addMsg_speaks_the_stale_today_in_words(self):
+        """V1.335：正文改说「今天」之后，过期回放不能仍说「今天」。
+
+        否则三天后翻历史会看到「今天有 3 件」，而人会照着它安排今天。
+        改成「12 月 14 日那天」—— 既说清是哪天，也不把人引到假现在。
+        """
+        body = _body("addMsg")
+        assert 'text.indexOf("今天") === 0' in body, (
+            "新答复以「今天」开头，过期时要认这个开头"
+        )
+        assert "humanDay(meta.generated_at)" in body, "要换成「M 月 D 日那天」"
+        assert "function humanDay" in SOURCE_STORE, "humanDay 帮手要在 store 里"
 
     def test_send_call_site_passes_reply_meta(self):
         """发问句那一处要把 reply 的 generated_at 传给 addMsg。"""
