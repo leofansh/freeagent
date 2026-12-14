@@ -24,6 +24,7 @@ from datetime import date, datetime
 import pytest
 
 from freeagent.app import build_app
+from freeagent.services.capture import strip_write_prefix
 from freeagent.services.sorting import DISCLAIMER_MARKER as DISCLAIMER_NEEDLE
 from freeagent.services.clock import FrozenClock
 
@@ -113,3 +114,102 @@ class TestDayWords:
 
     def test_far_dates_are_named(self, app):
         assert app.chat._day_words(date(2026, 10, 1)) == "10 月 1 日"
+
+
+class TestLists:
+    """列表类回答（V1.337）：一处一句地去掉内部术语与 ``%m-%d`` 时戳。"""
+
+    def test_waiting_headline_has_no_slash(self, app):
+        """「在等别人/别的东西」是代码里的二选一，人不这么说话。"""
+        from freeagent.domain import TaskKind, WaitingKind, WaitingOn
+
+        role = app.roles.create("工作", note="")
+        task = app.tasks.create(
+            "等客户法务回复", [role.id], kind=TaskKind.WAIT,
+            waiting_on=WaitingOn(WaitingKind.PERSON, "客户法务", datetime(2026, 9, 20, 9, 0)),
+        )
+        app.tasks.schedule(task.id, app.clock.today())
+        text = app.chat.respond("我在等什么").text
+        assert "别人/别的东西" not in text
+        assert "在等回话" in text
+
+    def test_reminder_stamp_is_human(self, app):
+        from freeagent.domain import TaskKind
+
+        role = app.roles.create("家里", note="")
+        task = app.tasks.create(
+            "交物业费", [role.id], kind=TaskKind.REMINDER,
+            reminder_time=datetime(2026, 9, 26, 20, 0),
+        )
+        app.tasks.schedule(task.id, app.clock.today())
+        text = app.chat.respond("有什么提醒").text
+        assert "今天 20:00" in text
+        assert "09-26" not in text
+
+    def test_closed_stamp_is_human(self, app):
+        from freeagent.domain import TaskKind
+
+        role = app.roles.create("工作", note="")
+        task = app.tasks.create("报销打车费", [role.id], kind=TaskKind.ACTION)
+        app.tasks.complete(task.id)
+        text = app.chat.respond("我今天完成了什么").text
+        assert "09-26" not in text
+        assert "已完成" in text
+
+    def test_progress_does_not_print_field_names(self, many):
+        text = many.chat.respond("给张总回电话的进展怎么样").text
+        assert "形状" not in text
+        assert "状态：" in text
+
+    def test_progress_note_stamps_are_human(self, many):
+        """``progress_note`` 存的是 ``12-14 08:30`` 这种库里格式，呈现层改写。"""
+        assert many.chat._human_stamps("12-14 08:30 开始处理") == "12 月 14 日 08:30 开始处理"
+
+
+class TestReceipt:
+    """记完事的回执（V1.336）：原来长这样 ——
+
+        已记下 —— 形状 动作，角色 工作，排到 2026-12-18。id bfac9ce1
+
+    「形状」是领域模型的字段名、``2026-12-18`` 是库里的日期、``id`` 是给程序
+    用的，而**标题反倒没回一遍** —— 用户得自己确认「我刚才那句它记成什么了」。
+    """
+
+    def test_receipt_leads_with_the_title(self, app):
+        text = app.chat.respond("周五前把合同发给张总").text
+        assert text.startswith("已记下：周五前把合同发给张总")
+
+    def test_receipt_has_no_id_or_field_names(self, app):
+        text = app.chat.respond("周五前把合同发给张总").text
+        assert "id " not in text, "8 位 id 是给程序用的，不该在回执里露出来"
+        assert "形状" not in text and "角色 " not in text
+
+    def test_receipt_speaks_the_date_in_words(self, app):
+        text = app.chat.respond("周五前把合同发给张总").text
+        assert "2026-" not in text
+        assert "排到 10 月 2 日" in text or "排到 10 月" in text
+
+    def test_receipt_keeps_the_scheduled_warning(self, app):
+        """没排期的那些仍要明说 —— 否则用户以为没记上，会再记一遍。"""
+        text = app.chat.respond("把上季度的客户名单整理一版").text
+        assert "还没排期" in text
+
+
+class TestWritePrefix:
+    """「记一件事：……」这类开场白不进标题（V1.336）。"""
+
+    def test_prefix_is_stripped(self):
+        assert strip_write_prefix("记一件事：周五前把合同发给张总") == "周五前把合同发给张总"
+        assert strip_write_prefix("记住，明天十点开会") == "明天十点开会"
+
+    def test_short_remainder_is_not_stripped(self):
+        """剥完只剩三个字，说明那句话本身就是内容 —— 不剥。"""
+        assert strip_write_prefix("记住交材料") == "记住交材料"
+
+    def test_plain_sentence_is_untouched(self):
+        assert strip_write_prefix("明天下午三点给张总回电话") == "明天下午三点给张总回电话"
+
+    def test_the_task_title_lands_clean(self, app):
+        app.chat.respond("记一件事：周五前把合同发给张总")
+        titles = [t.title for t in app.tasks.list_all()]
+        assert titles == ["周五前把合同发给张总"], titles

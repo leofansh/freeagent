@@ -38,7 +38,31 @@ from ..domain import ORIGIN_SELF, TaskKind, WaitingKind, WaitingOn
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
     from ..domain import Task
 
-__all__ = ["Capture", "capture_task", "guess_intent", "guess_wait_target"]
+__all__ = ["Capture", "capture_task", "guess_intent", "guess_wait_target", "strip_write_prefix"]
+
+#: 说话的开场白（V1.336）：剥掉之后剩不到这么长就不剥 —— 「记住」后面
+#: 只剩三个字的话，那句开场白很可能就是内容本身。
+_MIN_TITLE_AFTER_PREFIX = 4
+
+#: 长词在前：先试「记一件事」，再试「记住」，否则「记一件事」会被剪成
+#: 「一件事：……」。冒号/逗号一并吃掉 —— 用户两种都写过。
+_WRITE_PREFIXES = ("记一件事", "帮我记一下", "帮我记", "记一下", "记一笔", "记住")
+
+
+def strip_write_prefix(text: str) -> str:
+    """去掉「记一件事：」这类开场白，返回真正要说的事（V1.336）。
+
+    **只在 capture 一处做**：终端 / 飞书 / Web 三个入口都从 ``capture_task``
+    进，剥在这里才不会出现「这边干净、那边还是脏标题」。
+    """
+    raw = (text or "").strip()
+    for prefix in _WRITE_PREFIXES:
+        if not raw.startswith(prefix):
+            continue
+        rest = raw[len(prefix):].lstrip("：:，,、 　")
+        if len(rest) >= _MIN_TITLE_AFTER_PREFIX:
+            return rest
+    return raw
 
 #: 说「先理一版」这类话时，把原话记成 intent —— 它是同一件事的起点描述，
 #: 比模型回头再猜一遍准。
@@ -110,6 +134,12 @@ def capture_task(
     from ..cli.parse import parse_date_expr, parse_time_expr
 
     task_kind = kind if isinstance(kind, TaskKind) else TaskKind(kind)
+
+    # 「记一件事：……」这类**说话的开场白**不该进标题（V1.336）。
+    # 真机上它是这么出现的：点按钮「记一件事」→ 回一句「记一件事：周五前把
+    # 合同发给张总」→ 库里那条事务就叫「记一件事：周五前把合同发给张总」。
+    # 收在这一处而不是各入口各剥一遍：三个入口都从这里进（V1.237）。
+    text = strip_write_prefix(text)
 
     # ── 锁外：网络 ────────────────────────────────────────────────────
     resolved_title = title if title is not None else llm.refine_title(text)

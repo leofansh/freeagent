@@ -750,16 +750,31 @@ class ChatService:
             return self._answer_why_for(task)
         return self._answer_progress_for(task)
 
+    def _human_stamps(self, text: str) -> str:
+        """把「12-14 08:30」这类库里格式的时戳说成人话（V1.337）。
+
+        ``progress_note`` 是**派生缓存**，时戳在写库时就冻成 ``%m-%d %H:%M``；
+        改它的格式要迁库、还要动 Web 与终端两处读者。所以在这里做**呈现层**
+        的改写：只换给人看的那一句，不动存下来的那份。
+        """
+        def repl(m: re.Match) -> str:
+            month, day, clock = m.group(1), m.group(2), m.group(3)
+            return f"{int(month)} 月 {int(day)} 日 {clock}"
+
+        return re.sub(r"\b(\d{2})-(\d{2}) (\d{2}:\d{2})\b", repl, text)
+
     def _answer_progress_for(self, task: Task) -> ChatReply:
         view = self._restore.open_task(task.id)
         bits: list[str] = []
         if view.task.intent:
             bits.append(f"意图：{view.task.intent}")
-        bits.append(f"状态：{view.task.state.label}｜形状 {view.task.kind.label}")
+        # V1.337：「｜形状 动作」是领域模型的字段名，用户读它得不到任何东西 ——
+        # 状态本身（待办/进行中/等待中）已经把话说完了。
+        bits.append(f"状态：{view.task.state.label}")
         if view.effective_definition_of_done:
             bits.append(f"完成标准：{view.effective_definition_of_done}")
         if view.progress_note:
-            bits.append(f"进度：{view.progress_note}")
+            bits.append(f"进度：{self._human_stamps(view.progress_note)}")
         if view.waiting_on is not None:
             bits.append(f"在等：{view.waiting_on.who_or_what}")
         if view.current_artifact is not None:
@@ -1006,21 +1021,36 @@ class ChatService:
         task = captured.task
         scheduled = captured.scheduled
         reminder = captured.reminder
-        bits = [f"形状 {task.kind.label}", f"角色 {'、'.join(self._role_names(task))}"]
+        # V1.336：回执原先是
+        #   ``已记下 —— 形状 动作，角色 工作，排到 2026-12-18。id bfac9ce1``
+        # 四件都不该给用户看：「形状」是领域模型的字段名、``2026-12-18`` 是
+        # 库里的日期、``id`` 是给程序用的，而**标题反倒没回一遍**（用户得自己
+        # 确认「我刚才说的那句它到底记成什么了」）。改成先说标题，再一句人话。
+        title = (task.title or text.strip()).rstrip("。")
+        bits: list[str] = []
+        names = "、".join(self._role_names(task))
+        if names:
+            bits.append(names)
+        waiting = captured.waiting_on
+        if waiting is not None:
+            bits.append(f"在等 {waiting.who_or_what}")
         if scheduled is not None:
-            bits.append(f"排到 {scheduled}")
+            # 「排到 12 月 18 日」要空格，「排到今天」不要 —— 中文里那是两句话。
+            when = self._day_words(scheduled)
+            bits.append(f"排到{when}" if when in ("今天", "明天", "昨天") else f"排到 {when}")
         else:
             # 必须明说。不说的话用户记完一件事、再问「今天该做什么」，
             # 会拿到「今天没有排进来的事务」—— 而这条明明刚记进去。
             # 静默的代价是用户以为没记上，于是再记一遍。
-            bits.append("没排期，不在今天视图里")
+            bits.append("还没排期，今天这一屏里不会出现")
         if captured.due is not None:
-            bits.append(f"截止 {captured.due:%H:%M}")
+            bits.append(f"{captured.due:%H:%M} 前截止")
         if reminder is not None:
-            bits.append(f"提醒 {reminder:%H:%M}")
+            bits.append(f"{reminder:%H:%M} 提醒你")
+        tail = f" —— {'，'.join(bits)}。" if bits else "。"
         return ChatReply(
             ChatReplyKind.RECORDED,
-            "已记下 —— " + "，".join(bits) + f"。id {task.id[:8]}",
+            f"已记下：{title}{tail}",
             items=(self._detail_item(task),),
             suggestions=("今天该做什么", f"/draft {task.id[:8]}"),
             task_id=task.id,
@@ -1107,14 +1137,20 @@ class ChatService:
                 suggestions=("今天该做什么",),
             )
         items = tuple(self._detail_item(t, self._waiting_text(t)) for t in waiting)
+        # V1.337：原话是「1 件在等别人/别的东西：」—— 那个斜杠是**代码里的
+        # 二选一**（等人 or 等系统），人不这么说话。
+        head = "现在有 1 件在等回话：\n" if len(items) == 1 else f"现在有 {len(items)} 件在等回话：\n"
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"{len(items)} 件在等别人/别的东西：\n"
-            + "\n".join(f"{i}. {it.title} —— {it.detail}"
-                        for i, it in enumerate(items, 1)),
+            head + "\n".join(f"{i}. {it.title} —— {it.detail}"
+                             for i, it in enumerate(items, 1)),
             items=items,
             suggestions=("今天该做什么",),
         )
+
+    def _stamp(self, when: datetime) -> str:
+        """一个时刻说人话：「12 月 8 日 12:00」。"""
+        return f"{self._day_words(when.date())} {when:%H:%M}"
 
     def _waiting_text(self, task: Task) -> str:
         if task.waiting_on is None:
@@ -1122,10 +1158,10 @@ class ChatService:
         text = f"在等 {task.waiting_on.who_or_what}"
         due = task.waiting_on.follow_up_at
         if due is None:
-            return text + "（没设跟进时间，可能忘了催）"
+            return text + "（还没设跟进时间，可以催一下）"
         if due < self._clock.now():
             return text + "（跟进日已过，该催了）"
-        return text + f"（跟进 {due:%m-%d}）"
+        return text + f"（跟进 {self._stamp(due)}）"
 
     def _answer_reminders(self) -> ChatReply:
         now = self._clock.now()
@@ -1140,12 +1176,12 @@ class ChatService:
                 suggestions=("今天该做什么",),
             )
         items = tuple(
-            self._detail_item(t, f"提醒 {t.reminder_time:%m-%d %H:%M}")
+            self._detail_item(t, f"{self._stamp(t.reminder_time)} 提醒你")
             for t in soon
         )
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"接下来 {len(items)} 条到点提醒：\n"
+            ("接下来有 1 条提醒：\n" if len(items) == 1 else f"接下来有 {len(items)} 条提醒：\n")
             + "\n".join(f"{i}. {it.title} —— {it.detail}"
                         for i, it in enumerate(items, 1)),
             items=items,
@@ -1165,13 +1201,13 @@ class ChatService:
             self._detail_item(
                 t,
                 t.state.label
-                + (f" {t.completed_at:%m-%d %H:%M}" if t.completed_at else ""),
+                + (f"（{self._stamp(t.completed_at)}）" if t.completed_at else ""),
             )
             for t in done
         )
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"{label}结束 {len(items)} 件：\n"
+            f"{label}完成 {len(items)} 件：\n"
             + "\n".join(f"{i}. {it.title} —— {it.detail}"
                         for i, it in enumerate(items, 1)),
             items=items,
