@@ -502,3 +502,43 @@ class TestProgressQueryYieldsToTransactions:
             assert router.called is True, "不含进度词的能力问题仍该进能力路由"
         finally:
             chat.chat._capability_router = original
+
+# =============================================================================
+# 「这周」是七天，不是一天（V1.346）
+# =============================================================================
+class TestTheWeekIsSevenDays:
+    """Web 实测原话：问「这周我得盯哪几件事？」，答的是今天的清单。
+
+    问七天答一天不只是答少了 —— 屏幕上没有任何迹象说明它答错了，
+    用户会按那一屏安排一整周。
+    """
+
+    def test_it_lists_what_is_scheduled_later_this_week(self, chat):
+        later = chat.tasks.create("对季度预算", [chat.roles.list_roles()[0].id])
+        chat.tasks.schedule(later.id, date(2026, 9, 28))    # 下周一，在七天里
+        out = chat.chat.respond("这周我得盯哪几件事").text
+        assert "对季度预算" in out
+        assert "销售周报初稿" in out        # 今天那件也在这一周里
+
+    def test_it_does_not_pull_in_next_month(self, chat):
+        far = chat.tasks.create("年度复盘会", [chat.roles.list_roles()[0].id])
+        chat.tasks.schedule(far.id, date(2026, 10, 20))
+        out = chat.chat.respond("这周我得盯哪几件事").text
+        assert "年度复盘会" not in out
+
+    def test_it_says_the_days_in_words(self, chat):
+        later = chat.tasks.create("对季度预算", [chat.roles.list_roles()[0].id])
+        chat.tasks.schedule(later.id, date(2026, 9, 28))
+        out = chat.chat.respond("这周我得盯哪几件事").text
+        assert "2026-09-28" not in out     # 库里的写法不许露（V1.345 同一条）
+
+    def test_an_empty_week_says_so_and_offers_a_next_step(self, tmp_path):
+        """空的是正常状态，不是错误 —— 但要说清「这周空着」，并给下一步。"""
+        from datetime import datetime
+
+        clock = FrozenClock(datetime(2026, 9, 26, 9, 0))
+        app = build_app(tmp_path / "empty.db", clock=clock)
+        reply = app.chat.respond("这周有什么安排")
+        assert "这周" in reply.text
+        assert "没有排进来" in reply.text
+        assert reply.suggestions, "空态也要给下一步，别让对话停在这儿"

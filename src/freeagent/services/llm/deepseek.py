@@ -245,6 +245,48 @@ class DeepSeekProvider(LLMProvider):
         return _parse_json(self._chat(system, user, json_mode=True,
                                       max_tokens=max_tokens))
 
+    # -- 0. plan_turn（对话裁决，V1.341） ----------------------------------- #
+    def can_plan_turn(self) -> bool:
+        return True
+
+    def plan_turn(self, system: str, user: str) -> object:
+        """一次**裁决**调用：这句话要干什么。
+
+        与 ``classify_intent`` 的区别是判据不同 —— 那个只挑「记事 / 问 / 改」，
+        这个要挑到**具体哪一格动作、哪一条事务**，所以必须看见未结束清单。
+        提示词在 :mod:`freeagent.services.dialogue`（那里也管校验）：
+        provider 只负责把 JSON 拿回来，**不解释、不补事实**。
+        """
+        try:
+            return self._chat_json(system, user, max_tokens=220)
+        except LLMError as exc:
+            # 退化后仍然拿不到（离线 / 没 key）就交回上层走规则兜底。
+            return self._degrade(exc).plan_turn(system, user)
+
+    # -- 0b. speak（把事实说成人话，V1.343） -------------------------------- #
+    def can_speak(self) -> bool:
+        return True
+
+    def speak(self, system: str, user: str) -> str:
+        """一次**转述**调用：事实已经由服务端算好，这里只换一种说法。
+
+        刻意不返回 JSON、也不在这里拼提示词 —— 提示词归
+        :func:`freeagent.services.dialogue.build_speak_messages`，
+        与 ``plan_turn`` 一样，provider 只负责把文字拿回来。
+        拿回来的东西**不解释、不补事实**；上层还要过一次「有没有冒出
+        事实里没有的数字」，见 ``ChatService._maybe_voice``。
+        """
+        try:
+            return self._chat(system, user, max_tokens=220).strip()
+        except LLMError as exc:
+            degraded = self._degrade(exc)
+            speak = getattr(degraded, "speak", None)
+            if speak is None:
+                # 降级对象不会说话（规则 provider）—— 把异常交回上层，
+                # 由它退回模板。**绝不在这里编一句**。
+                raise
+            return speak(system, user)
+
     # -- 1. classify -------------------------------------------------------- #
     def classify(
         self, text: str, role_hints: Sequence[RoleHint]

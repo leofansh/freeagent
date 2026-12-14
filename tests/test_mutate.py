@@ -34,6 +34,7 @@ from freeagent.services.mutate import (
     DROP,
     RESCHEDULE,
     apply_mutation,
+    is_delete_request,
     pick_target,
     plan_mutation,
 )
@@ -65,9 +66,23 @@ class TestPlan:
         assert plan_mutation("搞定了", TODAY).action == DONE
 
     def test_drop(self):
-        assert plan_mutation("删掉这条事务", TODAY).action == DROP
         assert plan_mutation("这条先放放", TODAY).action == DROP
+        assert plan_mutation("放一放", TODAY).action == DROP
         assert plan_mutation("不用做了", TODAY).action == DROP
+
+    def test_delete_is_not_a_mutation(self):
+        """「删掉」**不是** DROP（V1.340）。
+
+        真机里「删掉这条事务」被安静执行成「先放下了：销售周报」——
+        两个动作一个撤得回来、一个撤不回来，而回执读起来像做成了。
+        删除由 :func:`is_delete_request` 单独认、单独拒。
+        """
+        assert plan_mutation("删掉这条事务", TODAY) is None
+        assert plan_mutation("把这个删了", TODAY) is None
+        assert is_delete_request("删掉这条事务")
+        assert is_delete_request("帮我把所有事务清空")
+        assert not is_delete_request("这条先放放")
+        assert not is_delete_request("这条什么时候删？")  # 问句不算
 
     def test_reschedule_reads_the_date(self):
         plan = plan_mutation("把它改到周四", TODAY)
@@ -149,12 +164,16 @@ class TestApply:
         assert app.tasks.get(report.id).state is TaskState.DONE
 
     def test_drop_keeps_the_row(self, two):
-        """「删掉」落地成放下 —— 撤得回来；真删是不撤销的动作，不由一句话触发。"""
+        """放下撤得回来（还在「全部」里）；「删掉」不落到这条路上（见下一条）。"""
         app, report, _ = two
-        apply_mutation(app.tasks, report, plan_mutation("删掉", TODAY), app.lock)
+        apply_mutation(app.tasks, report, plan_mutation("这条先放放", TODAY), app.lock)
         after = app.tasks.get(report.id)
         assert after.state is TaskState.DROPPED
         assert any(t.id == report.id for t in app.tasks.list_all())
+
+    def test_delete_request_never_reaches_the_writer(self, two):
+        """「删掉」到不了 ``apply_mutation`` —— 它压根不是一个动作。"""
+        assert plan_mutation("删掉这条事务", TODAY) is None
 
     def test_reschedule_moves_the_day(self, two):
         app, report, _ = two
@@ -206,6 +225,63 @@ class TestThroughTheChat:
         before = {t.id: t.state for t in app.tasks.list_all()}
         app.chat.respond("第2条", context_ids=[report.id, call.id])
         assert {t.id: t.state for t in app.tasks.list_all()} == before
+
+
+class TestDeleteIsRefusedNotRewritten:
+    """「删掉 / 清空」：**说出来也不做**，而且不许被改写成别的东西（V1.340）。
+
+    真机里这两句的遭遇是这轮最贵的两条：
+
+    * 「删掉这条事务」→ 被 ``plan_mutation`` 认成放下，安静执行成
+      「先放下了：销售周报」；
+    * 「帮我把所有事务清空」→ 被只读视图接走，回了 9 条清单。
+
+    两条都不是「做不到」，是**把他的话改成了我能做的事** —— 而删除
+    撤不回来，不能这么改。
+    """
+
+    def test_it_refuses_and_changes_nothing(self, two):
+        app, report, call = two
+        before = {t.id: t.state for t in app.tasks.list_all()}
+        reply = app.chat.respond("删掉这条事务", context_ids=[call.id])
+        assert reply.kind.value == "cannot"
+        assert "我不删" in reply.text
+        assert {t.id: t.state for t in app.tasks.list_all()} == before
+
+    def test_the_named_one_is_actually_named(self, two):
+        """指得清是哪条时要写出来 —— 「删掉这条」和「删掉所有」的回答不一样。"""
+        app, report, call = two
+        reply = app.chat.respond("删掉这条事务", context_ids=[call.id])
+        assert call.title in reply.text
+
+    def test_clear_everything_is_not_a_list_query(self, two):
+        """「全部清空」不许变成「全部 N 件」—— 那是在回答一个没人问的问题。"""
+        app, report, _ = two
+        reply = app.chat.respond("帮我把所有事务清空")
+        assert "删除这件事我不做" in reply.text, reply.text
+        assert "未结束" not in reply.text
+
+    def test_it_points_at_web_and_at_drop(self, two):
+        """拒绝必带下一步（SOUL S1）：给替代动作，也给真要删的去处。"""
+        app, report, call = two
+        reply = app.chat.respond("删掉这条事务", context_ids=[call.id])
+        assert "Web" in reply.text
+        assert any("放下" in s for s in reply.suggestions)
+
+    def test_the_offered_drop_actually_works(self, two):
+        """按钮给的是整句话，点下去要真能放下那一条。"""
+        app, report, call = two
+        asked = app.chat.respond("删掉这条事务", context_ids=[call.id])
+        reply = app.chat.respond(asked.suggestions[0], context_ids=[call.id])
+        assert "放下了" in reply.text
+        assert app.tasks.get(call.id).state is TaskState.DROPPED
+        assert app.tasks.get(report.id).state is not TaskState.DROPPED
+
+    def test_deleting_is_not_asked_as_a_question(self, two):
+        """「这条什么时候删？」是问，不是让我删 —— 也不该回「我不删」。"""
+        app, report, _ = two
+        reply = app.chat.respond("这条什么时候删？", context_ids=[report.id])
+        assert "我不删" not in reply.text
 
 
 class TestFeishuDoesNotTeachCommands:

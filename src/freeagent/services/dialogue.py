@@ -1,0 +1,445 @@
+# -*- coding: utf-8 -*-
+"""对话由**模型主导**：先让它听懂、决定做什么，再让服务端按事实执行（V1.341）。
+
+## 这一刀纠正的是「谁说话」
+
+此前 ``ChatService.respond`` 是一条 if 链：能力 → 招呼 → 致谢 → 删除 →
+改动 → 暂缓 → 撤回 → 帮助 → 指代 → 只读视图 → 意图分类 → 记事。
+**前九道都是规则**，模型只在最后两步补位。症状不是某一句话说错，而是
+用户反复说的那一句：「像工具，不像在跟一个智能体交流。」
+
+规则为什么顶不住：它只能认**已经想到的说法**。「这周的周报呢」「第二个
+什么时候到期」「帮我把所有事务清空」各自都是一条新规则，而用户下一句
+永远可能是新的。补规则是个没有终点的活。
+
+## 但「模型主导」不等于「模型说话、模型落库」
+
+本仓的硬约束还在（设计方案 〇.9.3 / 〇.10.98）：事实来自库，不可撤销的
+动作不由一句话触发，白名单与授权不看模型脸色。所以分工是这样的：
+
+* **模型决定 move** —— 这句话要干什么（看今天 / 看某条进展 / 记一件 /
+  标完成 / 放下 / 改期 / 问澄清 / 就是闲聊 / 要我删）；
+* **服务端决定内容** —— 视图里的条目、日期、状态一律从库里读；
+  写库前校验目标 id 真的存在、日期真的解析得出；
+* **模型的 ``reply`` 只用在不涉及事实的场合**（闲聊、澄清、拒绝）。
+
+一句话：**听懂交给人（模型），数字交给库。**
+
+## 与规则层的关系
+
+规则层**不删**，降级为兜底：模型不可用、超时、返回不合规、或置信度低时，
+原样走旧路径。这不是留两套实现 —— 兜底只在模型没说话时生效，而模型说话时
+它就是唯一的路由者。代价写明：规则里那些「精确但窄」的判断（「这条先放放」
+不等于「这个话题先别聊」）在模型这条路里靠提示词与 few-shot 维持，不再有
+测试逐条钉住的确定性 —— 所以 〇.10.99 记了这条账。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Mapping, Sequence
+
+__all__ = [
+    "MOVES",
+    "SPEAK_SYSTEM",
+    "TurnPlan",
+    "build_messages",
+    "build_speak_messages",
+    "parse_plan",
+]
+
+#: 模型能选的动作。**闭集**，闭集外的答案一律当没听懂。
+#:
+#: 刻意把「读什么」也列进来（today / waiting / …）：视图名是服务端的能力，
+#: 让模型从中挑一格，比让它自由写一句话再由规则去匹配可靠得多。
+MOVES = (
+    "show",         # 看点什么（**配 scope**：today / week / waiting / …）
+    "record",       # 记一件新事
+    "complete",     # 把某一条标完成
+    "drop",         # 把某一条放下
+    "reschedule",   # 把某一条改到某天
+    "delete",       # 要删掉 —— 服务端一律拒绝，但**要认出来**
+    "clarify",      # 没听懂，问一句
+    "reply",        # 不涉及数据的一句话（招呼 / 致谢 / 闲聊）
+    "capability",   # 问「你能做什么 / 有哪些项目」—— 交回能力通道（那里有事实）
+)
+
+#: ``show`` 的**范围**（V1.348）。
+#:
+#: 为什么不再给「看」造新格子：V1.346 要给「这周」加一格，是因为闭集里只有
+#: ``today``。可「今天 / 这周 / 在等什么 / 有哪些提醒 / 上周做完的 / 全部」
+#: 说的是同一个动词，只是范围不同 —— 每来一种说法就加一格，格数会朝 30 走，
+#: 而格数越多，模型选错的概率越高、测试越写不完。**闭集该闭在动词上，
+#: 不该闭在名词上。**
+SCOPES = (
+    "today",          # 今天要动的事
+    "week",           # 今天起七天
+    "waiting",        # 我在等别人什么
+    "reminders",      # 有哪些提醒
+    "done_last_week", # 上周做完的
+    "all",            # 全部未结束
+    "task",           # 某一件事（配 aspect）
+)
+
+#: 问「某一件」时问的是哪一面。
+ASPECTS = ("due", "progress", "why")
+
+#: 旧名字 → ``(verb, scope, aspect)``。**只留一份**：新名字由下面
+#: :attr:`TurnPlan.move` 反推，于是 ``_run_plan`` 那串 if 一个字都不用改 ——
+#: 这是这次重构能一次落地的原因，也是它值得的地方：**改的是模型看到的闭集，
+#: 不是服务端的分支**。
+_LEGACY_VIEWS = {
+    "today": ("show", "today", ""),
+    "week": ("show", "week", ""),
+    "waiting": ("show", "waiting", ""),
+    "reminders": ("show", "reminders", ""),
+    "week_done": ("show", "done_last_week", ""),
+    "all": ("show", "all", ""),
+    "due": ("show", "task", "due"),
+    "progress": ("show", "task", "progress"),
+    "why": ("show", "task", "why"),
+}
+
+#: ``(scope, aspect)`` → 旧名字（:attr:`TurnPlan.move` 用它反推）。
+_CANONICAL = {
+    (scope, aspect): name
+    for name, (_verb, scope, aspect) in _LEGACY_VIEWS.items()
+}
+
+#: 模型偶尔会自造一个近义词。**只收意思完全相同的**，收多了等于把闭集
+#: 又打开 —— 闭集是这一层的安全阀：认不出的 move 一律当没听懂去问。
+_ALIASES = {
+    "greet": "reply",
+    "greeting": "reply",
+    "smalltalk": "reply",
+    "chat": "reply",
+    "answer": "reply",
+    "delete_task": "delete",
+    "remove": "delete",
+    "clear": "delete",
+    "done": "complete",
+    "finish": "complete",
+    "postpone": "reschedule",
+    "move": "reschedule",
+    "replan": "reschedule",
+    "query": "clarify",
+    "unknown": "clarify",
+    "this_week": "week",
+    "week_view": "week",
+    "thisweek": "week",
+    "view": "show",
+    "list": "show",
+    "look": "show",
+    "check": "show",
+}
+
+#: 需要指名道姓的 move（没给 target 或 target 不在未结束里 → 转澄清）。
+_NEEDS_TARGET = frozenset({"complete", "drop", "reschedule", "delete"})
+
+#: 只读视图 move → 交给既有视图渲染时用的「标准问法」。
+#:
+#: 之所以复用 ``try_view`` 而不是另写一份渲染：视图的措辞已经在
+#: V1.335–V1.337 磨过（去 ISO 日期、去分数、去术语），另写一份就是
+#: 第二次分叉 —— 那正是 V1.338 花一整版收掉的东西。
+VIEW_PHRASE = {
+    "today": "今天该做什么",
+    "week": "这周我得盯哪几件事",
+    "waiting": "我在等什么",
+    "reminders": "有什么提醒",
+    "week_done": "我上周完成了什么",
+    "all": "全部未结束的事",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class TurnPlan:
+    """模型对一句话的裁决。**它只说要做哪件事，不说事实。**
+
+    V1.348 起分三层而不是一层：``verb``（动作，9 格闭集）、``scope``（看哪
+    一段，7 格）、``aspect``（问哪一面，3 格）。:attr:`move` 是**反推出来的
+    旧名字**，服务端那串 if 仍按它分派 —— 改的是模型看到的闭集，不是分支。
+    """
+
+    verb: str
+    #: 目标事务 id（短 id 也行，解析时按前缀补全）。
+    target: str = ""
+    #: 改期的那一天（``YYYY-MM-DD``）。解析不出为 ``None``。
+    when: date | None = None
+    #: 不涉及事实时，模型自己写的那句话。
+    reply: str = ""
+    #: 0..1。低于阈值就转澄清，不许硬做。
+    confidence: float = 0.0
+    scope: str = ""
+    aspect: str = ""
+
+    @property
+    def move(self) -> str:
+        """服务端分派用的旧名字（``today`` / ``due`` / ``record`` …）。"""
+        if self.verb != "show":
+            return self.verb
+        if self.scope == "task":
+            return self.aspect or "progress"
+        return _CANONICAL.get((self.scope, ""), "today")
+
+    @property
+    def needs_target(self) -> bool:
+        return self.verb in _NEEDS_TARGET or (
+            self.verb == "show" and self.scope == "task"
+        )
+
+
+def build_messages(
+    text: str,
+    *,
+    today: date,
+    open_tasks: Sequence[Any],
+    roles: Sequence[str],
+    context: str = "",
+    speaker: str = "",
+    on_screen: Sequence[Any] = (),
+    named: Sequence[Any] = (),
+) -> tuple[str, str]:
+    """拼 system / user。**给模型的是「能做什么」，不是「规则清单」。**
+
+    为什么要给未结束的事务清单：指代（「第二个」「把它标完成」「周报那条」）
+    只有看见那张表才解得开。这也是本仓此前最大的浪费 —— 模型手里没有列表，
+    于是「第二个」永远只能靠正则去猜。
+    """
+    lines = [
+        f"今天是 {today.isoformat()}（{_weekday(today)}）。",
+        "你能做的事（每一格是一个**动作**）：" + "、".join(MOVES) + "。",
+        "show 是「看点什么」，配一个范围 scope：" + "、".join(SCOPES) + "。",
+        "scope=task 是「问某一件」，再配一个方面 aspect：" + "、".join(ASPECTS) + "。",
+        "未结束的事务（id 前 8 位｜标题｜排期｜状态）：",
+    ]
+    if open_tasks:
+        for task in open_tasks:
+            when = task.scheduled_for.isoformat() if task.scheduled_for else "没排期"
+            state = getattr(task.state, "label", str(task.state))
+            lines.append(f"- {task.id[:8]}｜{task.title}｜{when}｜{state}")
+    else:
+        lines.append("- （空）")
+    if roles:
+        lines.append("已有的脉络：" + "、".join(roles))
+    if on_screen:
+        # 「第二个」「它」「这条」指的是**用户刚看到的那一屏**，不是未结束清单
+        # 里的顺序 —— 两张表一旦混用，序号就会指到别人那条线上，而且不报错。
+        lines.append("用户刚看到的那一屏（按屏幕上的顺序，1 开始）：")
+        for index, task in enumerate(on_screen, start=1):
+            lines.append(f"{index}. {task.id[:8]}｜{task.title}")
+    if named:
+        # 「刚才那个」「上一条」指的是**最近一次真正说到的事**（V1.351）。
+        #
+        # 为什么它必须与「刚看到的那一屏」分开：用户问了一句「今天该做什么」
+        # （今天没排事 → 一屏是空的），再说「刚才那个改到周五」—— 屏幕空了，
+        # 但**话还在**。此前这两种指代共用一份 id，空屏把那句话的落点一起
+        # 清掉，症状是「答得没错，就是接不上」，而且不报错。
+        lines.append(
+            "最近提到过的事（「刚才那个」「上一条」指的是这些；"
+            "可能和上面那一屏是同一条，那也正常）："
+        )
+        for index, task in enumerate(named, start=1):
+            lines.append(f"{index}. {task.id[:8]}｜{task.title}")
+    system = "\n".join(lines) + (
+        "\n\n只输出 JSON，不要解释："
+        '{"move":"<上面某一格>","scope":"<show 才填>","aspect":"<scope=task 才填>",'
+        '"target":"<事务 id 前 8 位，不需要就留空>",'
+        '"when":"<YYYY-MM-DD，只有改期需要>","reply":"<只有 reply/clarify 需要，'
+        '一两句人话>","confidence":0.0}\n'
+        "规矩：\n"
+        "1. 用户问的是**信息**（今天干什么、这周有哪些、在等什么、某条进展/原因/到期）"
+        "就选 show，别记成事务。\n"
+        "2. 用户说的是**要做的一件事**才选 record —— 带上时间（明天/周三/下午三点）"
+        "或带上谁（跟张总）的，就是在交代一件事，**不要反问**"
+        "「你是要记下来还是查点什么」（V1.350 实测反问过一次，用户会觉得白说）。\n"
+        "3. 用户要**改已有的一条**就选 complete/drop/reschedule，并在 target 给出那一条；"
+        "「它」「这条」「第二个」指的是上面那张**用户刚看到的那一屏**，按那个顺序取。"
+        "指不清是哪条时选 clarify，reply 里问「哪一条」。\n"
+        "4. 只有**真的分不清**（指不出是哪一条、看不出要干什么）才选 clarify。"
+        "「还有个事，明天上午十点跟张总对一下预算」不是分不清，那就是 record。\n"
+        "5. 「刚才那个」「上一条」「刚说的那件」指的是**最近提到过的事**那块，"
+        "不是刚看到的那一屏；两处都没有才选 clarify。\n"
+        "6. reply 里不许出现命令（/xxx），用户读不懂。\n"
+        "7. 用户要**删掉**东西时选 delete，不要自己承诺「我来删」——删不删由程序说了算。"
+    )
+    user = (f"最近的对话：\n{context}\n\n" if context else "") + f"用户说：{text}"
+    if speaker:
+        user += f"\n（说话人：{speaker}）"
+    return system, user
+
+
+def parse_plan(payload: object, *, open_tasks: Sequence[Any]) -> TurnPlan | None:
+    """把模型那份 JSON 收成 :class:`TurnPlan`。不合规返回 ``None``。
+
+    校验**只做安全那几件**：move 在闭集里、target 能对上一条真实未结束的
+    事务（前缀匹配）、日期能解析。其余（措辞好不好、够不够礼貌）不校验 ——
+    那不是代码该管的事，管多了就又变回规则主导。
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    move = payload.get("move")
+    if isinstance(move, str):
+        move = _ALIASES.get(move.strip().lower(), move.strip().lower())
+    if not isinstance(move, str):
+        return None
+
+    scope = payload.get("scope")
+    scope = scope.strip().lower() if isinstance(scope, str) else ""
+    aspect = payload.get("aspect")
+    aspect = aspect.strip().lower() if isinstance(aspect, str) else ""
+
+    if move in _LEGACY_VIEWS:
+        # 旧名字照接（V1.348）：提示词换了，模型的旧习惯与老测试不会一夜消失。
+        verb, scope, aspect = _LEGACY_VIEWS[move]
+    elif move == "show":
+        # 只收闭集里的范围；给了个没见过的范围就当「今天」，不硬猜。
+        if scope not in SCOPES:
+            scope = "today"
+        if scope == "task":
+            aspect = aspect if aspect in ASPECTS else "progress"
+        else:
+            aspect = ""
+        verb = "show"
+    elif move in MOVES:
+        verb = move
+        scope = aspect = ""
+    else:
+        return None
+
+    by_prefix = {t.id[:8]: t for t in open_tasks}
+    by_prefix.update({t.id: t for t in open_tasks})
+    raw_target = payload.get("target")
+    target = raw_target if isinstance(raw_target, str) else ""
+    if target and target not in by_prefix:
+        # 全 id / 8 位前缀都不对：当成没指（上层会转澄清），不猜。
+        target = ""
+
+    when = None
+    raw_when = payload.get("when")
+    if isinstance(raw_when, str) and raw_when.strip():
+        try:
+            when = date.fromisoformat(raw_when.strip()[:10])
+        except ValueError:
+            when = None
+
+    reply = payload.get("reply")
+    if not isinstance(reply, str):
+        reply = ""
+    reply = _humanize_dates(reply.strip())[:600]
+
+    try:
+        confidence = float(payload.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    return TurnPlan(
+        verb=verb,
+        target=target,
+        when=when,
+        reply=reply,
+        confidence=max(0.0, min(1.0, confidence)),
+        scope=scope,
+        aspect=aspect,
+    )
+
+
+def _weekday(day: date) -> str:
+    return "星期" + "一二三四五六日"[day.weekday()]
+
+
+#: 库里那两种日期写法：``2026-12-18`` 与 ``12-18``。
+_DB_DATE_RE = re.compile(
+    r"(?:\d{4}-)?(\d{1,2})-(\d{1,2})(?!\d|\s*(?:天|年|件|个|条|周|月))"
+)
+
+
+def _humanize_dates(text: str) -> str:
+    """把模型自己写出来的库式日期换成中文（V1.349）。
+
+    ``TurnPlan.reply`` 是**模型自由写的一句话**，它不在 ``_maybe_voice`` 那五道
+    闸的射程里（那些闸只管「转述」）。实测就漏出一句「另外周五是 12-18，
+    确认改到这天吗？」—— 那是库里 ``%m-%d`` 的写法，用户不该看见。
+
+    只改写法、不改日子：改不了的日子（如 ``3-5`` 想说的是「三五天」）宁可
+    留着 —— 猜一个月份比露出原样更糟。
+    """
+    def swap(m: re.Match[str]) -> str:
+        month, day = int(m.group(1)), int(m.group(2))
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            return m.group(0)
+        return f"{month} 月 {day} 日"
+
+    return _DB_DATE_RE.sub(swap, text)
+
+
+# -- 说一句话（V1.343） ---------------------------------------------------- #
+#
+# 裁决解决「做什么」，这句话解决「怎么说」。此前视图一律走模板：
+#   「状态：进行中／进度：12 月 14 日 08:30 待办 → 进行中；…／下一步：先说清楚…；
+#     先说清楚…；先说清楚…」
+# 事实一个没错，但读起来是日志导出 —— 用户说的「像工具」主要出在这里。
+#
+# **数字仍由服务端给**：这一段交给模型的是**已经算好的一屏事实**，它只做
+# 转述；prompt 里钉死「不许加事实里没有的日期、数字、人名」。它说错了会
+# 在事实上露馅（事实原样也在 items 里给用户看得见），比让它自己算要好。
+
+SPEAK_SYSTEM = (
+    "你是范里的秘书，正在把**已经查好的事实**说给他听。只输出你要说的那几句话，"
+    "不要任何解释、不要 JSON、不要列表符号。\n"
+    "规矩：\n"
+    "1. 只说你看到的事实。不许新增事实里没有的日期、数字、人名、结论。\n"
+    "2. 不许念字段名：「状态」「进度」「排期」「id」「信号」「评分」「启发式」"
+    "这些词一个都不要出现；也不许出现「根据数据」「查询结果」这类腔调。\n"
+    "3. 超过三件只说件数 + 先说哪一件，别逐条念；只有一件就把这一件说清。\n"
+    "4. 最多三句，口语，像当面说话（「今天两件，先把销售周报写完」）。\n"
+    "5. 事实里有「建议」时，最多提**一句**，用你自己的话，不要照抄原句。\n"
+    "6. 拿不准就不说建议，不要编一句听上去聪明的空话。\n"
+    "7. 事实里有「归属」时，顺口说一句它归到哪儿（「放到工作那边」）；没有就不提。\n"
+    "8. 事实里有「提醒」时要说出来（「到点提醒你」）；没有提醒就不要承诺提醒。\n"
+    "9. 日子一律**照抄**事实里给的写法（「明天」「12 月 18 日」），不许自己换算："
+    "不许把「明天」说成「后天」，也不许凭空补一个日子。\n"
+    "10. 他问的是哪个日子，第一句就答那个日子，别拿另一件事顶上：问「什么时候到期」"
+    "就先说「明天十点截止」，不许说成「明天到点提醒你」—— 截止和提醒是两件事。"
+)
+
+
+_CLARIFY_RULES = (
+    "\n这一屏是**你没听懂**，要问他一句：\n"
+    "11. 只问一句，问清你要什么信息才能接着做；不要列举选项（选项已经在按钮上）。\n"
+    "12. 不要重复他说过的原话，不要写「我没把握」这种自我报告 —— 直接问那件事。\n"
+    "13. 最多两句。"
+)
+
+
+def build_speak_messages(
+    facts: str | Sequence[tuple[str, str]],
+    *,
+    asked: str = "",
+    hint: str = "",
+    clarify: bool = False,
+) -> tuple[str, str]:
+    """拼「把这一屏事实说出来」的那次调用。
+
+    ``facts`` 有两种形态（V1.347）：
+
+    * ``str`` —— 老路径，一整句模板原文。模型得自己从这句话里反解出
+      哪个字是日期、哪个是提醒，而实测的错正是「把哪天吞掉」。
+    * ``((标签, 值), ...)`` —— 事实表。日期是**一个字段的值**，照抄即可；
+      服务端那条「日子必须出现在表里」的校验也才有东西可比。
+
+    两种都支持是有意的：10 个渲染口一次全改不现实，能先转表的那几个先转，
+    其余仍旧递句子 —— 表是更好的原料，不是必须的前置条件。
+    """
+    system = SPEAK_SYSTEM + (_CLARIFY_RULES if clarify else "")
+    user = f"他问的是：「{asked}」\n\n" if asked else ""
+    if isinstance(facts, str):
+        user += f"事实：\n{facts}"
+    else:
+        user += "事实（逐条给，日子和名字照抄）：\n" + "\n".join(
+            f"- {label}：{value}" for label, value in facts
+        )
+    if hint:
+        user += f"\n\n（可提的一句建议：{hint}）"
+    return system, user

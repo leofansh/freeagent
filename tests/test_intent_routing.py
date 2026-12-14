@@ -23,6 +23,7 @@ from freeagent.domain import LLMError
 from freeagent.services.llm import RuleBasedProvider
 from freeagent.services.llm.deepseek import DeepSeekConfig, DeepSeekProvider
 from freeagent.services.llm.provider import (
+    is_confidently_recordable,
     InputIntent,
     IntentGuess,
     IntentKind,
@@ -417,3 +418,28 @@ class TestResolveIntent:
         # 委派落到既有三分支按记事保守处理（委派走既有 parse_delegation 流）。
         assert guess_to_input(IntentGuess(kind=IntentKind.DELEGATION)) is InputIntent.RECORD
 
+
+
+class TestQuestionShapeIsNotATask:
+    """问句的形状能否掉「像一件事」（V1.340）。
+
+    真机：「这周的周报呢」被记成了一条**就叫这个名字**的事务 —— 它命中的是
+    时间标记「这周」。三个正向信号天生分不清「这周要交的周报」和
+    「这周的周报呢？」：差别只在句尾那一个字。
+    """
+
+    def test_ending_in_ne_ma_or_mark_is_not_recordable(self):
+        for text in ("这周的周报呢", "合同发给张总了吗", "周报弄好了？"):
+            assert not is_confidently_recordable(text), text
+
+    def test_question_words_are_not_recordable(self):
+        for text in ("销售周报什么时候交", "这事几天能做完，多久"):
+            assert not is_confidently_recordable(text), text
+
+    def test_a_task_starting_with_a_verb_still_records(self):
+        """以任务动词开头的是**要办的事**：句子里带「什么时候」也不否掉。"""
+        assert is_confidently_recordable("问客户什么时候能签")
+
+    def test_a_plain_task_is_untouched(self):
+        assert is_confidently_recordable("明天下午三点给张总回电话")
+        assert is_confidently_recordable("周五前把合同发给张总")

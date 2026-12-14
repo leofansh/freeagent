@@ -93,6 +93,56 @@ class TestPendingSurvivesRestart:
         assert live._pending.text == "刚刚才问的那句"
 
 
+class TestTheSentenceOutlivesTheScreen:
+    """V1.351：空屏**不清**「最近提到过的事」。
+
+    真机复现的四轮（``tools/debug_one.py`` 跑的）：
+
+        记一下：明天下午三点给张总回电话   → 记下了
+        刚才说的那条是哪天               → 对（指代当时还能用）
+        我今天该做什么                   → 今天没排事，**屏幕空了**
+        刚才那个改到周五                 → 「对不上具体是哪一条」
+
+    因为「第二个」与「刚才那个」共用一份 id，空屏把话的落点一起清掉了。
+    """
+
+    def test_named_survives_an_empty_screen(self, app) -> None:
+        store = ReplStateStore(app.conn)
+        store.touch_items(_key(app), ("t-1",))
+        # 下一轮：一屏是空的（今天没排事），但**话还在**。
+        store.touch_items(_key(app), ())
+        saved = store.load(_key(app))
+        assert saved is not None
+        assert saved.last_items == (), "「第二个」确实没了 —— 屏幕是空的"
+        assert saved.named_items == ("t-1",), "「刚才那个」还得指得到"
+
+    def test_a_new_screen_replaces_the_old_reference(self, app) -> None:
+        store = ReplStateStore(app.conn)
+        store.touch_items(_key(app), ("t-1",))
+        store.touch_items(_key(app), ("t-2", "t-3"))
+        saved = store.load(_key(app))
+        assert saved.last_items == ("t-2", "t-3")
+        assert saved.named_items == ("t-2", "t-3"), "说了别的事，「刚才」就跟着换"
+
+    def test_old_rows_with_a_bare_array_still_read(self, app) -> None:
+        """V1.350 及以前的行是裸数组 —— 升级后照样读得出来。"""
+        app.conn.execute(
+            "INSERT OR REPLACE INTO repl_state (session_key, pending_text,"
+            " pending_kind, last_items, updated_at) VALUES (?, '', '', ?, ?)",
+            (_key(app), '["t-1"]', datetime.datetime.now().isoformat()),
+        )
+        app.conn.commit()
+        saved = ReplStateStore(app.conn).load(_key(app))
+        assert saved.last_items == ("t-1",)
+        assert saved.named_items == ()
+
+    def test_the_two_references_take_separate_arguments(self, app) -> None:
+        store = ReplStateStore(app.conn)
+        store.save(_key(app), last_items=("t-1",), named_items=("t-2",))
+        saved = store.load(_key(app))
+        assert (saved.last_items, saved.named_items) == (("t-1",), ("t-2",))
+
+
 class TestWhatIsNotStored:
     def test_per_reply_cards_are_not_persisted(self, app) -> None:
         repl = _make(app)

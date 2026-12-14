@@ -20,7 +20,7 @@ from ..app import App
 from ..cli.app import CHANNEL_WEB
 from ..domain import FreeAgentError
 from ..services.context import assemble_context
-from ..services.repl_state import recall_items, remember_items
+from ..services.repl_state import recall_items, recall_named, remember_items
 from .commands import WEB_CHAT_ID, command_payload, is_planning, wants_repl
 from . import serialize_api
 
@@ -62,7 +62,14 @@ def chat(app: App, body: dict) -> dict:
         item_ids=context,
         consumer="web",
     )
-    reply = app.chat.respond(text, context_ids=context, context=ctx)
+    reply = app.chat.respond(
+        text,
+        context_ids=context,
+        context=ctx,
+        # 「刚才那个」指最近真正提到过的事，与「刚看到的那一屏」分开（V1.351）：
+        # 空屏之后话还在，落点也该在。
+        named_ids=recall_named(app, CHANNEL_WEB, WEB_CHAT_ID),
+    )
     _remember_turn(app, text, reply)
     return serialize_api.chat_payload(reply)
 

@@ -24,11 +24,12 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import contextlib
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 
 from ..domain import (
@@ -39,6 +40,8 @@ from ..domain import (
     TaskKind,
     TaskState,
 )
+
+log = logging.getLogger(__name__)
 from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
@@ -49,8 +52,17 @@ from ..services.mutate import (
     RESCHEDULE,
     Mutation,
     apply_mutation,
+    delete_target_hint,
+    is_delete_request,
     pick_target,
     plan_mutation,
+)
+from ..services.dialogue import (
+    VIEW_PHRASE,
+    TurnPlan,
+    build_messages,
+    build_speak_messages,
+    parse_plan,
 )
 from ..services.receipt import receipt_line, speak_day
 from ..services.intent import (
@@ -152,6 +164,16 @@ class ChatReply:
     #: 只有 today 这条路会填（文本里的 ``{view.day}`` 是生成时冻进去的），
     #: 其余答复保持空串。
     generated_at: str = ""
+    #: **结构化事实**：``(标签, 值)`` 的列表，专门喂给措辞层（V1.347）。
+    #:
+    #: 为什么不只给 ``text``：把一整句模板递给模型，它得自己从「排在明天，
+    #: 截止 12 月 18 日，明天提醒你」里反解出哪个字是日期、哪个是提醒 ——
+    #: 而实测的错正是「把哪天吞掉」。给成表之后日期是**一个字段的值**，
+    #: 它照抄就行，服务端校验也从「数字在不在句子里」升级到「日子在不在
+    #: 表里」（见 ``_invents_a_day``）。
+    #:
+    #: 空 = 这一屏还没转成表（老路径），措辞层退回用 ``text`` 当原料。
+    facts: tuple[tuple[str, str], ...] = ()
 
 
 #: 开头就告诉用户能问什么 —— 猜谜语式的助手没人会用第二次。
@@ -166,6 +188,11 @@ CAN_DO: tuple[str, ...] = (
 )
 
 _TODAY_WORDS = ("今天", "现在", "先做", "先干", "优先", "安排", "做什么", "干什么")
+
+#: 「这周」必须排在 ``_TODAY_WORDS`` **之前**判（V1.346）。
+#: 「我这周有什么安排」里的「安排」会把它拽去 today —— 问的是七天，
+#: 答的是一天，而屏幕上完全没有迹象说明答错了。
+_WEEK_WORDS = ("这周", "本周", "这礼拜", "这星期", "本周内", "接下来几天", "未来七天")
 
 #: 「让它做」的**任务稿**（V1.194）。
 #:
@@ -262,6 +289,11 @@ _WAITING_WORDS = ("等谁", "在等", "等什么", "卡住", "等候")
 _REMINDER_WORDS = ("提醒", "会不会忘", "别忘")
 _DONE_WORDS = ("完成", "做完", "搞定", "结束", "交付了")
 _WHY_WORDS = ("为什么", "凭什么", "排第", "排最前", "原因")
+
+#: 「什么时候到期」这一类**只要那一天**的问句（V1.340）。
+#: 与 ``_WHY_WORDS`` 一样是先行判据：判错了顶多答得浅一点，不会动库。
+#: 「排」不收 —— 「排第几」是 why，不是 due。
+_DUE_WORDS = ("什么时候", "到期", "截止", "哪天", "几号", "什么时候到", "due")
 _PROGRESS_WORDS = ("进展", "进度", "到哪", "怎么样了", "什么情况", "咋样", "怎么样")
 _ALL_WORDS = ("全部", "所有", "清单", "一览", "有什么事务", "未结束")
 
@@ -326,6 +358,7 @@ _EXPECT_WRITE_MIN_LEN = 8
 #: ``today`` 的区别就是评测里那条「我这周有什么安排」的直接成因。
 _VIEWS: tuple[tuple[str, str], ...] = (
     ("today", "今天要动的事（已把逾期的顺延进来，再按提示信号排序）"),
+    ("week", "从今天起七天内排着的事 —— 「这周我得盯哪几件」"),
     ("waiting", "卡住的：正在等别人、等回复、被别的事挡住的事"),
     ("reminders", "设了提醒但还没到点的事"),
     ("why", "某一条为什么排在这个位置、为什么它该先做"),
@@ -356,6 +389,231 @@ _ARTIFACT_STATUS_LABEL = {
     ArtifactStatus.ACCEPTED: "已采纳",
     ArtifactStatus.SUPERSEDED: "被取代",
 }
+
+def _follow_up_sentence(title: str) -> str:
+    """「这条接下来怎么安排」——按钮上的句子，用标题点名（V1.342）。
+
+    为什么不用「它」：按钮会留在屏幕上很久，用户隔十几分钟再点它时，
+    「它」早已不知道指谁；标题是稳定的把手，模型按标题认、服务端按标题
+    找，两条路都接得住。为什么不留命令：按钮上印 ``/task <id>`` 是让
+    用户替我记语法（V1.231 同一条），而且他要自己抄 id。
+    """
+    short = title.strip() or "这件事"
+    if len(short) > 14:
+        short = short[:14] + "…"
+    return f"「{short}」接下来怎么安排"
+
+
+def _invents_numbers(spoken: str, facts: str) -> bool:
+    """模型说出的数字是否**全都出现在事实里**（V1.343）。
+
+    只查阿拉伯数字（``3``、``15:00``、``12``）。中文数字刻意不查：中文里
+    「一两句」「一会儿」是修辞而不是数据，查它会把好句子误杀。宁可漏查
+    一个中文数字，也不要让秘书不敢说「今天两件」—— 而阿拉伯数字正是
+    「明天 15:00」这类硬事实的写法，那才是错的代价最大的一类。
+
+    中文数字那半边由 :func:`_promises_a_reminder` 兜住：**承诺提醒**是
+    用户会当真的一件事，事实里没有提醒就不许说。
+    """
+    allowed = set(re.findall(r"\d+", facts))
+    return any(tok not in allowed for tok in re.findall(r"\d+", spoken))
+
+
+#: 这些「下一步」是**给系统的动作**，不是给用户的一句话（V1.345）。
+#: Web 实测里模型原样念了出来：「建议先把这件事想做到什么程度说清楚」——
+#: 一个秘书不会这样跟你说话，他会说「要不要我先出一版提纲」。
+_META_HINTS = ("说清楚", "先说明", "补一句", "补齐")
+
+
+def _is_meta_hint(hint: str) -> bool:
+    return any(w in hint for w in _META_HINTS)
+
+
+def _promises_a_reminder(spoken: str, facts: str) -> bool:
+    """它是不是承诺了一件**不会发生**的提醒（V1.343）。
+
+    真机同类的错不是数字写歪，而是**多承诺一个动作**：「记下了，九点半
+    提醒你」——事实里根本没有提醒（这一条只排了日期）。数字查不到它
+    （中文写法），用户却会等到九点半，然后发现没人叫他。
+
+    **判的是承诺，不是这个词**（V1.350 实测）：第一版写成「出现『提醒』就
+    算承诺」，于是「提醒没设，要的话我再补上」这种**如实说明**也被判成
+    编造，整句退回模板 —— 用户看到的就是那口模板腔。否定的说法先放行，
+    剩下才算承诺。
+    """
+    if "提醒" in facts:
+        return False
+    if any(no in spoken for no in _NO_REMINDER_WORDS):
+        return False
+    return any(promise in spoken for promise in _REMINDER_PROMISES)
+
+
+#: 用户一句话里表示「问时间」的词。命中它们时，回答**必须**带一个时间。
+_WHEN_WORDS = ("什么时候", "到期", "哪天", "几号", "几点", "多久", "截止")
+
+#: 记事事实表里「没有提醒」那一行的值（V1.347）。单独成常量是因为它同时
+#: 出现在两处判断里：念不念「提醒」（``_maybe_voice``）与那一行写什么。
+_NO_REMINDER = "没设"
+
+#: 这些话是在说「**没有**提醒」，不是承诺 —— 先放行再谈承诺（V1.350）。
+_NO_REMINDER_WORDS = (
+    "提醒没设",
+    "没设提醒",
+    "没有提醒",
+    "不提醒",
+    "提醒没开",
+    "没开提醒",
+)
+
+#: 承诺一个提醒的说法。只认这几种：光有「提醒」二字不算承诺（「提醒功能
+#: 还没设」也是「提醒」），而「一会儿提醒你」又必须抓到。
+_REMINDER_PROMISES = (
+    "提醒你",
+    "提醒您",
+    "到点提醒",
+    "会提醒",
+    "提前提醒",
+    "定时提醒",
+)
+
+#: 事实里出现这些词时，说明这一屏本来就有时间，转述不许把它吞掉。
+_TIME_IN_FACTS = ("今天", "明天", "后天", "上午", "下午", "晚上", "点", "月", "周")
+
+
+def _leaks_iso_date(spoken: str) -> bool:
+    """转述里冒出 ``2026-12-16`` 这种库里的写法（V1.345）。
+
+    用户不会用 ISO 日期说话，也不会想读它。事实那一侧已经全部换成
+    「明天 / 12 月 16 日」，它还写出 ISO，只可能是从上下文里抄的。
+    """
+    return bool(re.search(r"\d{4}-\d{2}-\d{2}", spoken))
+
+
+def _drops_the_day(asked: str, spoken: str, facts: str) -> bool:
+    """问的是「什么时候」，答里却没有时间（V1.345）。
+
+    Web 实测原话：问「第一个什么时候到期」，它答「明天上午十点跟张总对预算，
+    到点提醒你。」—— 把「哪天」整个吞掉了。这类回答最像没在听人说话。
+    """
+    if not any(w in asked for w in _WHEN_WORDS):
+        return False
+    if not any(w in facts for w in _TIME_IN_FACTS):
+        return False
+    return not any(w in spoken for w in _TIME_IN_FACTS)
+
+
+#: 日子说法一枚一枚地数（V1.347）。刻意**只收日子与钟点**，不收阿拉伯
+#: 数字：`_invents_numbers` 已经管了数字，而中文的「一两件」「一会儿」是
+#: 修辞，把它当数据查会把好句子误杀。
+_DAY_TOKEN_RE = re.compile(
+    r"\d{1,2}月\d{1,2}[日号]|\d{1,2}[:：]\d{2}|\d{1,2}点(?:半)?"
+    r"|大后天|后天|明天|今天|昨天|前天"
+    r"|(?:周|星期|礼拜)[一二三四五六日天末]"
+    r"|上午|下午|中午|晚上|凌晨|早上"
+)
+
+
+def _invents_a_day(spoken: str, facts: str) -> bool:
+    """它说的每个日子，都得在事实里出现过（V1.347）。
+
+    这一条补的是 V1.343 那个已知漏洞：``_invents_numbers`` 只查阿拉伯数字，
+    于是「明天」被说成「后天」**一路无阻** —— 中文日期过不了那道闸。
+    而「哪天」恰恰是用户最容易当真、也最不会回头核对的一类事实。
+
+    只查词表里的日子说法，不查裸数字：好句子不该因为「一会儿」被退回模板。
+    """
+    allowed = set(_DAY_TOKEN_RE.findall(facts))
+    return any(tok not in allowed for tok in _DAY_TOKEN_RE.findall(spoken))
+
+
+#: 相对日子 → 相对今天的天数偏移。
+_RELATIVE_DAYS = (("大后天", 3), ("后天", 2), ("明天", 1), ("今天", 0), ("昨天", -1), ("前天", -2))
+
+#: 「12 月 18 日」这类绝对日期（允许中间的空格）。
+_FULL_DATE_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
+
+#: 「周三 / 星期三 / 礼拜天」。
+_WEEKDAY_IN_TEXT_RE = re.compile(r"(?:周|星期|礼拜)([一二三四五六日天末])")
+
+_WEEKDAY_NUMBERS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6, "末": 5}
+
+#: 两个日子说法挨得多近才算「说的是同一天」。太长了会把两句不相干的话
+#: 拼在一起判，太短了漏判「12 月 18 日，也就是明天」。
+_DAY_PAIR_WINDOW = 8
+
+
+def _contradicts_itself(spoken: str, today: date) -> bool:
+    """同一句里两个日子说法互相矛盾（V1.350 Web 实测）。
+
+    实测原话：「另一件是 **12 月 18 日明天** 上午十点跟张总对预算」——
+    12 月 18 日是周五，明天是 15 号。两个片段都出现在事实里，所以
+    :func:`_invents_a_day` 一条都抓不到；它查的是「这个词在不在表里」，
+    而这类错是**把两个对的说法拼成了一个错的**。
+
+    判据：挨着的两个日子说法解析到不同的一天。放行条件写在前面 ——
+    只要有一个解析结果等于那个绝对日期，就是同一天的两种说法
+    （「12 月 16 日，也就是周三」）。
+    """
+    dates = [
+        date(today.year, int(m.group(1)), int(m.group(2)))
+        for m in _FULL_DATE_RE.finditer(spoken)
+    ]
+    if not dates:
+        return False
+    for match in _FULL_DATE_RE.finditer(spoken):
+        try:
+            exact = date(today.year, int(match.group(1)), int(match.group(2)))
+        except ValueError:  # 模型编了个 13 月 —— 交给别的闸，不在这判
+            continue
+        window = spoken[
+            max(0, match.start() - _DAY_PAIR_WINDOW) : match.end() + _DAY_PAIR_WINDOW
+        ]
+        for word, offset in _RELATIVE_DAYS:
+            if word in window and today + timedelta(days=offset) != exact:
+                return True
+        for match_weekday in _WEEKDAY_IN_TEXT_RE.finditer(window):
+            number = _WEEKDAY_NUMBERS[match_weekday.group(1)]
+            # 「周三」在一个 7 天窗口里指哪天本来就含糊，所以只判「这一天
+            # 有没有可能是个周三」—— 是就不算矛盾。
+            if (exact - today).days % 7 != (number - today.weekday()) % 7:
+                return True
+    return False
+
+
+#: 一屏里有几条时，模型爱把答复写成「1. … 2. …」。提示词里写着不许用列表
+#: 符号，实测它照样写 —— 那就由这里退回去（V1.350）。
+_LIST_LINE_RE = re.compile(r"^\s*(?:\d{1,2}\s*[.、)]|[•·▪\-*]\s)", re.MULTILINE)
+
+
+def _is_a_list(spoken: str) -> bool:
+    """答复写成了列表（V1.350 Web 实测）。
+
+    「这周有 2 件：1. … 2. …」—— 用户要的是**秘书说一句**，不是一屏目录。
+    条目本来就在气泡下面以卡片形式摆着，再说一遍就是两份清单。
+    """
+    return bool(_LIST_LINE_RE.search(spoken))
+
+
+#: 「到期 / 截止」这类问句。
+_DEADLINE_WORDS = ("到期", "截止", "什么时候要", "哪天要")
+
+
+def _dodges_the_question(asked: str, spoken: str, no_deadline: bool) -> bool:
+    """问的是到期，答的是别的（V1.350 Web 实测）。
+
+    实测原话：问「第一个什么时候到期」，答「明天上午十点跟张总对预算，
+    到点我会提醒你。」—— 提醒不是一个截止日。而这一条**确实没有截止**
+    （只排了明天十点），所以正确答案是「没设截止」。
+
+    判据窄到不会误伤：只有（① 他问的到期 ② 这一条确实没有截止
+    ③ 答里一个「没」都没出现）三条同时成立才退回。
+    """
+    if not any(word in asked for word in _DEADLINE_WORDS):
+        return False
+    if not no_deadline:
+        return False
+    return not any(neg in spoken for neg in ("没", "未", "暂无", "还没有"))
+
 
 #: 指代：「第二个」「第三条」→ 上一轮结果里的第 N 项。
 _ORDINAL_RE = re.compile(r"第\s*([一二三四五六七八九十两0-9]+)\s*(?:个|条|项|件)?")
@@ -430,7 +688,351 @@ class ChatService:
         #: 的一次性许可（V1.333）。见 :meth:`_ask_for_the_thing_itself`。
         self._expect_write = False
 
+        #: **模型主导**（V1.341）：有真模型时先让它裁决这一句话。
+        #:
+        #: 默认开，但它生效的前提是 provider 有 ``plan_turn`` —— 规则 provider
+        #: 与测试替身没有，于是它们照旧走下面的规则链。**这不是两套实现**：
+        #: 模型说话时规则链不参与；模型不说话（离线 / 超时 / 返回不合规）时
+        #: 规则链是唯一的路。
+        self.plan_mode = True
+
+        #: 低于这个置信度就不许动手（读视图也转澄清）—— 「拿不准就问」。
+        self.plan_min_confidence = 0.35
+
+        #: **话也交给模型说**（V1.343）：事实已经算好，让它转述成一句人话。
+        #:
+        #: 与 ``plan_mode`` 同一个开关思路：provider 没有 ``can_speak`` 时
+        #: （规则 provider、测试替身）一律走模板，行为与从前逐字一致。
+        #: 关掉它只影响「怎么说」，不影响「说什么」「做什么」。
+        self.voice_mode = True
+
     # -- 入口 ---------------------------------------------------------------- #
+    def _maybe_voice(
+        self,
+        reply: ChatReply,
+        asked: str = "",
+        hint: str = "",
+        clarify: bool = False,
+    ) -> ChatReply:
+        """把一屏**算好的事实**交给模型说成人话（V1.343）。
+
+        三条硬边界，写在这里而不是只写在提示词里：
+
+        1. **只换说法，不换内容。** 事实原样留在 ``reply.items`` 里，用户看到
+           的条目、日期、状态与模板版完全一致 —— 说错了会当场露馅。
+        2. **它写的数字必须出现在事实里。** 事实里没有的阿拉伯数字一律判为
+           编造，整句退回模板。「明天」写成「后天」是最贵的错误：用户不会
+           发现，而秘书的信用直接归零。
+        3. **拿不到就用模板。** 超时、没 key、空串、太长，一律原样返回。
+
+        ``hint`` 是「可以提的一句建议」——只给一句。V1.343 之前这一屏印的是
+        「下一步：先说清楚…；先说清楚…；先说清楚…」，那是把内部检查清单
+        印给用户看，模型可以选择一句都不提。
+        """
+        if not self.voice_mode or not reply.text:
+            return reply
+        if reply.kind not in (
+            ChatReplyKind.ANSWER,
+            ChatReplyKind.RECORDED,
+            ChatReplyKind.CLARIFY,
+        ):
+            return reply
+        # 长清单不改说法（V1.351）。一屏七八条时，模型会把它们**编成一段话**：
+        # 读起来顺了，条目却漏了 —— 而「全部未结束」这一屏的全部价值就是
+        # 一条不少。三条以内它记得住，超过就用模板（模板已经是人话）。
+        if reply.route == "all" and len(reply.items) > 3:
+            return reply
+        llm = self._llm
+        if llm is None or not getattr(llm, "speak", None):
+            return reply
+        try:
+            if not llm.can_speak():
+                return reply
+        except Exception:  # noqa: BLE001 —— 探能力而已，它有毛病也只当没有
+            return reply
+        # 原料优先给**表**（V1.347）：一句话要它自己反解出哪个字是日期，
+        # 一张表则是「什么时候 = 明天上午十点」，照抄就行。
+        source = reply.facts if reply.facts else reply.text
+        source_text = (
+            "\n".join(v for _, v in reply.facts) if reply.facts else reply.text
+        )
+        # 承诺提醒那一道要**另一份文本**（V1.349 实测）：记事表里有一行
+        # 「提醒：没设」，它的值里没有「提醒」二字，于是模型顺口说一句
+        # 「10:00 提醒你」会被误判成编造 —— 回执整句退回模板。反过来，
+        # 有提醒的那一行必须让「提醒」出现在这份文本里，否则也说不出话。
+        reminder_text = (
+            "\n".join(
+                f"{label}：{value}"
+                for label, value in reply.facts
+                if not (label == "提醒" and value == _NO_REMINDER)
+            )
+            if reply.facts
+            else reply.text
+        )
+        system, user = build_speak_messages(
+            source, asked=asked, hint=hint, clarify=clarify
+        )
+        try:
+            spoken = llm.speak(system, user)
+        except Exception:  # noqa: BLE001
+            return reply
+        spoken = (spoken or "").strip()
+        if not spoken or len(spoken) > 400:
+            return reply
+        if (
+            _invents_numbers(spoken, source_text)
+            or _promises_a_reminder(spoken, reminder_text)
+            or _leaks_iso_date(spoken)
+            or _invents_a_day(spoken, source_text)
+            or _contradicts_itself(spoken, self._clock.today())
+            or _drops_the_day(asked, spoken, source_text)
+            or _is_a_list(spoken)
+            or _dodges_the_question(
+                asked,
+                spoken,
+                any(
+                    label == "截止" and value == _NO_REMINDER
+                    for label, value in reply.facts
+                ),
+            )
+        ):
+            log.debug("voice 说了事实里没有/漏了的事，退回模板：%r", spoken)
+            return reply
+        if spoken == reply.text:
+            return reply
+        return replace(reply, text=spoken)
+
+    def _plan_turn(
+        self,
+        text: str,
+        *,
+        context: str,
+        speaker: str,
+        context_ids: Sequence[str] = (),
+        named_ids: Sequence[str] = (),
+    ) -> TurnPlan | None:
+        """问模型这一句要干什么。拿不到就返回 ``None``（交回规则链）。
+
+        **不让它抛到外面**：模型超时、没 key、返回坏 JSON 都是常态，而
+        「这一句没人接」比「这一句答得糙」严重得多 —— 所以任何异常都折成
+        ``None``，由规则链兜住。
+        """
+        if not self.plan_mode or not text:
+            return None
+        llm = self._llm
+        if llm is None or not getattr(llm, "can_plan_turn", None):
+            return None
+        try:
+            if not llm.can_plan_turn():
+                return None
+        except Exception:  # noqa: BLE001 —— 探一下能力，它有毛病也只当没有
+            return None
+
+        open_tasks = list(self._tasks.list_open())
+        try:
+            role_names = [r.name for r in self._roles.list_all()]
+        except Exception:  # noqa: BLE001
+            role_names = []
+        on_screen = [t for t in (self._repo.get(i) for i in context_ids) if t is not None]
+        # 「最近提到过的事」与「刚看到的那一屏」是两份（V1.351）。前者跨过
+        # 一屏空白仍然有效：问一句「今天该做什么」（今天没排事）之后再说
+        # 「刚才那个改到周五」，屏幕空了而话还在 —— 共用一份 id 就会指空。
+        #
+        # **不去重**：两处都列同一条是正常的（刚记下的事既在屏上、也在话里），
+        # 而按「已在屏上就剔掉」去重的写法会让这一块整块消失 —— 于是模型读到
+        # 的是「最近没提到过别的事」，反而答不上「刚才那条是哪天」（实测）。
+        named = [t for t in (self._repo.get(i) for i in named_ids) if t is not None]
+        system, user = build_messages(
+            text,
+            today=self._clock.today(),
+            open_tasks=open_tasks,
+            roles=role_names,
+            context=context,
+            speaker=speaker,
+            on_screen=on_screen,
+            named=named,
+        )
+        try:
+            payload = llm.plan_turn(system, user)
+        except Exception:  # noqa: BLE001
+            return None
+        plan = parse_plan(payload, open_tasks=open_tasks)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("plan %r -> %r (raw=%r)", text, plan, payload)
+        return plan
+
+    def _run_plan(
+        self,
+        plan: TurnPlan,
+        text: str,
+        context_ids: Sequence[str],
+        speaker: str,
+    ) -> ChatReply | None:
+        """按模型裁决执行。**事实一律从库里取，模型的 reply 只用于非事实场合。**
+
+        返回 ``None`` = 这一格不归我管（能力通道），让调用方继续走规则链。
+        """
+        move = plan.move
+        if move == "capability":
+            return None  # 能力通道有它自己的事实与措辞，交给下面
+        if move == "clarify":
+            # 模型自己写了问句就用它的 —— 它比我更清楚自己为什么没听懂。
+            return self._clarify_with(plan.reply, text)
+        if move == "reply":
+            if plan.reply:
+                return ChatReply(
+                    ChatReplyKind.ANSWER, plan.reply, suggestions=CAN_DO
+                )
+            return self._clarify(text)
+
+        # **读**不问置信度（V1.341）。代价不对称：读错一次顶多重看一遍，
+        # 而在这个口子上逼着模型「够自信才许答」的症状是 —— 「今天有什么
+        # 安排」被回一句「我没把握」。真机第一跑就是这样：模型明明选了
+        # today，只因 confidence 打了 0.3，用户看到的是问句。
+        if move in VIEW_PHRASE:
+            # 直接渲染，**不走 try_view**：那道口子有一层 ``query_shaped``
+            # 守卫（「含动作动词的不是查询」），而标准问法「今天该做什么」
+            # 自带「做」字 —— 拿它去过那道闸必然被挡回来，症状就是
+            # 模型明明选了 today、用户看到的却是「我没把握」。
+            # 这里已经由模型判过「这是查询」，不需要再猜一次。
+            reply = self._answer(VIEW_PHRASE[move], "")
+            if not reply.inferred:
+                # 事实由 ``_answer`` 算好，说法交给模型（V1.343）。
+                return self._maybe_voice(reply, asked=text)
+            return self._clarify(text)
+
+        # 「记一条」**不过置信度闸**（V1.350 实测）：模型已经认出「这是件事」，
+        # 剩下的不确定只可能是「归哪条脉络」，而那是 ``_record`` 内部自己的
+        # 追问。反过来在这里反问「你是想记还是想查」——用户明明交代得很清楚，
+        # 得到的却是一句反问，这正是「像工具不像秘书」的那种时刻。
+        # 记错的代价是**可逆的**（放下就撤），比丢掉一件真事小得多。
+        if move == "record":
+            return self._record(text)
+
+        # 以下是**改已有的一条**。这里才用置信度兜底：改错一条比多问一句贵得多。
+        if plan.confidence < self.plan_min_confidence:
+            return self._clarify(text)
+
+        # 以下都要指名道姓。指不清就问 —— 猜错是改坏别人的数据。
+        task = self._task_for_plan(plan)
+        if task is None:
+            return self._clarify(text)
+        if move == "delete":
+            return self._refuse_delete(text, context_ids)
+        if move == "due":
+            return self._maybe_voice(self._answer_due_for(task), asked=text)
+        if move == "progress":
+            return self._maybe_voice(
+                self._answer_progress_for(task), asked=text, hint=self._first_hint(task)
+            )
+        if move == "why":
+            return self._maybe_voice(self._answer_why_for(task), asked=text)
+        if move == "complete":
+            change = Mutation(DONE, source=text)
+        elif move == "drop":
+            change = Mutation(DROP, source=text)
+        elif move == "reschedule":
+            if plan.when is None:
+                return ChatReply(
+                    ChatReplyKind.CLARIFY,
+                    f"「{task.title}」改到哪天？说个日子就行（比如「下周三」）。",
+                    items=(self._detail_item(task),),
+                    suggestions=("改到明天", "改到下周一"),
+                )
+            change = Mutation(RESCHEDULE, when=plan.when, source=text)
+        else:  # pragma: no cover - MOVES 是闭集，走到这里说明两处不同步
+            return self._clarify(text)
+        after = apply_mutation(
+            self._tasks, task, change,
+            self._lock if self._lock is not None else _NULL_LOCK,
+        )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            self._mutation_sentence(after, change, self._clock.today()),
+            items=(self._detail_item(after),),
+            suggestions=("今天该做什么",),
+            task_id=after.id,
+        )
+
+    def _first_hint(self, task: Task) -> str:
+        """这一条**唯一**值得提的一句建议（V1.343）。
+
+        模型的提示词里写着「事实里有建议时最多提一句，用你自己的话」——
+        传来的就是这一句，而不是三条并列的检查清单。
+        """
+        try:
+            view = self._restore.open_task(task.id)
+        except Exception:  # noqa: BLE001 —— 建议是锦上添花，读不到就不提
+            return ""
+        if not view.next_actions:
+            return ""
+        hint = view.next_actions[0]
+        if _is_meta_hint(hint):
+            return ""
+        return hint
+
+    def _task_for_plan(self, plan: TurnPlan) -> Task | None:
+        """把模型给的 id 换成那条未结束的事务；对不上就 ``None``（→ 澄清）。"""
+        if not plan.target:
+            return None
+        for task in self._tasks.list_open():
+            if task.id == plan.target or task.id.startswith(plan.target):
+                return task
+        return None
+
+    def plan_reply(
+        self,
+        text: str,
+        *,
+        context_ids: Sequence[str] = (),
+        context: str = "",
+        speaker: str = "",
+        named_ids: Sequence[str] = (),
+    ) -> ChatReply | None:
+        """**模型先说话**（V1.341 / V1.342）：返回它的答复，没裁决就 ``None``。
+
+        单独成一个口子，是为了让三个入口（Web 的 ``respond``、终端与飞书的
+        ``Repl._natural``）**用同一个顺序**。此前 ``respond`` 先问模型、而
+        ``Repl`` 先走 ``try_view`` 的规则，于是「帮我把所有事务清空」在 Web
+        上得到「删除我不做」、在飞书里得到一串清单 —— 同一句话两个结果，
+        而两边都不报错。
+
+        ``None`` = 模型没说话（没配模型 / 超时 / 坏 JSON / 这一格是能力通道）。
+        调用方的处理永远一样：继续走自己那条规则链，它是兜底而不是第二套实现。
+
+        **删除闸在模型之前**：模型可以认出「他是在删」，但它不该有权决定
+        「删不删」——真机第一跑里它就回了「清空属于删除操作，确认范围后我
+        逐条处理」，那是在**承诺**一件本仓永不执行的动作。
+        """
+        stripped = text.strip()
+        if not stripped:
+            return None
+        if is_delete_request(stripped):
+            return self._refuse_delete(stripped, context_ids)
+        # **寒暄闸在模型之前**（V1.349）。这不是「规则抢模型的活」：这一闸
+        # 判的是「整句有没有正事」，而它要的答案只取决于这句话本身 ——
+        # 模型对「早上好」给出 clarify（实测，还念了「我没把握」）不是理解力
+        # 问题，是**这句话压根没有可裁决的东西**。封闭集 + 夹带正事一律放行
+        # 的纪律不变（V1.229 / V1.321）。
+        pleasantry = pleasantry_reply(stripped)
+        if pleasantry is not None:
+            # 致谢 / 应答**不给建议清单**（V1.321 定的口径，这里照抄）：
+            # 对「谢谢」推一串功能，像自助机 —— 而这条网关现在也在模型之前，
+            # 所以这份口径必须与 ``respond`` 里那处逐字一致。
+            return ChatReply(ChatReplyKind.ANSWER, pleasantry)
+        if is_greeting(stripped):
+            return ChatReply(ChatReplyKind.ANSWER, GREETING_REPLY, suggestions=CAN_DO)
+        planned = self._plan_turn(
+            stripped,
+            context=context,
+            speaker=speaker,
+            context_ids=context_ids,
+            named_ids=named_ids,
+        )
+        if planned is None:
+            return None
+        return self._run_plan(planned, stripped, context_ids, speaker)
+
     def respond(
         self,
         text: str,
@@ -439,6 +1041,7 @@ class ChatService:
         context: str = "",
         speaker: str = "",
         uncertain: bool = False,
+        named_ids: Sequence[str] = (),
     ) -> ChatReply:
         """回一句话。
 
@@ -463,6 +1066,25 @@ class ChatService:
         #
         # 教训：**问「谁调用了我」而不是「我以为谁调用我」。** 三个入口
         # （终端 / 飞书 / Web）里，只有一个走 Repl。
+        # **模型先说话**（V1.341）。
+        #
+        # 这一段在能力路由之前，也在所有规则闸之前 —— 它就是要抢在规则前面：
+        # 规则只能认已经想到的说法，而用户下一句永远可能是新的。
+        # _run_plan 返回 None 表示「这一格是能力通道」或「模型没说话」，
+        # 那就照旧往下走规则链（兜底，不是第二套实现）。
+        # 两个闸（这里与 :meth:`plan_reply`）是同一份判据、同一个函数。
+        # 删除闸在 ``plan_reply`` 里，且排在模型之前，这里不重复一遍 ——
+        # 下面规则链里那道仍留着（模型没说话时也要拦住）。
+        planned = self.plan_reply(
+            text,
+            context_ids=context_ids,
+            context=context,
+            speaker=speaker,
+            named_ids=named_ids,
+        )
+        if planned is not None:
+            return planned
+
         router = self._capability_router
         # 事务查询让路（V1.170）：「了解项目开发进度」这类含进度词的话是
         # 查事务，不是问能力。能力路由若先接走就答成项目清单（答非所问）。
@@ -489,6 +1111,17 @@ class ChatService:
         pleasantry = pleasantry_reply(stripped)
         if pleasantry is not None:
             return ChatReply(ChatReplyKind.ANSWER, pleasantry)
+        # 删除：**说出来也不做**（V1.340）。
+        #
+        # 排在这里的理由：它在所有「会动库」的判断之前，也在模型分类之前。
+        # 真机里「删掉这条事务」被 ``plan_mutation`` 认成「放下」，安静地
+        # 执行了；「帮我把所有事务清空」被只读视图接走，回了 9 条清单 ——
+        # 两个都不是「做不到」，是**把他的话改成了我能做的事**。
+        # 删除撤不回来（〇.9.3），所以这条路只有一种走向：说清不做、给去处，
+        # 并在他指得清是哪条时，把「放下」这个撤得回来的替代动作摆出来。
+        if is_delete_request(stripped):
+            return self._refuse_delete(stripped, context_ids)
+
         # 改已有的一条（V1.339）：**规则先于模型，也先于暂缓表态闸**。
         #
         # 这里认的是封闭集（完成 / 放下 / 改期），而模型对这类句子常常返回
@@ -614,7 +1247,7 @@ class ChatService:
             # 今日空清单）。判不出就回落中性追问，不替他决定要看什么。
             if reply.inferred:
                 return self._clarify(stripped)
-            return reply
+            return self._maybe_voice(reply, asked=stripped, hint="")
 
         # **到这儿是 RECORD，但 RECORD 需要一个正向信号才成立。**
         #
@@ -710,6 +1343,20 @@ class ChatService:
             return False
         return read_intent(text) is not InputIntent.QUESTION
 
+    def _clarify_with(self, reply: str, text: str) -> ChatReply:
+        """模型自己写了问句时用它，但**选项仍由服务端给**（V1.341）。
+
+        为什么选项不交给模型：选项就是下一步能点的东西，点下去要能被认出来。
+        让模型自由写选项，就会出现「点了一条它自己不认得的按钮」——那比没有
+        按钮更糟（V1.330 踩过：点了「都不是」被记成一条叫「都不是」的事务）。
+        """
+        self._expect_write = True
+        if reply:
+            return ChatReply(
+                ChatReplyKind.CLARIFY, reply, suggestions=CLARIFY_OPTIONS
+            )
+        return self._clarify(text)
+
     def _clarify(self, text: str) -> ChatReply:
         """没把握时不猜，给选项。**这是 A+B 方案的 B**（文字版）。
 
@@ -724,12 +1371,16 @@ class ChatService:
         # 问出口就算许了一次（V1.333）：他下一句可能是「记一件事」，也可能
         # 直接说那件事 —— 两种都不该再被同一张卡拦一次。
         self._expect_write = True
-        return ChatReply(
-            ChatReplyKind.CLARIFY,
-            f"「{text}」我没把握 —— 你是要记一件事，还是想看点什么？\n"
-            f"回一句就行，比如：{options[0]}。\n"
-            f"不确定的话直接把那件事说完整些，我记下来。",
-            suggestions=options,
+        return self._maybe_voice(
+            ChatReply(
+                ChatReplyKind.CLARIFY,
+                f"「{text}」我没把握 —— 你是要记一件事，还是想看点什么？\n"
+                f"回一句就行，比如：{options[0]}。\n"
+                f"不确定的话直接把那件事说完整些，我记下来。",
+                suggestions=options,
+            ),
+            asked=text,
+            clarify=True,
         )
 
     def try_view(self, text: str, context: str = "") -> ChatReply | None:
@@ -761,7 +1412,10 @@ class ChatService:
         # ``inferred``，所以这里用**这个标记**区分「命中」与「没命中」——
         # 不必把路由表再抄一份（抄一份就会漂移）。
         reply = self._answer(text, context)
-        return None if reply.inferred else reply
+        if reply.inferred:
+            return None
+        # 规则兜底这条路也让它说人话（V1.343）——断网/没模型时才走模板。
+        return self._maybe_voice(reply, asked=text)
 
     # -- 指代 ---------------------------------------------------------------- #
     def _resolve_reference(
@@ -789,10 +1443,84 @@ class ChatService:
         return None
 
     def _answer_about(self, text: str, task: Task) -> ChatReply:
-        """针对**某一条**的追问：是什么 / 进展 / 为什么排。"""
+        """针对**某一条**的追问：什么时候到期 / 进展 / 为什么排。"""
+        if any(w in text for w in _DUE_WORDS):
+            return self._answer_due_for(task)
         if any(w in text for w in _WHY_WORDS):
             return self._answer_why_for(task)
         return self._answer_progress_for(task)
+
+    def _answer_due_for(self, task: Task) -> ChatReply:
+        """「第二个什么时候到期」：**只说那一天**（V1.340）。
+
+        以前这类问句落到 :meth:`_answer_progress_for`，回一屏「状态 / 进度 /
+        下一步」—— 问的是哪天，答的是过程，读起来像查了报表没找到那一栏。
+
+        日期一律经 :func:`speak_day` 说（「12 月 18 日（周五）」），
+        不在这里另造一种写法：同一个日子在两个答复里长得不一样，
+        用户会以为在说两件事。
+        """
+        today = self._clock.today()
+        bits: list[str] = []
+        if task.scheduled_for is not None:
+            bits.append(f"排在{speak_day(task.scheduled_for, today)}")
+        if task.due_time is not None:
+            bits.append(f"截止{speak_day(task.due_time.date(), today)}")
+        elif task.scheduled_for is not None:
+            # 问「什么时候到期」而这一条根本没有截止（V1.350 实测）：
+            # 只说排期，读起来就像在回避问题 —— 用户问的是截止，得到的却是
+            # 「到点提醒你」。模板也要如实说「没设截止」，模型才有话可说。
+            bits.append("截止没设")
+        if task.reminder_time is not None:
+            bits.append(f"{speak_day(task.reminder_time.date(), today)}提醒你")
+        if not bits:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"「{task.title}」还没排期 —— 想做的时候说一声，我把它排到那天。",
+                items=(self._detail_item(task),),
+                suggestions=(f"把{task.title}排到明天", "今天该做什么"),
+                facts=(
+                    ("这一件", task.title),
+                    ("什么时候", "还没排期，也没有截止"),
+                ),
+            )
+        # 事实表按**字段**给（V1.347）：三个日子各是一格，模型不会把它们
+        # 搅在一起 —— 「排在明天、截止 12 月 18 日」被合成一句时最容易出事。
+        #
+        # 「没有那一格」也要写成一行（V1.350 实测）：问「什么时候到期」时，
+        # 这一条只有排期、没有截止，模型手里没有「截止」这一格，就去念
+        # 「到点提醒你」—— 它没撒谎，只是没回答被问的那件事。写明「没设」
+        # 之后，它会如实说「没设截止，只排在明天十点」。
+        rows: list[tuple[str, str]] = [("这一件", task.title)]
+        rows.append(
+            (
+                "排期",
+                speak_day(task.scheduled_for, today) if task.scheduled_for else "没排期",
+            )
+        )
+        rows.append(
+            (
+                "截止",
+                speak_day(task.due_time.date(), today)
+                if task.due_time is not None
+                else "没设",
+            )
+        )
+        rows.append(
+            (
+                "提醒",
+                speak_day(task.reminder_time.date(), today)
+                if task.reminder_time is not None
+                else _NO_REMINDER,
+            )
+        )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"「{task.title}」" + "，".join(bits) + "。",
+            items=(self._detail_item(task),),
+            suggestions=("今天该做什么",),
+            facts=tuple(rows),
+        )
 
     def _human_stamps(self, text: str) -> str:
         """把「12-14 08:30」这类库里格式的时戳说成人话（V1.337）。
@@ -828,12 +1556,22 @@ class ChatService:
                 f"{art.title}"
             )
         if view.next_actions:
-            bits.append("下一步：" + "；".join(view.next_actions))
+            # 只给一句，且**跳过元指令**（V1.343/345）。此前这里把三条并列
+            # 印出来，而它们常常是「先说清楚这件事想做到什么程度；先说清楚
+            # 做到什么程度算完」这类同一件事的三种说法 —— 内部检查清单
+            # 直接印在用户脸上。
+            usable = [a for a in view.next_actions if not _is_meta_hint(a)]
+            if usable:
+                bits.append("下一步：" + usable[0])
         return ChatReply(
             ChatReplyKind.ANSWER,
             f"「{view.task.title}」\n" + "\n".join(bits),
             items=(self._detail_item(view.task),),
-            suggestions=("今天该做什么", f"/task {view.task.id[:8]}"),
+            # 按钮要能点得回去（V1.342）：原先第二个按钮是 ``/task <id>``——
+            # 把命令挂成按钮，等于让用户替我记语法；而点下去它就回一个
+            # 「我不会」的形状，比没有按钮更糟。用标题点名的自然问句，
+            # 模型认标题、服务端认指代，两条路都接得住。
+            suggestions=(_follow_up_sentence(view.task.title), "今天该做什么"),
         )
 
     def _why_text(self, item) -> str:
@@ -899,6 +1637,8 @@ class ChatService:
             return self._tag(self._answer_why(text), "why")
         if any(w in text for w in _PROGRESS_WORDS):
             return self._tag(self._answer_progress(text), "progress")
+        if any(w in text for w in _WEEK_WORDS):
+            return self._tag(self._answer_week(), "week")
         if any(w in text for w in _TODAY_WORDS):
             return self._tag(self._answer_today(), "today")
         if any(w in text for w in _ALL_WORDS):
@@ -947,6 +1687,8 @@ class ChatService:
         """按名字渲染一个视图。**满足不了就返回 ``None``**，不硬来。"""
         if name == "today":
             return self._tag(self._answer_today(), "today")
+        if name == "week":
+            return self._tag(self._answer_week(), "week")
         if name == "waiting":
             return self._tag(self._answer_waiting(), "waiting")
         if name == "reminders":
@@ -1079,15 +1821,54 @@ class ChatService:
             due=captured.due,
             reminder=reminder,
         )
-        return ChatReply(
-            ChatReplyKind.RECORDED,
-            text,
-            items=(self._detail_item(task),),
-            suggestions=("今天该做什么", f"/draft {task.id[:8]}"),
-            task_id=task.id,
+        return self._maybe_voice(
+            ChatReply(
+                ChatReplyKind.RECORDED,
+                text,
+                items=(self._detail_item(task),),
+                # 同上（V1.342）：按钮说人话，不挂命令。记完一件之后最像人
+                # 会问的一句是「这条接下来怎么安排」，而它落到 progress/due 上。
+                suggestions=(_follow_up_sentence(task.title), "今天该做什么"),
+                task_id=task.id,
+                # 记事的四五个字段各给一格（V1.347）。此前它拿到的是一整句
+                # 回执，要自己从里面挑出「哪天」——「到点提醒你」那句承诺
+                # 就是从这个缺口漏出来的。
+                facts=self._record_facts(
+                    task, captured, scheduled, reminder
+                ),
+            ),
+            # **记事是发生最多的一句话**（V1.343）。原先这一句没接 voice，
+            # 于是用户最常看到的那条回执一直是模板腔：「已记下：… —— 工作，
+            # 排到 12 月 18 日。」而事实（标题 / 脉络 / 哪天 / 几点提醒）
+            # 一个字都不能由模型改 —— 它只负责把这几样说顺。
+            asked=text,
         )
 
     # -- 具体回答 ------------------------------------------------------------ #
+    def _record_facts(
+        self, task: Task, captured, scheduled, reminder
+    ) -> tuple[tuple[str, str], ...]:
+        """记事回执的**事实表**（V1.347）：一格一个字段，日子不混在一起。"""
+        today = self._clock.today()
+        facts: list[tuple[str, str]] = [("记下的", task.title or "（没标题）")]
+        roles = "、".join(self._role_names(task))
+        if roles:
+            facts.append(("归到", roles))
+        facts.append(
+            ("排到", self._day_words(scheduled) if scheduled else "还没排期")
+        )
+        if captured.due is not None:
+            facts.append(("截止", self._stamp(captured.due)))
+        if reminder is not None:
+            facts.append(("提醒", self._stamp(reminder)))
+        else:
+            # 明写「没有提醒」：不写的话模型会顺着「排到明天」补一句
+            # 「到点提醒你」—— 这条在 V1.344 实测里真的发生过。
+            facts.append(("提醒", _NO_REMINDER))
+        if captured.waiting_on is not None:
+            facts.append(("在等", str(captured.waiting_on)))
+        return tuple(facts)
+
     def _day_words(self, when) -> str:
         """把日期说成人话（V1.335）：「今天 / 明天 / 昨天 / 12 月 15 日」。
 
@@ -1111,7 +1892,13 @@ class ChatService:
             if view.unscheduled_count:
                 extras.append(f"{view.unscheduled_count} 条没排期")
             if view.future_count:
-                when = f"，最早 {view.earliest_future}" if view.earliest_future else ""
+                # ``speak_day`` 而不是直接插日期（V1.345）：这里原先拼的是
+                # ``view.earliest_future``，它是个 date，一插就是 ``2026-12-16``
+                # —— Web 实测原话「最早一件在 2026-12-16」，读起来像库里导出。
+                when = (
+                    f"，最早 {self._day_words(view.earliest_future)}"
+                    if view.earliest_future else ""
+                )
                 extras.append(f"{view.future_count} 条排在后面{when}")
             extra = (
                 f"（另有 {'、'.join(extras)}，它们都不在今天视图里）"
@@ -1138,6 +1925,12 @@ class ChatService:
             one = items[0]
             why = f" —— {one.reasons[0]}" if one.reasons else ""
             head = f"{self._day_words(view.day)}就一件：{one.title}{why}。"
+            facts = (
+                ("今天", self._day_words(view.day)),
+                ("几件事", "就一件"),
+                ("这一件", one.title + (f"（{one.state_label}）" if one.state_label else "")),
+                ("为什么排这儿", one.reasons[0] if one.reasons else "没有特别理由"),
+            )
         else:
             lines = [
                 f"{i}. {it.title}" + (f" —— {it.reasons[0]}" if it.reasons else "")
@@ -1147,12 +1940,20 @@ class ChatService:
                 f"{self._day_words(view.day)}有 {len(items)} 件，"
                 "按我觉得该先动的顺序：\n" + "\n".join(lines)
             )
+            facts = (
+                ("今天", self._day_words(view.day)),
+                ("几件事", f"{len(items)} 件"),
+                ("第一件", items[0].title),
+                ("第一件为什么在前", items[0].reasons[0] if items[0].reasons else ""),
+                ("其余", "、".join(it.title for it in items[1:]) or "没有"),
+            )
         return ChatReply(
             ChatReplyKind.ANSWER,
             head + "\n（顺序只是启发式提示，不是评分）",
             items=items,
             suggestions=("我在等什么", "为什么这条排第一", "有什么提醒"),
             generated_at=view.day.isoformat(),
+            facts=facts,
         )
 
     def _answer_waiting(self) -> ChatReply:
@@ -1320,23 +2121,75 @@ class ChatService:
             return self._cannot_identify(text)
         return self._answer_progress_for(target)
 
+    def _answer_week(self) -> ChatReply:
+        """这周（今天起七天）要盯的几件（V1.346）。
+
+        不重排、不算分：这一屏回答的是「这周都有什么」，按天读最顺。
+        分数与排序属于「今天先动哪件」，混进来就变成第二份今天视图。
+        """
+        today = self._clock.today()
+        end = today + timedelta(days=6)
+        tasks = self._repo.list_open_between(today, end)
+        # 「到 12 月 20 日」要在「到」后面留空格：中文里那是两个词，
+        # 挤成「到12 月 20 日」读起来像手滑（Web 实测抓到的）。
+        day_words = self._day_words(end)
+        span = f"从今天到{' ' if day_words[:1].isdigit() else ''}{day_words}"
+        if not tasks:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"这周（{span}）没有排进来的事。要不要我先替你排几件？",
+                suggestions=("全部未结束的事", "今天该做什么"),
+            )
+        lines = []
+        for i, task in enumerate(tasks, 1):
+            line = f"{i}. {self._day_words(task.scheduled_for)}　{task.title}"
+            if task.due_time is not None and task.due_time.date() != task.scheduled_for:
+                line += f"（截止{self._day_words(task.due_time.date())}）"
+            lines.append(line)
+        facts: list[tuple[str, str]] = [
+            ("这周", f"{self._day_words(today)} 到 {self._day_words(end)}"),
+            ("几件", f"{len(tasks)} 件"),
+        ]
+        for i, task in enumerate(tasks, 1):
+            when = self._day_words(task.scheduled_for)
+            if task.due_time is not None and task.due_time.date() != task.scheduled_for:
+                when += f"，截止{self._day_words(task.due_time.date())}"
+            facts.append((f"第 {i} 件", f"{when}　{task.title}"))
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"这周（{span}）有 {len(tasks)} 件：\n" + "\n".join(lines),
+            items=tuple(self._detail_item(t) for t in tasks),
+            suggestions=("今天该做什么", "哪条最该先做"),
+            facts=tuple(facts),
+        )
+
     def _answer_all(self) -> ChatReply:
+        """全部未结束的：**逐条报，但不念库里的字段**（V1.351）。
+
+        原先这里拼的是 ``1. 标题（待办｜排 2026-12-18）``：序号 + 状态标签 +
+        ISO 日期，三样都是库的形状。用户读到的不是「还有什么没做完」，
+        而是一张被打印出来的表。金标里那条「两件以上别写成目录」就是它
+        一直在红着 —— 今天屏 V1.335 改过一遍，这一屏漏了。
+        """
         open_tasks = self._repo.list_open()
         if not open_tasks:
             return ChatReply(
                 ChatReplyKind.ANSWER, "没有未结束的事务。",
                 suggestions=("今天该做什么",),
             )
+        today = self._clock.today()
         items = tuple(self._detail_item(t) for t in open_tasks)
+        lines = []
+        for task in open_tasks:
+            day = (
+                speak_day(task.scheduled_for, today)
+                if task.scheduled_for
+                else "还没排期"
+            )
+            lines.append(f"· {day}　{task.title}")
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"全部 {len(items)} 件未结束：\n"
-            + "\n".join(
-                f"{i}. {it.title}（{it.state_label}"
-                + (f"｜排 {it.scheduled_for}" if it.scheduled_for else "｜没排期")
-                + "）"
-                for i, it in enumerate(items, 1)
-            ),
+            f"还没结束的有 {len(items)} 件：\n" + "\n".join(lines),
             items=items,
             suggestions=("今天该做什么", "我在等什么"),
         )
@@ -1460,6 +2313,45 @@ class ChatService:
             "可以问我：\n"
             + "\n".join(f"· {s}" for s in CAN_DO)
             + "\n\n直接说一件事（「下周二交周报」）我就记下。"
+        )
+
+    def _refuse_delete(
+        self, text: str, context_ids: Sequence[str]
+    ) -> ChatReply:
+        """「删掉这条」「全部清空」：说清不做、给去处、给一个撤得回来的替代。
+
+        三个决定，每个都有代价：
+
+        * **不执行**。删除撤不回来，而这句话可能只是气话；本仓对不可撤销的
+          动作只有一个入口（Web 的事务页，带二次确认）。在聊天里执行它，
+          等于给最危险的动作用了最轻的手势。
+        * **不说「我还不会」**。「会」，但**不在这里做**——这两件事对用户
+          的意义完全不同：前者是能力缺口（他会等我升级），后者是边界
+          （他该去哪儿做，现在就能做）。
+        * **指得清就把「放下」摆出来**。这是替代动作，不是同一个动作：
+          放下还在「全部」里、能捡回来。所以回执里必须写明这一点，
+          不能让它看起来像删掉了。
+        """
+        plan = delete_target_hint(text)
+        target, _candidates = pick_target(
+            plan, context_ids=tuple(context_ids), open_tasks=self._tasks.list_open()
+        )
+        if target is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "删除这件事我不做 —— 这个动作撤不回来，一句话不该有这么重的后果。\n"
+                "想让它从眼前消失，就说「把<哪一条>放下」：放下还在「全部」里，"
+                "随时能捡回来。\n"
+                "真要清掉，到 Web 的事务页里删，那儿会让你再确认一次。",
+                suggestions=CAN_DO,
+            )
+        return ChatReply(
+            ChatReplyKind.CANNOT,
+            f"「{target.title}」我不删 —— 删掉就找不回来了。\n"
+            # 不用 ``**``：飞书与终端都按纯文本渲染，星号会原样露出来（V1.343 探针里看到）。
+            f"要它先退出视线，我可以把它放下：还在「全部」里，说一句就能捡回来。\n"
+            f"真要清掉，到 Web 的事务页里删，那儿会让你再确认一次。",
+            suggestions=(f"把{target.title}放下", "全部未结束的事"),
         )
 
     def mutate(self, text: str, *, context_ids: Sequence[str] = ()) -> ChatReply:

@@ -45,6 +45,7 @@ __all__ = [
     "ReplState",
     "ReplStateStore",
     "recall_items",
+    "recall_named",
     "remember_items",
 ]
 
@@ -52,11 +53,45 @@ __all__ = [
 REPL_STATE_TTL_SECONDS = 12 * 3600
 
 
+def _pack(last_items: tuple[str, ...], named_items: tuple[str, ...]) -> str:
+    """两列指代合存一段 JSON（V1.351）。
+
+    **没有加列**：`last_items` 本来就是一列 JSON，加一个 ``named`` 键比
+    v56 迁移便宜得多，而老行（一个裸数组）读的时候照样认得出来 ——
+    数据格式的兼容写在 :func:`_unpack` 一处，比两套读写路径安全。
+    """
+    if not named_items:
+        return json.dumps(list(last_items), ensure_ascii=False)
+    return json.dumps(
+        {"last": list(last_items), "named": list(named_items)}, ensure_ascii=False
+    )
+
+
+def _unpack(raw: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """读回 ``(last, named)``；认不出的形状一律当空 —— 不抛。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return (), ()
+    if isinstance(raw, list):
+        return tuple(str(x) for x in raw), ()
+    if isinstance(raw, dict):
+        last = raw.get("last") or []
+        named = raw.get("named") or []
+        if isinstance(last, list) and isinstance(named, list):
+            return (
+                tuple(str(x) for x in last),
+                tuple(str(x) for x in named),
+            )
+    return (), ()
+
+
 class ReplState:
     """一条会话的待答状态快照。不可变。"""
 
     __slots__ = ("session_key", "pending_text", "pending_kind", "last_items",
-                 "updated_at")
+                 "named_items", "updated_at")
 
     def __init__(
         self,
@@ -65,11 +100,14 @@ class ReplState:
         pending_kind: str,
         last_items: tuple[str, ...],
         updated_at: str,
+        named_items: tuple[str, ...] = (),
     ) -> None:
         self.session_key = session_key
         self.pending_text = pending_text
         self.pending_kind = pending_kind
         self.last_items = last_items
+        #: 最近**真正提到过**的事（V1.351）：空屏不清它，因为「话还在」。
+        self.named_items = named_items
         self.updated_at = updated_at
 
     def __repr__(self) -> str:  # pragma: no cover - 调试用
@@ -93,6 +131,7 @@ class ReplStateStore:
         pending_text: str = "",
         pending_kind: str = "",
         last_items: tuple[str, ...] = (),
+        named_items: tuple[str, ...] = (),
         now: datetime.datetime | None = None,
     ) -> None:
         """写当前状态，**同一条会话覆盖**。空状态也写（覆盖掉上一份）。"""
@@ -110,7 +149,7 @@ class ReplStateStore:
                 session_key,
                 pending_text or "",
                 pending_kind or "",
-                json.dumps(list(last_items), ensure_ascii=False),
+                _pack(tuple(last_items), tuple(named_items)),
                 stamp,
             ),
         )
@@ -135,23 +174,23 @@ class ReplStateStore:
         if (now - updated).total_seconds() > REPL_STATE_TTL_SECONDS:
             return None
         try:
-            raw = json.loads(row["last_items"])
+            last, named = _unpack(row["last_items"])
         except (TypeError, ValueError):
-            return None
-        if not isinstance(raw, list):
             return None
         return ReplState(
             row["session_key"],
             row["pending_text"] or "",
             row["pending_kind"] or "",
-            tuple(str(x) for x in raw),
+            last,
             row["updated_at"],
+            named_items=named,
         )
 
     def touch_items(
         self,
         session_key: str,
         last_items: tuple[str, ...],
+        named_items: tuple[str, ...] | None = None,
         now: datetime.datetime | None = None,
     ) -> None:
         """只改「指代」这一列，**保留在等的追问**（V1.331）。
@@ -162,6 +201,15 @@ class ReplStateStore:
         「在网页上点了一下别的，回来答那句归属就被记成新事务」。
         """
         stamp = (now or datetime.datetime.now()).isoformat(timespec="seconds")
+        if named_items is None:
+            # 空屏**不清**「最近提到过的事」（V1.351）：用户问完一句今天
+            # 没排事的话，再说「刚才那个改到周五」，话还在，落点也该在。
+            row = self._conn.execute(
+                "SELECT last_items FROM repl_state WHERE session_key = ?",
+                (session_key,),
+            ).fetchone()
+            _, kept = _unpack(row["last_items"] if row is not None else "[]")
+            named_items = tuple(last_items) or kept
         self._conn.execute(
             "INSERT INTO repl_state "
             "(session_key, pending_text, pending_kind, last_items, updated_at) "
@@ -171,7 +219,7 @@ class ReplStateStore:
             "updated_at=excluded.updated_at",
             (
                 session_key,
-                json.dumps(list(last_items), ensure_ascii=False),
+                _pack(tuple(last_items), tuple(named_items)),
                 stamp,
             ),
         )
@@ -208,10 +256,34 @@ def recall_items(app, channel: str, external_key: str) -> tuple[str, ...]:
     return saved.last_items if saved is not None else ()
 
 
+def recall_named(app, channel: str, external_key: str) -> tuple[str, ...]:
+    """读回「最近真正提到过的事」（V1.351）；读不到 → 空。
+
+    与 :func:`recall_items` 的区别只有一条：**空屏不清它**。问一句「今天
+    该做什么」（今天没排事）之后再说「刚才那个改到周五」，屏幕空了，话
+    还在 —— 上一轮那份 id 正是「刚才」的落点。
+    """
+    log = getattr(app, "conversations", None)
+    if log is None:
+        return ()
+    try:
+        bound = log.by_key(channel, external_key)
+        if bound is None:
+            return ()
+        saved = ReplStateStore(app.conn).load(bound.id)
+    except Exception:  # noqa: BLE001 - 读不回就当没提到过
+        return ()
+    return saved.named_items if saved is not None else ()
+
+
 def remember_items(
     app, channel: str, external_key: str, items: tuple[str, ...] | list[str]
 ) -> None:
     """把这一轮的事务 id 记到这条线上。**只改指代，不动在等的追问**。
+
+    「最近提到过的事」由 :meth:`ReplStateStore.touch_items` 自己维护：
+    这一轮有 id 就更新它，没有就留着上一份（V1.351）—— 所以空屏之后
+    「刚才那个」仍指得到东西。
 
     失败静默：存不上退化成「下一句指代掉回兜底」，那本来就是这条路
     在 V1.331 之前的上限 —— 为存状态报错，会让用户以为自己的话丢了。

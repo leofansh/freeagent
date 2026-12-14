@@ -48,6 +48,8 @@ __all__ = [
     "RESCHEDULE",
     "Mutation",
     "apply_mutation",
+    "delete_target_hint",
+    "is_delete_request",
     "pick_target",
     "plan_mutation",
 ]
@@ -60,9 +62,21 @@ RESCHEDULE = "reschedule"
 #: 刻意**不收**「完成率」「完成了几件」这种名词/疑问用法，那由疑问道闸挡。
 _DONE_RE = re.compile(r"(标完成|标记完成|标记为完成|做完了|办完了|弄完了|搞定了|完成了|已做好)")
 
-#: 放下（放弃）。**不是删除** —— 「删掉」也走这条，落地成 `drop`：
-#: 撤销不掉的删除不该由一句口头话触发（设计文档 〇.9.3）。
-_DROP_RE = re.compile(r"(放弃|不做了|不干了|删掉|删除|取消|先放放|放一放|搁置|不用做了)")
+#: 放下（放弃）。**刻意不收「删掉 / 删除」**（V1.340）——
+#: 那两个词是「清掉，别留痕」，不是「先不做」。把它们降级成 ``drop``
+#: 是**替用户改了主意**：真机里一句「删掉这条事务」被安静执行成
+#: 「先放下了：销售周报」，两个动作的后果完全不同，而回执读起来像做成了。
+#: 删除一律走 :func:`is_delete_request` 那条路 —— 明确说不做，并给去处。
+_DROP_RE = re.compile(
+    r"(放弃|不做了|不干了|取消|先放放|放一放|放下|搁置|不用做了)"
+)
+
+#: 删除 / 清空。**这是本仓唯一一类「说出来也不做」的动作**（设计方案 〇.9.3：
+#: 后果撤不回来的动作，只在 Web 里做，且要两次点头）。
+_DELETE_WORDS = ("删掉", "删除", "清空", "清除", "移除", "全删", "都删", "delete")
+
+#: 剥关键字用（「删掉这条事务」→ 只剩虚词被清空）。
+_DELETE_RE = re.compile("|".join(_DELETE_WORDS))
 
 #: 改期。日期由 `parse_date_expr` 抽 —— 与记事的解析**同一份**。
 _RESCHEDULE_RE = re.compile(
@@ -193,6 +207,49 @@ def plan_mutation(text: str, today: date) -> Mutation | None:
             keywords=_strip_words(raw, _DROP_RE), source=raw,
         )
     return None
+
+
+def is_delete_request(text: str) -> bool:
+    """这句话是在**删**吗？是就返回 ``True``，上层一律不动手、只解释去处。
+
+    判据与 :func:`plan_mutation` 同一条疑问道闸：「这条什么时候删？」是问，
+    不是让我删。收「删掉 / 删除 / 清空 / 移除 / 全删」这一族 ——
+    它们共同的意思是「别留痕」，而 ``drop`` 是「先不做，还留着」。
+
+    **为什么单独一个函数**：这句判断的结论不是「做哪种改动」，而是
+    「这类改动不做」。混进 :func:`plan_mutation` 会让它返回一个
+    「动作 = 不做」的假动作，调用方还得再分辨一次 —— 那种设计里
+    总会有人顺手把它当 DROP 用掉，而它恰恰不能当 DROP 用。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if any(word in raw for word in _QUESTION_WORDS):
+        return False
+    return any(word in raw for word in _DELETE_WORDS)
+
+
+def delete_target_hint(text: str) -> Mutation:
+    """把一句删除请求翻译成**挑目标用**的 ``Mutation``（动作恒为 ``DROP``）。
+
+    为什么需要它：拒绝也要说清是哪一条（「「给张总回电话」我不删」比
+    「我不删」有用得多），而挑目标要用到序号 / 指代 / 标题词这三把把手 ——
+    那是 :func:`pick_target` 的活。**`action` 只用于挑，绝不用来执行**：
+    真正的执行路径是 :func:`apply_mutation`，而删除到不了那儿。
+    """
+    raw = (text or "").strip()
+    ordinal = None
+    match = _ORDINAL_RE.search(raw)
+    if match:
+        token = match.group(1)
+        ordinal = int(token) if token.isdigit() else _CN_ORDINAL.get(token)
+    return Mutation(
+        DROP,
+        ordinal=ordinal,
+        deictic=any(word in raw for word in _DEICTIC),
+        keywords=_strip_words(raw, _DELETE_RE),
+        source=raw,
+    )
 
 
 def pick_target(

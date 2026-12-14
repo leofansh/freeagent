@@ -680,6 +680,22 @@ class TaskRepo(_RepoBase):
         )
         return [self._hydrate(r) for r in rows]
 
+    def list_open_between(self, start: date, end: date) -> list[Task]:
+        """排期落在 ``[start, end]`` 且**未结束**的事（V1.346）。
+
+        「这周我得盯哪几件事」要的就是这一条：此前只有「某一天」的查询，
+        于是那句话只能被答成今天的清单 —— 问的是七天，答的是一天，
+        而且看不出来答错了。按排期升序：这一屏本来就是按天读的。
+        """
+        placeholders = ", ".join("?" * len(_OPEN_VALUES))
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE scheduled_for IS NOT NULL"
+            f" AND scheduled_for BETWEEN ? AND ? AND state IN ({placeholders})"
+            " ORDER BY scheduled_for ASC, entered_at ASC, rowid ASC",
+            (start.isoformat(), end.isoformat(), *_OPEN_VALUES),
+        )
+        return [self._hydrate(r) for r in rows]
+
     def list_open_before(self, day: date) -> list[Task]:
         """顺延候选：排期早于 ``day`` 且未结束。"""
         placeholders = ", ".join("?" * len(_TERMINAL_VALUES))

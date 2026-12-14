@@ -189,8 +189,11 @@ class TestClosedSet:
         app = _app(tmp_path, llm)
         reply = app.chat.respond("我这周有什么安排")
         assert reply.route != "chart_of_goals", "幻觉的视图名被当成了路由"
-        # 幻觉被丢弃后应回落到关键词表（今天），而不是崩掉或空壳
-        assert reply.route in {"today", "closed", None, "all", "progress"}, reply.route
+        # 幻觉被丢弃后应回落到关键词表（今天），而不是崩掉或空壳。
+        # V1.346 起「我这周有什么安排」由关键词表接进 ``week`` —— 这是
+        # **有意的行为变更**（问七天不许答成一天），不是这条用例的松动：
+        # 它量的是「幻觉名不许被当路由」，回落去哪一格仍由关键词表说了算。
+        assert reply.route in {"today", "week", "closed", None, "all", "progress"}, reply.route
 
     def test_model_cannot_widen_the_set_by_returning_a_list(self, tmp_path):
         """返回列表/嵌套结构一律当作没意见 —— 类型不是猜测的余地。"""

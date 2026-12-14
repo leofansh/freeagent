@@ -607,6 +607,13 @@ class Repl:
         #: 而 Repl 是常驻进程、自己有地方放 —— 不存的话终端和飞书里
         #: 多轮就接不上（「今天该做什么」→「第二个为什么」会掉回兜底）。
         self._last_items: list[str] = []
+        #: 最近**真正提到过**的事（V1.351）：空屏不清它。
+        #:
+        #: 「刚才那个」与「第二个」是两种指代，落点也不同：前者指「话里说过
+        #: 的那件」，后者指「屏幕上第 N 行」。共用一份 id 时，一句「今天该
+        #: 做什么」（今天没排事 → 空屏）就把「刚才」的落点一起清掉了，
+        #: 症状是「答得没错，就是接不上」，而且不报错。
+        self._named_items: list[str] = []
         #: 刚记下的那一条 ``(id, 标题)``，供「记错了」一次撤回（V1.316）。
         #:
         #: **只留一条**：能撤的窗口就是「刚刚」。留一列会变成「撤销历史」，
@@ -1191,6 +1198,23 @@ class Repl:
         return True
 
     # -- 追问状态 ----------------------------------------------------------- #
+    def _take_reply(self, reply) -> None:
+        """把 ChatService 的一轮答复落成终端/飞书的一轮（V1.342）。
+
+        三件事必须一起做，少一件都是「看着答了、下一句接不上」：
+        说出正文、把这条答复里的事务记成指代（下一个「第二个」要用）、
+        澄清时才挂按钮（正常回答挂按钮 = 每条消息都变成卡片）。
+        """
+        self._say(reply.text)
+        self._last_items = [item.task_id for item in reply.items]
+        if self._last_items:
+            self._named_items = list(self._last_items)
+        self._last_choices = (
+            tuple(reply.suggestions)
+            if reply.kind is ChatReplyKind.CLARIFY
+            else ()
+        )
+
     def _natural(self, text: str) -> bool:
         # 纯致谢 / 纯应答（「谢谢」「好的」「收到」）先接住（V1.321）：
         # 它们没有可记的内容，进分类只会换来一句「放到哪个脉络」。
@@ -1225,6 +1249,8 @@ class Repl:
             if cap is not None:
                 self._say(cap.text)
                 self._last_items = [item.task_id for item in cap.items]
+                if self._last_items:
+                    self._named_items = list(self._last_items)
                 self._last_choices = (
                     tuple(cap.suggestions)
                     if cap.kind is ChatReplyKind.CLARIFY
@@ -1246,6 +1272,28 @@ class Repl:
         if is_undo(text):
             return self._undo_last_capture()
 
+        # 正在等他确认/补一句的委派，先把这一句交回委派流程（V1.342）：
+        # 「确认」这两个字在模型眼里什么都是、也什么都不是，不能让它去猜。
+        if self._pending_delegate is not None:
+            if text.strip() in ("确认", "对", "是", "确认执行"):
+                return self._confirm_delegation()
+            return self._resume_delegation(text)
+
+        # **先问模型**（V1.342）——与 Web 同一条路、同一个顺序。
+        #
+        # 此前这里先走 ``try_view``（规则认视图），于是「帮我把所有事务清空」
+        # 被只读视图接走、回一串清单；而 Web 上同一句话会得到「删除我不做」。
+        # 两个入口两句话，用户看到的是「同一个秘书在两台机器上不一样」。
+        # 这一版把顺序对齐：模型先裁决，规则链只兜底。
+        ctx = self._build_context(text)
+        planned = self.app.chat.plan_reply(
+            text, context_ids=self._last_items, context=ctx,
+            speaker=self._speaker(), named_ids=self._named_items,
+        )
+        if planned is not None:
+            self._take_reply(planned)
+            return True
+
         # 一句话到底想干什么，必须先分清「记事 / 提问 / 改已有事务」。
         # 不分的后果很具体：问一句会建一条垃圾事务，追问之后下一句还会
         # 被当成角色名建出角色 —— 角色是组织结构，污染代价最大。
@@ -1256,7 +1304,6 @@ class Repl:
         # 就被绕过了：「全部未结束的事」没有疑问词，read_intent 判成
         # RECORD，于是这里根本不会去问，直接建出一条垃圾事务。
         # 实测就是这么发现的（见 tests/test_routing_eval.py）。
-        ctx = self._build_context(text)
         view = self.app.chat.try_view(text, context=ctx)
         if view is not None:
             self._say(view.text)
@@ -1266,11 +1313,6 @@ class Repl:
         # 委派意图**先于**记事判断 —— 「帮我改 OpenMOS 的登录」既有动作
         # 动词又像一句话，若先走记事分支就会被建成普通事务，**看着成功、
         # 实际什么都不会发生**（执行器只认 project_path 非空的行）。
-        if self._pending_delegate is not None:
-            if text.strip() in ("确认", "对", "是", "确认执行"):
-                return self._confirm_delegation()
-            return self._resume_delegation(text)
-
         if self._maybe_delegation(text):
             return True
 
@@ -1286,14 +1328,9 @@ class Repl:
             reply = self.app.chat.respond(
                 text, context_ids=self._last_items, context=ctx,
                 speaker=self._speaker(), uncertain=True,
+                named_ids=self._named_items,
             )
-            self._say(reply.text)
-            self._last_items = [item.task_id for item in reply.items]
-            self._last_choices = (
-                tuple(reply.suggestions)
-                if reply.kind is ChatReplyKind.CLARIFY
-                else ()
-            )
+            self._take_reply(reply)
             return True
         intent = guess_to_input(guess)
         if intent is InputIntent.QUESTION:
@@ -1313,21 +1350,10 @@ class Repl:
             # 拿到 suggestions 之外的多轮指代（「第二个」）。
             reply = self.app.chat.respond(
                 text, context_ids=self._last_items, context=ctx,
-                speaker=self._speaker(),
+                speaker=self._speaker(), named_ids=self._named_items,
             )
-            self._say(reply.text)
-            self._last_items = [item.task_id for item in reply.items]
-            # 供通道层（飞书）渲染**按钮卡**用。终端不读它 —— 终端本来就
-            # 能直接敲命令，给它加按钮没有意义。
-            #
-            # 只在 ``CLARIFY`` 时给：那是「我没把握，请选一个」的时刻，
-            # 也就是**唯一**值得花一次交互成本去问的时刻。
-            # 正常回答（ANSWER/RECORDED）不给，否则飞书每条消息都变成卡片。
-            self._last_choices = (
-                tuple(reply.suggestions)
-                if reply.kind is ChatReplyKind.CLARIFY
-                else ()
-            )
+            # 供通道层（飞书）渲染**按钮卡**用（由 :meth:`_take_reply` 统一给）。
+            self._take_reply(reply)
             return True
         if intent is InputIntent.MUTATE:
             # V1.339：改已有的一条**真做**（完成 / 放下 / 改期），与 Web 走
@@ -1335,15 +1361,9 @@ class Repl:
             # 死胡同，而且顺手教了三行命令 —— 飞书里没有命令行可打。
             reply = self.app.chat.respond(
                 text, context_ids=self._last_items, context=ctx,
-                speaker=self._speaker(),
+                speaker=self._speaker(), named_ids=self._named_items,
             )
-            self._say(reply.text)
-            self._last_items = [item.task_id for item in reply.items]
-            self._last_choices = (
-                tuple(reply.suggestions)
-                if reply.kind is ChatReplyKind.CLARIFY
-                else ()
-            )
+            self._take_reply(reply)
             return True
         existing = self.app.roles.list_roles()
         if not existing:
@@ -1384,14 +1404,9 @@ class Repl:
             reply = self.app.chat.respond(
                 line, context_ids=self._last_items,
                 context=self._build_context(line), speaker=self._speaker(),
+                named_ids=self._named_items,
             )
-            self._say(reply.text)
-            self._last_items = [item.task_id for item in reply.items]
-            self._last_choices = (
-                tuple(reply.suggestions)
-                if reply.kind is ChatReplyKind.CLARIFY
-                else ()
-            )
+            self._take_reply(reply)
             self._pending = pending
             return True
 
@@ -1760,6 +1775,9 @@ class Repl:
         # 指代列表里还挂着这条的话要摘掉，否则下一句「第二个」会指到已删除的。
         if task_id in self._last_items:
             self._last_items = [i for i in self._last_items if i != task_id]
+        # 「最近提到过」也要摘：撤掉的那条已经不在库里，再指过去只会找不到。
+        if task_id in self._named_items:
+            self._named_items = [i for i in self._named_items if i != task_id]
         self._say(f"撤掉了：{title}")
         self._say(tail)
         return True
@@ -4008,6 +4026,7 @@ class Repl:
         伸手进私有名要不得。
         """
         self._last_items = []
+        self._named_items = []
         self._pending = None
         self._plan = []
         self._last_plan_confirm = ()
@@ -4110,6 +4129,9 @@ class Repl:
         if saved.last_items and not self._last_items:
             self._last_items = list(saved.last_items)
             restored = True
+        if saved.named_items and not self._named_items:
+            self._named_items = list(saved.named_items)
+            restored = True
         return restored
 
     def _persist_state(self) -> None:
@@ -4121,7 +4143,11 @@ class Repl:
         """
         pending = self._pending
         key = self._state_key(
-            create=pending is not None or bool(self._last_items)
+            create=(
+                pending is not None
+                or bool(self._last_items)
+                or bool(self._named_items)
+            )
         )
         if not key:
             return
@@ -4134,6 +4160,7 @@ class Repl:
                     pending_text=pending.text if pending is not None else "",
                     pending_kind=pending.kind if pending is not None else "",
                     last_items=tuple(self._last_items),
+                    named_items=tuple(self._named_items),
                 )
         except Exception:  # noqa: BLE001 - 存不上退化成「本进程内有效」
             pass

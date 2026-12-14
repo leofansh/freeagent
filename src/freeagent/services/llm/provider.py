@@ -230,6 +230,15 @@ _RECORD_TIME_MARKS = (
 # 注意：不收单字「得」——它会被子串命中「觉得 / 心得 / 得到」，把
 # 「你觉得呢」这类反问误判成有时间标记的事务（真机误记成等候事务）。
 
+#: 问句的**句尾**。见 :func:`is_confidently_recordable` 里那条负向判据。
+_ASK_TAILS = ("呢", "吗", "么", "？", "?")
+
+#: 只出现在问句里的词（**不是**「进展 / 情况」这类既能问也能当任务名的词）。
+_ASK_WORDS = (
+    "什么时候", "多久", "多少", "几点", "哪儿", "哪里", "多少钱",
+    "是不是", "有没有", "能不能", "要不要", "为什么",
+)
+
 
 def is_confidently_recordable(text: str) -> bool:
     """这句话**像是**一件要记的事吗？**不通过就应当反问，而不是记下。**
@@ -266,6 +275,22 @@ def is_confidently_recordable(text: str) -> bool:
     # 纯暂缓表态同样不是要记的事：不进归属追问、不落库（与招呼对称）。
     if is_deferred(stripped):
         return False
+    # **问句的形状先否掉**（V1.340）。
+    #
+    # 真机实测：「这周的周报呢」被记成了一条叫「这周的周报呢」的事务。
+    # 它命中的是下面的时间标记（「这周」）—— 而那三个信号都是**正向**的，
+    # 正向表天生分不清「这周要交的周报」和「这周的周报呢？」：差别只在
+    # **句尾那一个字**，以及有没有一个要他动手的动词。
+    #
+    # 所以这里加一条**负向**判据，且只在没有任务动词时才生效 ——
+    # 「记得问张总什么时候签」以动词开头，照样记；「什么时候签」不记。
+    # 负向表的风险是不再记真任务，故判据收得很窄：只看句尾（呢/吗/？）
+    # 与几个只出现在问句里的疑问词。
+    if not stripped.startswith(_TASK_VERB_PREFIXES):
+        if stripped.rstrip("。.，, ").endswith(_ASK_TAILS):
+            return False
+        if any(word in stripped for word in _ASK_WORDS):
+            return False
     if stripped.startswith(_TASK_VERB_PREFIXES):
         return True
     if any(mark in stripped for mark in _RECORD_TIME_MARKS):
