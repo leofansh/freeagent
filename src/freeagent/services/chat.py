@@ -556,7 +556,9 @@ _WEEKDAY_NUMBERS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, 
 _DAY_PAIR_WINDOW = 8
 
 
-def _contradicts_itself(spoken: str, today: date) -> bool:
+def _contradicts_itself(
+    spoken: str, today: date, coexist: Sequence[date] = ()
+) -> bool:
     """同一句里两个日子说法互相矛盾（V1.350 Web 实测）。
 
     实测原话：「另一件是 **12 月 18 日明天** 上午十点跟张总对预算」——
@@ -567,6 +569,10 @@ def _contradicts_itself(spoken: str, today: date) -> bool:
     判据：挨着的两个日子说法解析到不同的一天。放行条件写在前面 ——
     只要有一个解析结果等于那个绝对日期，就是同一天的两种说法
     （「12 月 16 日，也就是周三」）。
+
+    ``coexist`` 是调用方声明的「这一句本来就该有两个日子」（V1.353）：
+    「原来周三，改到 12 月 18 日」不是矛盾，是改期的全部信息。落在
+    ``coexist`` 里的日子一律放行，之外的照样打回。
     """
     dates = [
         date(today.year, int(m.group(1)), int(m.group(2)))
@@ -574,6 +580,7 @@ def _contradicts_itself(spoken: str, today: date) -> bool:
     ]
     if not dates:
         return False
+    allowed = set(coexist)
     for match in _FULL_DATE_RE.finditer(spoken):
         try:
             exact = date(today.year, int(match.group(1)), int(match.group(2)))
@@ -583,15 +590,83 @@ def _contradicts_itself(spoken: str, today: date) -> bool:
             max(0, match.start() - _DAY_PAIR_WINDOW) : match.end() + _DAY_PAIR_WINDOW
         ]
         for word, offset in _RELATIVE_DAYS:
-            if word in window and today + timedelta(days=offset) != exact:
+            other = today + timedelta(days=offset)
+            if word in window and other != exact and other not in allowed:
                 return True
         for match_weekday in _WEEKDAY_IN_TEXT_RE.finditer(window):
             number = _WEEKDAY_NUMBERS[match_weekday.group(1)]
             # 「周三」在一个 7 天窗口里指哪天本来就含糊，所以只判「这一天
             # 有没有可能是个周三」—— 是就不算矛盾。
             if (exact - today).days % 7 != (number - today.weekday()) % 7:
-                return True
+                if not any(d.weekday() == number for d in allowed):
+                    return True
     return False
+
+
+#: 「原来」那半句里有这些标记之一，就算回收了旧日子（V1.353）。
+_OLD_DAY_MARKERS = ("原来", "原本", "本来", "之前", "改前", "原先")
+
+
+def _drops_the_old_day(
+    spoken: str, old_words: Sequence[str], new_words: str = ""
+) -> bool:
+    """改期只说新日子、把「原来哪天」整块吞掉了（V1.353 Web 实测）。
+
+    ``old_words`` 为空表示这句不是在改期，不归这里管。判「说了」有两路：
+    出现「原来 / 本来 / 之前」这类标记，或者原来那天的说法落在**新日子
+    之前**（「原来是明天，改到 12 月 18 日」）。
+
+    位置这一条是必须的 —— 实测那句是「改到 12 月 18 日了，明天 15:00
+    到点提醒你」：旧日子确实出现了，可它出现在后半句，说的是提醒没挪，
+    前半句照样只有新日子。只查「在不在」会把它放过去。
+    """
+    words = [w for w in old_words if w and w not in ("还没排期", "没排期")]
+    if not words:
+        return False
+    if any(marker in spoken for marker in _OLD_DAY_MARKERS):
+        return False
+    end = spoken.find(new_words) if new_words else -1
+    if end < 0:
+        end = len(spoken)
+    return not any(w in spoken[:end] for w in words)
+
+
+def gap_for(words: str) -> str:
+    """「改到周三」不空格，「改到 12 月 18 日」要空格 —— 中文里那是两句话。"""
+    return "" if words in ("今天", "明天", "昨天") else " "
+
+
+#: 声称「动过」的说法。事实里明写「还是那天」时，这些一个都不能出现。
+_MOVE_WORDS = ("原来", "改成", "改到", "挪到", "调到")
+
+
+def _claims_a_move(spoken: str) -> bool:
+    """那天本来就没变，模型却说成「原来…改到…」（V1.353）。
+
+    实测：「改到周五那天」时这条已经排在 12 月 18 日，事实里只有「还是
+    12 月 18 日」；模型照着标题里那个「明天」写出「原来是明天下午三点，
+    改到 12 月 18 日了」—— 一件没动过的事被说成挪了一天。
+    """
+    return any(word in spoken for word in _MOVE_WORDS)
+
+
+def _reschedule_line(before: Task, after: Task, today: date) -> str:
+    """改期那一句：**从哪天挪到哪天**（V1.353）。
+
+    只报新日子的毛病不在于短，在于**用户没法判断**：他记得那件事本来
+    安排在别处，可具体哪天得回去翻 —— 于是每一次改期都变成一次核对。
+    """
+    old = before.scheduled_for
+    new_words = speak_day(after.scheduled_for, today) if after.scheduled_for else "没排期"
+    if old is None:
+        return f"「{after.title}」原来没排期，改到{gap_for(new_words)}{new_words}了。"
+    old_words = speak_day(old, today)
+    if old == after.scheduled_for:
+        return f"「{after.title}」本来就排在{gap_for(old_words)}{old_words}，还是那天。"
+    return (
+        f"「{after.title}」原来是{gap_for(old_words)}{old_words}，"
+        f"改到{gap_for(new_words)}{new_words}了。"
+    )
 
 
 #: 一屏里有几条时，模型爱把答复写成「1. … 2. …」。提示词里写着不许用列表
@@ -727,6 +802,9 @@ class ChatService:
         asked: str = "",
         hint: str = "",
         clarify: bool = False,
+        coexist: Sequence[date] = (),
+        old_words: Sequence[str] = (),
+        new_words: str = "",
     ) -> ChatReply:
         """把一屏**算好的事实**交给模型说成人话（V1.343）。
 
@@ -742,6 +820,11 @@ class ChatService:
         ``hint`` 是「可以提的一句建议」——只给一句。V1.343 之前这一屏印的是
         「下一步：先说清楚…；先说清楚…；先说清楚…」，那是把内部检查清单
         印给用户看，模型可以选择一句都不提。
+
+        ``coexist`` 是**这一句里可以同时出现**的几个日子（V1.353）：改期
+        那句天然含「原来哪天」和「改到哪天」，不先声明就会被
+        :func:`_contradicts_itself` 当自相矛盾打回。``old_words`` 是原来
+        那天的说法，用来查模型有没有把「原来」那半句吞掉。
         """
         if not self.voice_mode or not reply.text:
             return reply
@@ -767,6 +850,7 @@ class ChatService:
         # 原料优先给**表**（V1.347）：一句话要它自己反解出哪个字是日期，
         # 一张表则是「什么时候 = 明天上午十点」，照抄就行。
         source = reply.facts if reply.facts else reply.text
+        no_change = any(label == "还是" for label, _ in reply.facts)
         source_text = (
             "\n".join(v for _, v in reply.facts) if reply.facts else reply.text
         )
@@ -798,7 +882,9 @@ class ChatService:
             or _promises_a_reminder(spoken, reminder_text)
             or _leaks_iso_date(spoken)
             or _invents_a_day(spoken, source_text)
-            or _contradicts_itself(spoken, self._clock.today())
+            or _contradicts_itself(spoken, self._clock.today(), coexist)
+            or _drops_the_old_day(spoken, old_words, new_words)
+            or (no_change and _claims_a_move(spoken))
             or _drops_the_day(asked, spoken, source_text)
             or _is_a_list(spoken)
             or _dodges_the_question(
@@ -966,12 +1052,62 @@ class ChatService:
             self._tasks, task, change,
             self._lock if self._lock is not None else _NULL_LOCK,
         )
+        if change.action == RESCHEDULE:
+            return self._moved_reply(task, after, text)
         return ChatReply(
             ChatReplyKind.ANSWER,
-            self._mutation_sentence(after, change, self._clock.today()),
+            self._mutation_sentence(task, after, change, self._clock.today()),
             items=(self._detail_item(after),),
             suggestions=("今天该做什么",),
             task_id=after.id,
+        )
+
+    def _moved_reply(self, before: Task, after: Task, text: str) -> ChatReply:
+        """改期说完新日子，还得回收**原来哪天**（V1.353 Web 实测）。
+
+        实测原话：「改到 12 月 18 日了：「跟张总对预算」。」—— 新日子对，
+        但老板要判断的是**这一挪是不是他想要的挪动**，而这就得同时看见
+        「原来哪天」。少了一半，他只能自己翻回去核，等于没改。
+
+        另一处：这句天然含两个日子，:func:`_contradicts_itself` 会把它当
+        「自相矛盾」打回，所以下面把这两天作为 ``coexist`` 明确放行。
+        """
+        today = self._clock.today()
+        old, new = before.scheduled_for, after.scheduled_for
+        old_words = speak_day(old, today) if old is not None else "还没排期"
+        new_words = speak_day(new, today) if new is not None else "没排期"
+        same = old is not None and old == new
+        if same:
+            # 改到的那天就是它本来那天：没有「原来」可说。塞两格一模一样的
+            # 日子进去，实测模型会说成「原来是 12 月 18 日，改到 12 月 18 日」。
+            facts = [
+                ("这一件", after.title),
+                ("还是", new_words),
+            ]
+        else:
+            facts = [
+                ("这一件", after.title),
+                ("原来", old_words),
+                ("改到", new_words),
+            ]
+        if after.reminder_time is None:
+            facts.append(("提醒", _NO_REMINDER))
+        else:
+            facts.append(("提醒", self._stamp(after.reminder_time)))
+        reply = ChatReply(
+            ChatReplyKind.ANSWER,
+            _reschedule_line(before, after, today),
+            items=(self._detail_item(after),),
+            suggestions=("今天该做什么",),
+            task_id=after.id,
+            facts=tuple(facts),
+        )
+        return self._maybe_voice(
+            reply,
+            asked=text,
+            coexist=tuple(d for d in (old, new) if d is not None),
+            old_words=() if same else (old_words,),
+            new_words=new_words,
         )
 
     def _first_hint(self, task: Task) -> str:
@@ -2490,7 +2626,7 @@ class ChatService:
         )
         return ChatReply(
             ChatReplyKind.RECORDED,
-            self._mutation_sentence(after, plan, self._clock.today()),
+            self._mutation_sentence(target, after, plan, self._clock.today()),
             items=(self._detail_item(after),),
             task_id=after.id,
         )
@@ -2527,23 +2663,23 @@ class ChatService:
         )
 
     @staticmethod
-    def _mutation_sentence(task: Task, plan: Mutation, today) -> str:
+    def _mutation_sentence(before: Task, after: Task, plan: Mutation, today) -> str:
         """改完说什么：**落了哪一条 + 变成了什么样**，两件都要（V1.339）。
 
         「改好了」不够 —— 用户得能确认动的是不是他那件事；也只有说清
         「还在全部里」，用户才知道 `drop` 不是删除（撤得回来）。
+
+        V1.353 起签名收成 ``before``/``after`` 两个任务：改期要把**原来
+        哪天**说出来，而哪天原来是只有改之前那条才知道的事。
         """
         if plan.action == DROP:
             return (
-                f"先放下了：「{task.title}」—— 它还在「全部」里，"
+                f"先放下了：「{after.title}」—— 它还在「全部」里，"
                 "想捡回来说一句就行。"
             )
-        if plan.action == RESCHEDULE and plan.when is not None:
-            words = speak_day(plan.when, today)
-            # 「改到今天」不空格，「改到 9 月 30 日」要空格 —— 中文里那是两句话。
-            gap = "" if words in ("今天", "明天", "昨天") else " "
-            return f"改到{gap}{words}了：「{task.title}」。"
-        return f"标完成了：「{task.title}」。"
+        if plan.action == RESCHEDULE:
+            return _reschedule_line(before, after, today)
+        return f"标完成了：「{after.title}」。"
 
     def _cannot_mutate(self, _text: str) -> ChatReply:
         # V1.339：这段话此前是「改排期 /today-pin <id> <日期>｜放弃 /drop <id>」

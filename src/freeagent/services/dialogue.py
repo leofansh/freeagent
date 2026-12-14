@@ -344,10 +344,22 @@ def parse_plan(payload: object, *, open_tasks: Sequence[Any]) -> TurnPlan | None
         reply = ""
     reply = _humanize_dates(reply.strip())[:600]
 
-    try:
-        confidence = float(payload.get("confidence", 0.0))
-    except (TypeError, ValueError):
-        confidence = 0.0
+    raw_confidence = payload.get("confidence")
+    if raw_confidence is None or raw_confidence == "":
+        # 没写 ≠ 拿不准（V1.353 Web 实测）。「改到周五那天」那次模型返回了
+        # 完整的 move/target/when，却**省掉了 confidence 一格**，于是默认
+        # 0.0，低置信闸把它退回澄清 —— 一句再清楚不过的话被问「哪一条」。
+        # 置信度是它用来表达犹豫的格子，空着就按「这一格它没意见」处理：
+        # 只有**指哪条、改到哪天**都落实了才给及格分，否则仍是 0（会问）。
+        settled = (verb not in _NEEDS_TARGET or bool(target)) and (
+            verb != "reschedule" or when is not None
+        )
+        confidence = 0.7 if settled else 0.0
+    else:
+        try:
+            confidence = float(raw_confidence)
+        except (TypeError, ValueError):
+            confidence = 0.0
 
     # 「同一句话里的另外几件」（V1.352）。只收字符串，空串与非字符串一律丢；
     # 上限 3 条 —— 再多就不是「一口气交代两件」，是让模型去切一整份清单。
@@ -435,7 +447,10 @@ SPEAK_SYSTEM = (
     "9. 日子一律**照抄**事实里给的写法（「明天」「12 月 18 日」），不许自己换算："
     "不许把「明天」说成「后天」，也不许凭空补一个日子。\n"
     "10. 他问的是哪个日子，第一句就答那个日子，别拿另一件事顶上：问「什么时候到期」"
-    "就先说「明天十点截止」，不许说成「明天到点提醒你」—— 截止和提醒是两件事。"
+    "就先说「明天十点截止」，不许说成「明天到点提醒你」—— 截止和提醒是两件事。\n"
+    "11. 表里同时有「原来」和「改到」两格，就是**改期**：两个日子都要说，"
+    "先说原来哪天、再说改成哪天（「原来是明天，改到 12 月 18 日」）。"
+    "只说新日子等于让他自己去核这是不是他想要的挪动。"
 )
 
 

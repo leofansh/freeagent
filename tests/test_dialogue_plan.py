@@ -289,6 +289,45 @@ class TestThroughTheService:
         assert reply.kind.value == "clarify"
         assert "哪天" in reply.text
 
+    def test_the_receipt_names_the_day_it_came_from(self, two):
+        """改期回执要同时给「原来哪天」和「改到哪天」（V1.353）。"""
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-18", "confidence": 0.9,
+        })
+        reply = app.chat.respond("改到周五")
+        assert reply.text.index("明天") < reply.text.index("12 月 18 日")
+        assert dict(reply.facts)["原来"] == "明天"
+
+    def test_it_moves_the_reminder_with_the_day(self, two):
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        app.tasks.set_reminder_time(report.id, datetime(2026, 12, 15, 15, 0))
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-18", "confidence": 0.9,
+        })
+        app.chat.respond("改到周五")
+        saved = app.tasks.get(report.id)
+        assert saved.reminder_time == datetime(2026, 12, 18, 15, 0)
+
+    def test_a_settled_plan_without_confidence_is_not_a_clarify(self, two):
+        """模型省掉 confidence 一格 ≠ 它拿不准（V1.353 Web 实测）。"""
+        app, report, _ = two
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8], "when": "2026-12-18",
+        })
+        reply = app.chat.respond("改到周五那天")
+        assert reply.kind.value != "clarify", reply.text
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 18)
+
+    def test_a_plan_that_names_nothing_still_asks(self, two):
+        app, _, _ = two
+        _wire(app, {"move": "complete"})
+        assert app.chat.respond("把它标完成").kind.value == "clarify"
+
     def test_reschedule_with_a_day_writes_it(self, two):
         app, report, _ = two
         _wire(app, {

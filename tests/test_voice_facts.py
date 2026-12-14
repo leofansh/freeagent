@@ -366,6 +366,84 @@ class TestTwoDaysInOneBreath:
         assert not _contradicts_itself("明天上午十点跟张总对预算。", date(2026, 12, 14))
 
 
+class TestTheOldDayIsRecycled:
+    """改期那句必须把「原来哪天」也说回来（V1.353 Web 实测）。
+
+    实测原话：「给张总回电话那件，改到 12 月 18 日了，明天 15:00 到点
+    提醒你。」—— 新日子对，旧日子也「出现了」，可它出现在后半句（说的是
+    提醒没挪）。前半句只剩新日子，老板判断不了这一挪是不是他要的挪动。
+    """
+
+    def test_the_old_day_before_the_new_one_is_fine(self):
+        from freeagent.services.chat import _drops_the_old_day
+
+        assert not _drops_the_old_day(
+            "原来是明天，改到 12 月 18 日了。", ("明天",), "12 月 18 日"
+        )
+        assert not _drops_the_old_day(
+            "明天那件挪到 12 月 18 日。", ("明天",), "12 月 18 日"
+        )
+
+    def test_the_old_day_only_after_the_new_one_is_dropped(self):
+        from freeagent.services.chat import _drops_the_old_day
+
+        assert _drops_the_old_day(
+            "改到 12 月 18 日了，明天 15:00 到点提醒你。",
+            ("明天",),
+            "12 月 18 日",
+        )
+
+    def test_a_marker_word_counts_as_recycling(self):
+        from freeagent.services.chat import _drops_the_old_day
+
+        assert not _drops_the_old_day(
+            "这件本来排在周三，现在改到 12 月 18 日。", ("周三",), "12 月 18 日"
+        )
+
+    def test_not_a_reschedule_is_out_of_scope(self):
+        from freeagent.services.chat import _drops_the_old_day
+
+        assert not _drops_the_old_day("记下了，明天十点对预算。", (), "")
+
+
+class TestTwoDaysInOneSentenceIsAllowed:
+    """改期那句天然含两个日子 —— 不许被当成自相矛盾打回（V1.353）。"""
+
+    def test_the_pair_is_let_through_when_declared(self):
+        from datetime import date
+
+        from freeagent.services.chat import _contradicts_itself
+
+        today = date(2026, 12, 14)  # 周一；明天 12/15，周五 12/18
+        spoken = "原来是明天，改到 12 月 18 日了。"
+        assert _contradicts_itself(spoken, today), "没说清时仍然算矛盾"
+        assert not _contradicts_itself(
+            spoken, today, (date(2026, 12, 15), date(2026, 12, 18))
+        )
+
+    def test_a_third_day_is_still_refused(self):
+        from datetime import date
+
+        from freeagent.services.chat import _contradicts_itself
+
+        today = date(2026, 12, 14)
+        assert _contradicts_itself(
+            "后天，改到 12 月 18 日了。",
+            today,
+            (date(2026, 12, 15), date(2026, 12, 18)),
+        )
+
+
+class TestNoChangeIsNotAMove:
+    """本来就那天，不许说成「从…改到…」（V1.353 Web 实测）。"""
+
+    def test_claiming_a_move_is_caught(self):
+        from freeagent.services.chat import _claims_a_move
+
+        assert _claims_a_move("原来是明天下午三点，改到 12 月 18 日了。")
+        assert not _claims_a_move("本来就排在 12 月 18 日，还是那天。")
+
+
 class TestItSoundsLikeAMemoNotACatalog:
     """两件以上的答复不许写成目录（V1.350 Web 实测）。
 

@@ -303,7 +303,14 @@ def apply_mutation(tasks: Any, task: Any, mutation: Mutation, lock: Any) -> Any:
 
     * ``DONE`` → :meth:`TasksService.complete`；
     * ``DROP`` → :meth:`TasksService.drop`（放弃，撤得回来；**不删**）；
-    * ``RESCHEDULE`` → :meth:`TasksService.schedule`。
+    * ``RESCHEDULE`` → :meth:`TasksService.schedule`，并把**一次性提醒**
+      按同一个时刻搬到新日子（V1.353）。
+
+    最后这一步是被实测逼出来的：一句「改到周五」之后，排期挪到了 12 月 18 日，
+    提醒还留在**明天 15:00** —— 明天照样响，周五什么都不会响。用户看见的
+    回执写着「改到 12 月 18 日了」，就再也不会回来核，这条事务等于废了。
+    只搬**日期**、不动**时刻**：他改的是哪天办，不是几点。
+    重复提醒规则（``reminder_rule``）不在这里搬，它自己算下一次。
     """
     with lock:
         if mutation.action is DONE:
@@ -311,5 +318,20 @@ def apply_mutation(tasks: Any, task: Any, mutation: Mutation, lock: Any) -> Any:
         if mutation.action is DROP:
             return tasks.drop(task.id)
         if mutation.action is RESCHEDULE and mutation.when is not None:
-            return tasks.schedule(task.id, mutation.when)
+            saved = tasks.schedule(task.id, mutation.when)
+            reminder = saved.reminder_time
+            if (
+                reminder is not None
+                and saved.reminder_rule is None
+                and reminder.date() != mutation.when
+            ):
+                saved = tasks.set_reminder_time(
+                    task.id,
+                    reminder.replace(
+                        year=mutation.when.year,
+                        month=mutation.when.month,
+                        day=mutation.when.day,
+                    ),
+                )
+            return saved
     return task

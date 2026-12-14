@@ -183,6 +183,64 @@ class TestApply:
         assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 17)
 
 
+@pytest.fixture
+def mine(app):
+    """一条排好的事：明天下午三点提醒（改期测试都用它）。"""
+    role = app.roles.create("工作", note="")
+    task = app.tasks.create("跟张总对预算", [role.id])
+    app.tasks.schedule(task.id, date(2026, 12, 15))
+    return app, app.tasks.get(task.id)
+
+
+class TestRescheduleCarriesTheReminder:
+    """改期把**提醒**一起搬过去（V1.353）。
+
+    实测：一句「改到周五」之后，排期是 12 月 18 日，提醒还留在**明天
+    15:00** —— 明天照样响、周五什么都不会响。回执写着「改到 12 月 18 日
+    了」，用户就再不会回来核，这条事务等于废了。
+    """
+
+    def test_the_reminder_follows_the_day(self, mine):
+        app, task = mine
+        app.tasks.set_reminder_time(task.id, datetime(2026, 12, 15, 15, 0))
+        saved = apply_mutation(
+            app.tasks, app.tasks.get(task.id),
+            plan_mutation("改到周五", TODAY), app.lock,
+        )
+        assert saved.scheduled_for == date(2026, 12, 18)
+        assert saved.reminder_time == datetime(2026, 12, 18, 15, 0), (
+            "日期跟着走，时刻不许动 —— 他改的是哪天办，不是几点"
+        )
+
+    def test_a_task_without_a_reminder_stays_without_one(self, mine):
+        app, task = mine
+        saved = apply_mutation(
+            app.tasks, app.tasks.get(task.id),
+            plan_mutation("改到周五", TODAY), app.lock,
+        )
+        assert saved.reminder_time is None
+
+class TestTheReplySaysBothDays:
+    """回执要同时给「原来哪天」和「改到哪天」（V1.353）。"""
+
+    def test_the_template_names_the_old_day_first(self, mine):
+        app, task = mine
+        reply = app.chat.respond("把它改到周五", context_ids=[task.id])
+        assert "原来是明天" in reply.text, reply.text
+        assert "12 月 18 日" in reply.text, reply.text
+        assert reply.text.index("明天") < reply.text.index("12 月 18 日"), (
+            "先说原来哪天 —— 读的人才能立刻判断这一挪对不对"
+        )
+
+    def test_landing_on_the_same_day_is_not_a_move(self, mine):
+        """本来就排在周五：只说「还是那天」，不许编出一段「从…改到…」。"""
+        app, task = mine
+        app.tasks.schedule(task.id, date(2026, 12, 18))
+        reply = app.chat.respond("把它改到周五", context_ids=[task.id])
+        assert "原来" not in reply.text and "改到" not in reply.text, reply.text
+        assert "12 月 18 日" in reply.text
+
+
 class TestThroughTheChat:
     """三个入口走同一个 :meth:`ChatService.mutate`。"""
 
