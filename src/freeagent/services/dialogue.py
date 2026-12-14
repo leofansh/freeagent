@@ -173,6 +173,15 @@ class TurnPlan:
     confidence: float = 0.0
     scope: str = ""
     aspect: str = ""
+    #: 同一句话里**另外那几件**（V1.352）。
+    #:
+    #: 「明天上午十点跟张总对预算，下午三点把材料发给财务」是两件事，不是
+    #: 一件长标题。V1.351 之前它被记成一条 —— 而且提醒只按第一个时间设，
+    #: 用户在十点被叫醒一次，三点那件**永远不响**。
+    #:
+    #: 每条是**原话片段**（不是提炼过的标题）：日期与钟点要从片段里自己解析，
+    #: 改写过就把「下午三点」改没了，那正是要保住的东西。
+    also: tuple[str, ...] = ()
 
     @property
     def move(self) -> str:
@@ -246,7 +255,8 @@ def build_messages(
         "\n\n只输出 JSON，不要解释："
         '{"move":"<上面某一格>","scope":"<show 才填>","aspect":"<scope=task 才填>",'
         '"target":"<事务 id 前 8 位，不需要就留空>",'
-        '"when":"<YYYY-MM-DD，只有改期需要>","reply":"<只有 reply/clarify 需要，'
+        '"when":"<YYYY-MM-DD，只有改期需要>","also":["<同一句里的第二件事，'
+        '原话片段，最多 3 条>"],"reply":"<只有 reply/clarify 需要，'
         '一两句人话>","confidence":0.0}\n'
         "规矩：\n"
         "1. 用户问的是**信息**（今天干什么、这周有哪些、在等什么、某条进展/原因/到期）"
@@ -261,8 +271,13 @@ def build_messages(
         "「还有个事，明天上午十点跟张总对一下预算」不是分不清，那就是 record。\n"
         "5. 「刚才那个」「上一条」「刚说的那件」指的是**最近提到过的事**那块，"
         "不是刚看到的那一屏；两处都没有才选 clarify。\n"
-        "6. reply 里不许出现命令（/xxx），用户读不懂。\n"
-        "7. 用户要**删掉**东西时选 delete，不要自己承诺「我来删」——删不删由程序说了算。"
+        "6. 一句话里交代了**几件事**，就选 record 并把**其余的**原话片段放进 also"
+        "（最多 3 条，每条带上它自己的时间，别改写）："
+        "「明天上午十点跟张总对预算，下午三点把材料发给财务」是第一件 + also 一条。"
+        "只有**两件以上独立的事**才拆；同一件事的补充说明（「…，让他在群里发一下」）"
+        "不拆，留在主句里。\n"
+        "7. reply 里不许出现命令（/xxx），用户读不懂。\n"
+        "8. 用户要**删掉**东西时选 delete，不要自己承诺「我来删」——删不删由程序说了算。"
     )
     user = (f"最近的对话：\n{context}\n\n" if context else "") + f"用户说：{text}"
     if speaker:
@@ -334,6 +349,24 @@ def parse_plan(payload: object, *, open_tasks: Sequence[Any]) -> TurnPlan | None
     except (TypeError, ValueError):
         confidence = 0.0
 
+    # 「同一句话里的另外几件」（V1.352）。只收字符串，空串与非字符串一律丢；
+    # 上限 3 条 —— 再多就不是「一口气交代两件」，是让模型去切一整份清单。
+    also: list[str] = []
+    raw_also = payload.get("also")
+    if isinstance(raw_also, (list, tuple)):
+        for item in raw_also:
+            if not isinstance(item, str):
+                continue
+            piece = item.strip()
+            # 与主句一模一样的片段是重复，不是第二件事。
+            if piece and piece != payload.get("text") and piece not in also:
+                also.append(piece[:200])
+    elif isinstance(raw_also, str) and raw_also.strip():
+        also.append(raw_also.strip()[:200])
+    if verb != "record":
+        # 只有「记一条」才有第二件；别的动作收到 also 说明模型串了行，丢掉。
+        also = []
+
     return TurnPlan(
         verb=verb,
         target=target,
@@ -342,6 +375,7 @@ def parse_plan(payload: object, *, open_tasks: Sequence[Any]) -> TurnPlan | None
         confidence=max(0.0, min(1.0, confidence)),
         scope=scope,
         aspect=aspect,
+        also=tuple(also[:3]),
     )
 
 

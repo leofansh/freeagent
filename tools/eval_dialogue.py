@@ -135,6 +135,13 @@ CASES: list[dict] = [
         "kind": "recorded",
         "forbid": ["还是想让我查"],
     },
+    {
+        "name": "一句话两件事要分成两条",
+        "say": "明天上午十点跟张总对预算，下午三点把材料发给财务",
+        "kind": "recorded",
+        "must": ["预算", "财务"],
+        "forbid": ["2026-"],
+    },
 ]
 
 

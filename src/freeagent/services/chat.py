@@ -390,6 +390,20 @@ _ARTIFACT_STATUS_LABEL = {
     ArtifactStatus.SUPERSEDED: "被取代",
 }
 
+def _strip_also(text: str, also: Sequence[str]) -> str:
+    """主句里去掉「另外那几件」的原话（V1.352）。
+
+    只认**原话是子串**这一种情况：模型把第二件改写过一个字，这里就什么都不做 ——
+    留一条长标题是可恢复的小瑕疵，把它没说的字删掉则是在改用户的话。
+    """
+    out = text
+    for piece in also:
+        if piece and piece in out:
+            out = out.replace(piece, "", 1)
+    cleaned = out.strip(" \t，,、；;。：:")
+    return cleaned or text
+
+
 def _follow_up_sentence(title: str) -> str:
     """「这条接下来怎么安排」——按钮上的句子，用标题点名（V1.342）。
 
@@ -842,6 +856,12 @@ class ChatService:
         # 而按「已在屏上就剔掉」去重的写法会让这一块整块消失 —— 于是模型读到
         # 的是「最近没提到过别的事」，反而答不上「刚才那条是哪天」（实测）。
         named = [t for t in (self._repo.get(i) for i in named_ids) if t is not None]
+        if not on_screen and named:
+            # 屏幕是空的，但话里有东西 —— 「第二个」这时只能指刚才说过的那些
+            # （V1.352）。否则会掉进澄清：用户刚记完两件，问「第二个什么时候
+            # 到期」，得到的是一句「我没把握」（实测），而他屏幕上明明还有
+            # 那两张卡。有屏时**不用**它顶替：屏幕才是用户此刻看到的那份。
+            on_screen = list(named)
         system, user = build_messages(
             text,
             today=self._clock.today(),
@@ -907,7 +927,7 @@ class ChatService:
         # 得到的却是一句反问，这正是「像工具不像秘书」的那种时刻。
         # 记错的代价是**可逆的**（放下就撤），比丢掉一件真事小得多。
         if move == "record":
-            return self._record(text)
+            return self._record(text, plan.also)
 
         # 以下是**改已有的一条**。这里才用置信度兜底：改错一条比多问一句贵得多。
         if plan.confidence < self.plan_min_confidence:
@@ -1756,7 +1776,14 @@ class ChatService:
         return replace(reply, route=route, inferred=inferred)
 
     # -- 记事 ---------------------------------------------------------------- #
-    def _record(self, text: str) -> ChatReply:
+    def _record(self, text: str, also: Sequence[str] = ()) -> ChatReply:
+        """记一件事。``also`` 是**同一句话里的另外几件**（V1.352）。"""
+        if also:
+            # 主句只留**第一件**：模型把第二件的原话给了，可主句仍是整句，
+            # 于是第一件的标题变成「…，下午三点把材料发给财务」—— 两件都记了，
+            # 却有一条长着两件事的标题（实测）。切法只认「原话是子串」，
+            # 模型改写过就不猜，宁可留长标题也不删掉它没说的东西。
+            text = _strip_also(text, also)
         # 解析与落库都在 ``capture_task`` 里 —— 这里不再自己 parse 日期，
         # 否则又是「两份时间规则」（V1.237）。
         existing = self._roles.list_roles()
@@ -1807,6 +1834,10 @@ class ChatService:
         task = captured.task
         scheduled = captured.scheduled
         reminder = captured.reminder
+        if also:
+            return self._record_more(
+                text, captured, kind, role_ids, also
+            )
         # V1.336：回执原先是
         #   ``已记下 —— 形状 动作，角色 工作，排到 2026-12-18。id bfac9ce1``
         # V1.338：这一句话搬进 ``services/receipt.py`` —— 飞书那条路
@@ -1845,6 +1876,82 @@ class ChatService:
         )
 
     # -- 具体回答 ------------------------------------------------------------ #
+    def _record_more(
+        self,
+        text: str,
+        first,
+        kind: TaskKind,
+        role_ids: Sequence[str],
+        also: Sequence[str],
+    ) -> ChatReply:
+        """把同一句话里**其余的几件**也记下，回执合成一条（V1.352）。
+
+        为什么值得单开一段：一句话交代两件事是**老板说话的常态**，而此前的
+        行为是把它整句记成一条长标题 —— 更糟的是提醒只按第一个时间设，
+        「下午三点把材料发给财务」那半句**永远不会响**。用户不会发现，
+        直到那个下午过去。
+
+        日期**承上一句**（``default_day``）：「明天上午十点…，下午三点…」
+        第二段里没有「明天」，不继承就会落成今天下午三点 —— 比不记更坏。
+
+        其余几条的形状沿用主句的 ``kind``：一句话里的两件事极少一件是提醒、
+        一件是任务。猜形状的收益小于猜错的代价。
+        """
+        captures = [first]
+        base_day = first.scheduled
+        for piece in also:
+            try:
+                captures.append(
+                    capture_task(
+                        piece,
+                        kind=kind,
+                        resolve_roles=lambda: list(role_ids),
+                        tasks=self._tasks,
+                        clock=self._clock,
+                        llm=self._llm,
+                        lock=self._lock if self._lock is not None else _NULL_LOCK,
+                        default_day=base_day,
+                    )
+                )
+            except Exception:  # noqa: BLE001 —— 第二件记不上，不能连累第一件
+                continue
+        today = self._clock.today()
+        lines, facts = [], []
+        for index, one in enumerate(captures, 1):
+            when = self._when_words(one, today)
+            lines.append(f"· {when}　{one.task.title}")
+            facts.append((f"第 {index} 件", f"{one.task.title}｜{when}"))
+        roles = "、".join(self._role_names(captures[0].task))
+        if roles:
+            facts.append(("归到", roles))
+        head = f"记下了 {len(captures)} 件："
+        return self._maybe_voice(
+            ChatReply(
+                ChatReplyKind.RECORDED,
+                head + "\n" + "\n".join(lines),
+                items=tuple(self._detail_item(c.task) for c in captures),
+                suggestions=(
+                    _follow_up_sentence(captures[0].task.title),
+                    "今天该做什么",
+                ),
+                task_id=captures[0].task.id,
+                facts=tuple(facts),
+            ),
+            asked=text,
+        )
+
+    def _when_words(self, captured, today: date) -> str:
+        """一条事务「什么时候」的人话：``明天 15:00 提醒`` / ``周三前截止``。"""
+        day = captured.scheduled or (
+            captured.reminder.date() if captured.reminder is not None else None
+        )
+        words = speak_day(day, today) if day is not None else "还没排期"
+        if captured.reminder is not None:
+            return f"{words} {captured.reminder:%H:%M} 提醒"
+        if captured.due is not None:
+            return f"{words} {captured.due:%H:%M} 截止"
+        return words
+
     def _record_facts(
         self, task: Task, captured, scheduled, reminder
     ) -> tuple[tuple[str, str], ...]:

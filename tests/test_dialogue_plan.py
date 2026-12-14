@@ -39,6 +39,22 @@ class _PlanLLM:
             raise self.payload
         return self.payload
 
+    #: 记事那条路要先把这句话归到一条脉络，还要把标题改写一遍（网络往返）。
+    #: 替身一律「不用追问，归第一条，标题原样」—— 这两件事是真实模型的活，
+    #: 但不是本文件要量的东西。
+    def classify(self, text, role_hints):
+        from freeagent.services.llm.provider import ClassificationResult, RoleGuess
+
+        name = role_hints[0].name if role_hints else "默认脉络"
+        return ClassificationResult(
+            kind="action",
+            role_guesses=(RoleGuess(name, 0.9),),
+            need_clarification=False,
+        )
+
+    def refine_title(self, text: str) -> str:
+        return text
+
 
 @pytest.fixture
 def app(tmp_path):
@@ -156,6 +172,98 @@ class TestTheSentenceOutlivesTheScreen:
             open_tasks=[], roles=[], named=[],
         )
         assert "最近提到过的事" in system, "规则 5 得说清「刚才那个」指哪一块"
+
+
+class TestTwoThingsInOneBreath:
+    """一句话交代两件事，要记成两条（V1.352）。
+
+    实测原话：「明天上午十点跟张总对预算，下午三点把材料发给财务」
+    → 记成**一条**长标题，而且提醒只按十点设 —— 三点那半句永远不响，
+    用户也不会发现，直到那个下午过去。
+    """
+
+    def test_the_second_thing_is_collected(self, two):
+        plan = parse_plan(
+            {"move": "record", "also": ["下午三点把材料发给财务"], "confidence": 0.9},
+            open_tasks=[],
+        )
+        assert plan is not None and plan.also == ("下午三点把材料发给财务",)
+
+    def test_also_is_dropped_when_it_is_not_a_record(self, two):
+        _, report, _ = two
+        plan = parse_plan(
+            {"move": "complete", "target": report.id[:8], "also": ["顺带买杯咖啡"],
+             "confidence": 0.9},
+            open_tasks=[report],
+        )
+        assert plan is not None and plan.also == (), "别的动作收到 also = 串行，丢掉"
+
+    def test_also_is_capped_and_deduped(self, two):
+        plan = parse_plan(
+            {"move": "record", "confidence": 0.9,
+             "also": ["甲", "甲", "乙", "丙", "丁"]},
+            open_tasks=[],
+        )
+        assert plan is not None and plan.also == ("甲", "乙", "丙")
+
+    def test_two_tasks_are_recorded_separately(self, two):
+        app, _, _ = two
+        _wire(app, {
+            "move": "record",
+            "also": ["下午三点把材料发给财务"],
+            "confidence": 0.95,
+        })
+        reply = app.chat.respond("明天上午十点跟张总对预算，下午三点把材料发给财务")
+
+        titles = [t.title for t in app.tasks.list_all()]
+        assert any("预算" in t for t in titles) and any("财务" in t for t in titles)
+        assert not any("财务" in t and "预算" in t for t in titles), "还是被记成一条长标题"
+        assert len(reply.items) == 2
+
+    def test_the_second_thing_inherits_the_day(self, two):
+        """第二段里没有「明天」—— 不继承就会落成**今天**下午三点。"""
+        app, _, _ = two
+        _wire(app, {
+            "move": "record",
+            "also": ["下午三点把材料发给财务"],
+            "confidence": 0.95,
+        })
+        app.chat.respond("明天上午十点跟张总对预算，下午三点把材料发给财务")
+
+        second = [t for t in app.tasks.list_all() if "财务" in t.title][0]
+        assert second.scheduled_for.isoformat() == "2026-12-15"
+
+    def test_each_thing_keeps_its_own_reminder(self, two):
+        app, _, _ = two
+        _wire(app, {
+            "move": "record",
+            "also": ["下午三点把材料发给财务"],
+            "confidence": 0.95,
+        })
+        app.chat.respond("明天上午十点跟张总对预算，下午三点把材料发给财务")
+
+        times = sorted(
+            (t.reminder_time or t.due_time).strftime("%H:%M")
+            for t in app.tasks.list_all()
+            if (t.reminder_time or t.due_time) is not None
+            and ("预算" in t.title or "财务" in t.title)
+        )
+        assert times == ["10:00", "15:00"], "两条各自的时刻都要在"
+
+    def test_an_empty_screen_falls_back_to_what_was_just_said(self, two):
+        """刚记完两件，问「第二个」—— 屏幕空了，话还在（V1.352）。"""
+        app, _, _ = two
+        _wire(app, {"move": "record", "also": ["下午三点把材料发给财务"],
+                    "confidence": 0.95})
+        first = app.chat.respond("明天上午十点跟张总对预算，下午三点把材料发给财务")
+        ids = [item.task_id for item in first.items]
+
+        llm = _wire(app, {"move": "show", "scope": "task", "aspect": "due",
+                          "target": ids[1][:8], "confidence": 0.9})
+        reply = app.chat.respond("第二个什么时候到期", context_ids=[], named_ids=ids)
+        assert reply.kind is not None
+        assert "财务" in reply.text, "空屏时「第二个」该指到刚才说的第二件"
+        assert "用户刚看到的那一屏" in llm.seen[-1][0]
 
 
 class TestThroughTheService:

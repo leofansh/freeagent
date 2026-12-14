@@ -113,6 +113,7 @@ def capture_task(
     llm: Any,
     lock: Any,
     title: str | None = None,
+    default_day: date | None = None,
 ) -> Capture:
     """把一句话落成一条事务。**所有入口都从这里进。**
 
@@ -146,6 +147,11 @@ def capture_task(
 
     today = clock.today()
     scheduled = parse_date_expr(text, today)
+    if scheduled is None and default_day is not None:
+        # 「明天上午十点跟张总对预算，下午三点把材料发给财务」的第二段里
+        # 没有「明天」—— 它继承的是主句那一天（V1.352）。不继承的话，
+        # 第二件会落成「今天下午三点」，比不记更糟。
+        scheduled = default_day
 
     waiting_on = None
     if task_kind is TaskKind.WAIT:
