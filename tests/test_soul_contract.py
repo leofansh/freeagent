@@ -4,8 +4,9 @@
 --------------------------------------
 SOUL 例了 S1–S6，逐条对代码核过，只有 S1 现在真能测：
 
-* S1 拒绝必带下一步 —— **已经成立**，`_cannot_mutate` 给了三条命令、
-  `CANNOT_MUTATE_HINT` / `NOT_A_TASK_HINT` 也都给了出路。这里把它钉住，
+* S1 拒绝必带下一步 —— **已经成立**，`_cannot_mutate` / `_which_one` 都给出了
+  能照着说的下一句（V1.339 起不再靠斜杠命令，因为拒绝也会出现在飞书里），
+  `NOT_A_TASK_HINT` 仍带命令。这里把它钉住，
   防止以后有人加一条新的拒绝文案、只写「做不到」就完事。
 * S2 / S3 依赖 `learning_items` 与 `demo/sourced/verified` 三档 —— **表已落地**
   （schema v37 / V1.203），所以这两条现在是**真断言**，直接打在
@@ -33,15 +34,20 @@ import pytest
 from freeagent.app import build_app
 from freeagent.services.chat import ChatReplyKind
 from freeagent.services.clock import FrozenClock
-from freeagent.services.llm import CANNOT_MUTATE_HINT
-from freeagent.services.llm.provider import NOT_A_TASK_HINT
+from freeagent.services.llm import NOT_A_TASK_HINT
 
 #: 2026-09-26 是周六（同 test_chat.py，日期只影响「今天」视图，不影响拒绝路径）。
 NOW = datetime(2026, 9, 26, 14, 0)
 
-#: 「可执行的下一步」判据：引用了一条斜杠命令。
+#: 「可执行的下一步」判据：**引用了一条斜杠命令，或给了一句能照着说的话**。
 #: 为什么不判「含『可以』两个字」：那是措辞，不是出路。
-_NEXT_STEP = re.compile(r"/[a-z][a-z-]+")
+#:
+#: V1.339 把判据放宽了一次：拒绝出现在**推送通道**（飞书）里时，那里没有
+#: 命令行可打，出路只能是一句人话（「换个说法点明是哪件」「问我『今天该
+#: 做什么』」）。只认斜杠命令的话，只好在飞书里塞一条用户打不出来的命令。
+_NEXT_STEP = re.compile(
+    r"/[a-z][a-z-]+|换个说法|或者(说|问)|直接说|问我「"
+)
 
 SOUL_PATH = Path(__file__).resolve().parents[1] / "SOUL.md"
 
@@ -62,9 +68,16 @@ class TestRefusalGivesNextStep:
         assert len(app.tasks.list_all()) == before, "拒绝时动了数据 —— 比不给下一步更糟"
         assert _NEXT_STEP.search(reply.text), f"拒绝没给出路：{reply.text!r}"
 
-    def test_cannot_mutate_hint_has_a_command(self):
-        """CLI 走的是这个常量，不是 `_cannot_mutate`。两条路都得给路。"""
-        assert _NEXT_STEP.search(CANNOT_MUTATE_HINT), CANNOT_MUTATE_HINT
+    def test_cannot_mutate_reply_has_a_next_step(self, app):
+        """认不出改哪种时也要给出路（V1.339：`CANNOT_MUTATE_HINT` 已退场）。
+
+        那个常量活在「改已有的一条我还不会」的年代，现在改是真做的，
+        它也就没人念了 —— 由 ``ChatService._cannot_mutate`` 接手。
+        """
+        from freeagent.services.chat import ChatService
+
+        text = ChatService._cannot_mutate(None, "随便").text
+        assert _NEXT_STEP.search(text), text
 
     def test_not_a_task_hint_has_a_command(self):
         assert _NEXT_STEP.search(NOT_A_TASK_HINT), NOT_A_TASK_HINT

@@ -43,6 +43,16 @@ from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
 from ..services.capture import capture_task
+from ..services.mutate import (
+    DONE,
+    DROP,
+    RESCHEDULE,
+    Mutation,
+    apply_mutation,
+    pick_target,
+    plan_mutation,
+)
+from ..services.receipt import receipt_line, speak_day
 from ..services.intent import (
     CLARIFY_OPTIONS,
     DEFER_REPLY,
@@ -479,11 +489,30 @@ class ChatService:
         pleasantry = pleasantry_reply(stripped)
         if pleasantry is not None:
             return ChatReply(ChatReplyKind.ANSWER, pleasantry)
+        # 改已有的一条（V1.339）：**规则先于模型，也先于暂缓表态闸**。
+        #
+        # 这里认的是封闭集（完成 / 放下 / 改期），而模型对这类句子常常返回
+        # UNKNOWN —— 真机里「把它标完成」被判成拿不准、转去问「你是要记
+        # 一件事，还是想看点什么」。规则认得比模型准的地方就让规则先走；
+        # :func:`plan_mutation` 内部有疑问闸，问句不会被当成动手。
+        #
+        # 为什么要排在「先不急」那道闸前面：「这条先放放」既是暂缓表态、
+        # 也是「把这条放下」。区别只在**有没有指得出那一条的把手** ——
+        # 说得清（「这条」「第2条」「周报」）就动手，说不清（「这个先放放」）
+        # 仍回「先不急」。所以判据是 ``has_strong_target``，不是动词。
+        mutation = plan_mutation(stripped, self._clock.today())
+        if mutation is not None and mutation.has_strong_target:
+            return self.mutate(stripped, context_ids=context_ids)
+
         # 纯暂缓表态同样不进分类 / 落库：先接住态度，回执与 Repl 主线同一道闸。
         if is_deferred(stripped):
             return ChatReply(
                 ChatReplyKind.ANSWER, DEFER_REPLY, suggestions=CAN_DO
             )
+
+        # 弱指代那一半（「把它标完成」）：过了暂缓表态闸就可以动手了。
+        if mutation is not None:
+            return self.mutate(stripped, context_ids=context_ids)
         # 撤刚刚记下的那一条（V1.317，与 Repl 同一条闸、同一句回话）。
         #
         # 服务本身不存状态，所以「刚刚那一条」只能来自**客户端回传的**
@@ -495,6 +524,19 @@ class ChatService:
 
         if self._is_help_request(stripped):
             return ChatReply(ChatReplyKind.HELP, self._help_text(), suggestions=CAN_DO)
+
+        # 改已有的一条（V1.339）：**规则先于模型**。
+        #
+        # 这里认的是封闭集（完成 / 放下 / 改期），而模型对这类句子常常返回
+        # UNKNOWN —— 真机里「把它标完成」就被判成拿不准、转去问「你是要记
+        # 一件事，还是想看点什么」。规则认得比模型准的地方就让规则先走；
+        # :func:`plan_mutation` 内部有疑问道闸，问句不会被当成动手。
+        #
+        # 弱指代（「它」「这个」）的那一路留在模型判完 MUTATE 之后再走 ——
+        # 「这个先放放」得先过暂缓表态闸，不能在这里抢成一次改动。
+        mutation = plan_mutation(stripped, self._clock.today())
+        if mutation is not None and mutation.has_strong_target:
+            return self.mutate(stripped, context_ids=context_ids)
 
         # 澄清卡上的按钮被点了（V1.330）。这一步必须在**所有分类之前**：
         # 「都不是」若落进记事路径，会建出一条叫「都不是」的事务；
@@ -560,7 +602,9 @@ class ChatService:
         else:
             intent = guess_to_input(guess)
         if intent is InputIntent.MUTATE:
-            return self._cannot_mutate(stripped)
+            # V1.339：不再一律答「还不会」—— 完成 / 放下 / 改期**真做**。
+            # 认不出是哪种改动时才落到 ``_cannot_mutate``。
+            return self.mutate(stripped, context_ids=context_ids)
 
         if intent is InputIntent.QUESTION:
             reply = self._answer(stripped, context)
@@ -1023,34 +1067,21 @@ class ChatService:
         reminder = captured.reminder
         # V1.336：回执原先是
         #   ``已记下 —— 形状 动作，角色 工作，排到 2026-12-18。id bfac9ce1``
-        # 四件都不该给用户看：「形状」是领域模型的字段名、``2026-12-18`` 是
-        # 库里的日期、``id`` 是给程序用的，而**标题反倒没回一遍**（用户得自己
-        # 确认「我刚才说的那句它到底记成什么了」）。改成先说标题，再一句人话。
-        title = (task.title or text.strip()).rstrip("。")
-        bits: list[str] = []
-        names = "、".join(self._role_names(task))
-        if names:
-            bits.append(names)
-        waiting = captured.waiting_on
-        if waiting is not None:
-            bits.append(f"在等 {waiting.who_or_what}")
-        if scheduled is not None:
-            # 「排到 12 月 18 日」要空格，「排到今天」不要 —— 中文里那是两句话。
-            when = self._day_words(scheduled)
-            bits.append(f"排到{when}" if when in ("今天", "明天", "昨天") else f"排到 {when}")
-        else:
-            # 必须明说。不说的话用户记完一件事、再问「今天该做什么」，
-            # 会拿到「今天没有排进来的事务」—— 而这条明明刚记进去。
-            # 静默的代价是用户以为没记上，于是再记一遍。
-            bits.append("还没排期，今天这一屏里不会出现")
-        if captured.due is not None:
-            bits.append(f"{captured.due:%H:%M} 前截止")
-        if reminder is not None:
-            bits.append(f"{reminder:%H:%M} 提醒你")
-        tail = f" —— {'，'.join(bits)}。" if bits else "。"
+        # V1.338：这一句话搬进 ``services/receipt.py`` —— 飞书那条路
+        # （``Repl._create``）是**第二份实现**，它一直在念「形状 / 状态 /
+        # id= / /contact」这些用户用不上的东西。一句话只该有一份实现。
+        text = receipt_line(
+            title=task.title or text.strip(),
+            today=self._clock.today(),
+            role_names="、".join(self._role_names(task)),
+            waiting_on=captured.waiting_on,
+            scheduled=scheduled,
+            due=captured.due,
+            reminder=reminder,
+        )
         return ChatReply(
             ChatReplyKind.RECORDED,
-            f"已记下：{title}{tail}",
+            text,
             items=(self._detail_item(task),),
             suggestions=("今天该做什么", f"/draft {task.id[:8]}"),
             task_id=task.id,
@@ -1063,16 +1094,11 @@ class ChatService:
         **原先这里是 ``2026-12-14 今天没有…``** —— 一句话里既有 ISO 日期
         又有「今天」，读起来像报表抬头。人问「今天有什么安排」时，答案
         开头该是「今天」，不是一串数字。
+
+        V1.338 起真正的实现在 ``services/receipt.speak_day`` —— 飞书的回执
+        也要说同样的话，一份实现放两处就必然漂移。
         """
-        today = self._clock.today()
-        delta = (when - today).days
-        if delta == 0:
-            return "今天"
-        if delta == 1:
-            return "明天"
-        if delta == -1:
-            return "昨天"
-        return f"{when.month} 月 {when.day} 日"
+        return speak_day(when, self._clock.today())
 
     def _answer_today(self) -> ChatReply:
         view = self._today.view()        # 顺延仍在这里触发
@@ -1429,18 +1455,107 @@ class ChatService:
         # 刻意不用 markdown 记号：气泡是纯文本渲染的，「**」会原样显示出来。
         # 强调靠换行，不靠星号。
         return (
-            "我能读你已记的事，也能记新的，但不改已有事务。\n"
+            "我能读你已记的事，也能记新的；已记的可以标完成、放下或改期"
+            "（「把它标完成」），但不会替你删掉。\n"
             "可以问我：\n"
             + "\n".join(f"· {s}" for s in CAN_DO)
             + "\n\n直接说一件事（「下周二交周报」）我就记下。"
         )
 
+    def mutate(self, text: str, *, context_ids: Sequence[str] = ()) -> ChatReply:
+        """「把它标完成」这类话：**直接做**，不再答「我还不会」（V1.339）。
+
+        三个入口的判据是同一份（``services/mutate.py`` 的纯规则），
+        所以终端、飞书、Web 不会各认一套动词。做了什么就说什么，并且
+        **说清落了哪一条** —— 用户要能一眼确认动的是不是他那件事。
+        """
+        plan = plan_mutation(text, self._clock.today())
+        if plan is None:
+            # 认不出是哪种改动：如实说，且**别教命令**（推送通道没有命令行）。
+            return self._cannot_mutate(text)
+        if plan.needs_when:
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "改到哪天？说个日子就行（明天 / 下周三 / 12 月 18 日）。",
+                suggestions=("明天", "下周"),
+            )
+        open_tasks = self._tasks.list_open()
+        target, candidates = pick_target(
+            plan, context_ids=tuple(context_ids), open_tasks=open_tasks
+        )
+        if target is None:
+            return self._which_one(candidates, plan)
+        after = apply_mutation(
+            self._tasks, target, plan,
+            self._lock if self._lock is not None else _NULL_LOCK,
+        )
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            self._mutation_sentence(after, plan, self._clock.today()),
+            items=(self._detail_item(after),),
+            task_id=after.id,
+        )
+
+    def _which_one(self, candidates: Sequence[Task], plan: Mutation) -> ChatReply:
+        """挑不唯一就问一句 —— **绝不猜**（猜错是改坏数据，且不会立刻被发现）。
+
+        给出的按钮是**整句话**（「把第2条标完成」），不是序号：点下去要能直接
+        被 :func:`plan_mutation` 认出来。只回一个「第2条」的话，那句话里没有
+        动词，服务端也不知道他指的是哪件事该做什么 —— 而服务端**不存状态**，
+        这是刻意的（重启不丢、多端可测）。
+        """
+        if not candidates:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "没找到你说的那一条 —— 现在没有未结束的事，"
+                "或者这句里认不出是哪件。换个说法点明是哪件"
+                "（「把周报标完成」），或者问我「今天该做什么」看一眼。",
+                suggestions=("今天该做什么",),
+            )
+        words = {DONE: "标完成", DROP: "先放放"}.get(plan.action, "")
+        if plan.action == RESCHEDULE and plan.when is not None:
+            words = f"改到{plan.when.month}月{plan.when.day}日"
+        shown = candidates[:8]
+        lines = "\n".join(f"{i}. {t.title}" for i, t in enumerate(shown, start=1))
+        return ChatReply(
+            ChatReplyKind.CLARIFY,
+            f"你说的是哪一条？\n{lines}\n点一下就行，或者说「把第几条{words or '改掉'}」。",
+            # items 要带上：下一句的序号靠这一屏才对得上（指代就是这一屏）。
+            items=tuple(self._detail_item(t) for t in shown),
+            suggestions=tuple(
+                f"把第{i}条{words}" for i in range(1, len(shown) + 1)
+            ) if words else (),
+        )
+
+    @staticmethod
+    def _mutation_sentence(task: Task, plan: Mutation, today) -> str:
+        """改完说什么：**落了哪一条 + 变成了什么样**，两件都要（V1.339）。
+
+        「改好了」不够 —— 用户得能确认动的是不是他那件事；也只有说清
+        「还在全部里」，用户才知道 `drop` 不是删除（撤得回来）。
+        """
+        if plan.action == DROP:
+            return (
+                f"先放下了：「{task.title}」—— 它还在「全部」里，"
+                "想捡回来说一句就行。"
+            )
+        if plan.action == RESCHEDULE and plan.when is not None:
+            words = speak_day(plan.when, today)
+            # 「改到今天」不空格，「改到 9 月 30 日」要空格 —— 中文里那是两句话。
+            gap = "" if words in ("今天", "明天", "昨天") else " "
+            return f"改到{gap}{words}了：「{task.title}」。"
+        return f"标完成了：「{task.title}」。"
+
     def _cannot_mutate(self, _text: str) -> ChatReply:
+        # V1.339：这段话此前是「改排期 /today-pin <id> <日期>｜放弃 /drop <id>」
+        # —— 在飞书里那三行是**读不懂的噪声**（推送通道没有命令行）。
+        # 现在能改的都直接做了（完成 / 放下 / 改期），轮到这里只剩「认不出
+        # 是哪种改动」，那就如实说，并把能说的话教给他。
         return ChatReply(
             ChatReplyKind.CANNOT,
-            "「改已有的一条」我还做不到，所以没动你的数据。\n"
-            "改排期 /today-pin <id> <日期>｜放弃 /drop <id>｜"
-            "改形状 /kind <id> <action|wait|reminder>",
+            "这句我拿不准要改哪一件 —— 直接说一句「把它标完成」"
+            "「这条先放放」「改到周四」，我就动手了；"
+            "说不清的话问我「今天该做什么」，我摆出来你挑。",
             suggestions=("今天该做什么", "你能做什么"),
         )
 

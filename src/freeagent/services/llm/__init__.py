@@ -12,7 +12,6 @@ Key 的来源是「环境变量优先、``llm.env`` 兜底」，见 :mod:`freeag
 from __future__ import annotations
 
 from .provider import (
-    CANNOT_MUTATE_HINT,
     KIND_ACTION,
     KIND_REMINDER,
     KIND_WAIT,
@@ -38,7 +37,6 @@ from .providers import PROVIDERS, ProviderProfile, get_profile
 _NO_AUTH_PLACEHOLDER = "no-auth-required"
 
 __all__ = [
-    "CANNOT_MUTATE_HINT",
     "ClassificationResult",
     "DeepSeekConfig",
     "DeepSeekProvider",

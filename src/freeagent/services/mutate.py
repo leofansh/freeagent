@@ -1,0 +1,258 @@
+"""改已有的一条：「说完了就做完」，不再要求用户打命令（V1.339）。
+
+## 为什么要有这个模块
+
+真机测试里，用户在飞书说了三句再普通不过的话：
+
+* 「把它标完成」
+* 「删掉这条事务」
+* 「这条先放放」
+
+三句都得到同一段回复：
+
+    我还没学会「改已有的一条」—— 现在只能新建事务。
+    改排期用 /today-pin <id> <日期>，放弃用 /drop <id>，
+    改形状用 /kind <id> <action|wait|reminder>。
+
+**这段话里有三个问题，一个比一个重**：
+
+1. 它说的是「还不会」—— 而这些动作库里**早就会**（`tasks.complete` /
+   `drop` / `schedule`），只是没给语言留入口；
+2. 它在推送通道里教人拼命令。飞书里没有命令行，那三行对用户是**读不懂的
+   噪声**（产品定义 2.7：能点的东西再教拼写就是拼写课）；
+3. 最重的一条：用户**已经说了要改哪一条**（「它」＝上一句里那条），
+   系统却答「我还不会」—— 这不是能力缺失的坦白，是**把话说岔了**。
+
+## 三层分开，各有各的判据
+
+* :func:`plan_mutation` —— 纯规则，只说「他想要哪一种改动、改了哪天」。
+  **认封闭集**（完成 / 放下 / 改期），认不出的返回 ``None``，交回上层按
+  原来的路走。夹带疑问（「完成了几件？」）一律不算改动。
+* :func:`pick_target` —— 纯规则，从「指代 / 序号 / 标题里的词」挑出**一条**。
+  挑不唯一就返回 ``None`` 并给出候选，让上层问一句「哪一条」——
+  **猜错比问一句贵得多**（猜错是改坏数据，且用户不会立刻发现）。
+* :func:`apply_mutation` —— 唯一的写入口。放下用 ``drop``（放弃）而**不是**
+  ``delete_task``：前者撤得回来（还在「全部」里），后者撤不回来。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Sequence
+
+__all__ = [
+    "DONE",
+    "DROP",
+    "RESCHEDULE",
+    "Mutation",
+    "apply_mutation",
+    "pick_target",
+    "plan_mutation",
+]
+
+DONE = "done"
+DROP = "drop"
+RESCHEDULE = "reschedule"
+
+#: 「把它标完成」「这件事做完了」—— 完成态的动词都在这里。
+#: 刻意**不收**「完成率」「完成了几件」这种名词/疑问用法，那由疑问道闸挡。
+_DONE_RE = re.compile(r"(标完成|标记完成|标记为完成|做完了|办完了|弄完了|搞定了|完成了|已做好)")
+
+#: 放下（放弃）。**不是删除** —— 「删掉」也走这条，落地成 `drop`：
+#: 撤销不掉的删除不该由一句口头话触发（设计文档 〇.9.3）。
+_DROP_RE = re.compile(r"(放弃|不做了|不干了|删掉|删除|取消|先放放|放一放|搁置|不用做了)")
+
+#: 改期。日期由 `parse_date_expr` 抽 —— 与记事的解析**同一份**。
+_RESCHEDULE_RE = re.compile(
+    r"(改到|改在|推迟到|推到|挪到|延到|顺延到|改期到|放到|排到|推迟|延后)"
+)
+
+#: 指代：**强**的那几个说得清是「某一条事务」（这条 / 这件 / 上一条）；
+#: **弱**的那几个（它 / 这个 / 那个）也可能是「这个话题先放放」——
+#: 弱指代不构成「这是改动」的充分条件，还要看那句话是不是暂缓表态。
+_TASK_DEICTIC = ("这条", "这件", "这一条", "上一条", "刚才那条", "刚记的")
+_WEAK_DEICTIC = ("它", "这个", "那个")
+_DEICTIC = _TASK_DEICTIC + _WEAK_DEICTIC
+
+#: 序号：「第 2 个」「第二条」。
+_ORDINAL_RE = re.compile(r"第\s*([0-9一二三四五六七八九十])\s*[个条件]")
+
+_CN_ORDINAL = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+#: 疑问标记：句子里有这些就不是「动手」，是「问」。
+#: 判据取**不对称**：多认一个疑问只是少改一次（用户再说一遍就行），
+#: 少认一个疑问会在用户只是想看看的时候**真的改掉一条**。
+_QUESTION_WORDS = (
+    "吗", "呢", "?", "？", "几件", "多少", "哪些", "什么", "怎么", "为什么",
+    "是不是", "有没有", "完成了多少", "进度",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Mutation:
+    """一句「改已有的一条」落成的意图。"""
+
+    action: str
+    #: 改到哪天（只有 ``RESCHEDULE`` 有）。
+    when: date | None = None
+    #: 「第 2 个」里的 2；没有序号为 ``None``。
+    ordinal: int | None = None
+    #: 有没有用指代（它 / 这条）。
+    deictic: bool = False
+    #: 去掉动词与指代之后剩下的词 —— 用来在标题里找那一条。
+    keywords: str = ""
+    #: 原话。判「强指代」时要用原句里的那两个字（「这条」/「它」）。
+    source: str = ""
+
+    @property
+    def needs_when(self) -> bool:
+        return self.action == RESCHEDULE and self.when is None
+
+    @property
+    def has_strong_target(self) -> bool:
+        """这句话有没有**指得出那一条**的把手（序号 / 「这条」 / 标题里的词）。
+
+        「这个先放放」也有指代，但那可能是「这个话题先别聊」—— 弱指代要
+        让位给暂缓表态闸（``is_deferred``）。判据取**保守**：含糊的那几种
+        不在这里算数，宁可回一句「先不急」也不错改一条。
+        """
+        return (
+            self.ordinal is not None
+            or any(word in self.source for word in _TASK_DEICTIC)
+            or bool(self.keywords)
+        )
+
+
+#: 剥完动词之后剩下的虚词：「把它标完成了」→ 只剩「了」不该拿去标题里搜。
+_STOP_WORDS = frozenset(
+    "了 的 吧 啊 哈 呢 就 先 把 给 我 你 那 这 一 下 好 啦 呗 呀 事 事务 这条 一条".split()
+)
+
+#: 中文短语开头的虚词：「把周报」→「周报」。
+_LEADING_FILLER = "把将给帮请你先那这它我的了麻烦"
+
+
+def _strip_words(text: str, *patterns: re.Pattern[str]) -> str:
+    out = text
+    for pattern in patterns:
+        out = pattern.sub(" ", out)
+    for word in _DEICTIC:
+        out = out.replace(word, " ")
+    out = _ORDINAL_RE.sub(" ", out)
+    out = re.sub(r"[\s，。、！!：:]+", " ", out).strip()
+    kept = [w for w in out.split(" ") if w and w not in _STOP_WORDS]
+    # 中文没有空格，「把周报标完成」剥完是一个整块「把周报」。把开头的
+    # 虚词再剥掉，「周报」才在标题里搜得到 —— 这一步漏了，模糊匹配就
+    # 永远命中不了中文标题。
+    return " ".join(w.lstrip(_LEADING_FILLER) for w in kept)
+
+
+def plan_mutation(text: str, today: date) -> Mutation | None:
+    """这句话是不是「改已有的一条」？是就返回计划，不是返回 ``None``。
+
+    **认封闭集**：只认完成 / 放下 / 改期三种。认不出就不动 —— 上层原本还有
+    「问一句」或「当成新事务记」两条路，这里抢着认反而会把记事改成别的。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    # 「完成了几件?」「这周做了什么吗」是问，不是动手。
+    if any(word in raw for word in _QUESTION_WORDS):
+        return None
+
+    ordinal = None
+    match = _ORDINAL_RE.search(raw)
+    if match:
+        token = match.group(1)
+        ordinal = int(token) if token.isdigit() else _CN_ORDINAL.get(token)
+
+    deictic = any(word in raw for word in _DEICTIC)
+
+    if _RESCHEDULE_RE.search(raw):
+        from ..cli.parse import parse_date_expr
+
+        when = parse_date_expr(raw, today)
+        return Mutation(
+            RESCHEDULE, when=when, ordinal=ordinal, deictic=deictic,
+            keywords=_strip_words(raw, _RESCHEDULE_RE), source=raw,
+        )
+    if _DONE_RE.search(raw):
+        return Mutation(
+            DONE, ordinal=ordinal, deictic=deictic,
+            keywords=_strip_words(raw, _DONE_RE), source=raw,
+        )
+    # 放在改期之后：「这条先放放，改到下周」这种句子，改期是更具体的那一半。
+    if _DROP_RE.search(raw):
+        return Mutation(
+            DROP, ordinal=ordinal, deictic=deictic,
+            keywords=_strip_words(raw, _DROP_RE), source=raw,
+        )
+    return None
+
+
+def pick_target(
+    mutation: Mutation,
+    *,
+    context_ids: Sequence[str],
+    open_tasks: Sequence[Any],
+) -> tuple[Any | None, tuple[Any, ...]]:
+    """挑出那一条。返回 ``(选中的, 候选)``；挑不唯一时 ``选中的`` 为 ``None``。
+
+    三条路按**确定性**从高到低排，前一条给出唯一答案就不再往下走：
+
+    1. **序号**（「第 2 个」）—— 指上一屏的第 2 条，顺序即用户看到的那一屏；
+    2. **指代**（「它」）—— 指上一个回答里排第一的那条；
+    3. **标题里的词**（「把周报标完成」）—— 在未结束的事务里找包含这些词的那条。
+    """
+    by_id = {task.id: task for task in open_tasks}
+    if mutation.ordinal is not None:
+        index = mutation.ordinal - 1
+        if 0 <= index < len(context_ids):
+            task = by_id.get(context_ids[index])
+            if task is not None:
+                return task, ()
+        return None, tuple(by_id[i] for i in context_ids if i in by_id)
+    if mutation.deictic:
+        # 「它」 = 上一屏第一条。**只取一条**：两条都算「它」就等于没指。
+        for task_id in context_ids:
+            task = by_id.get(task_id)
+            if task is not None:
+                return task, ()
+        return None, tuple(open_tasks)
+    if not mutation.keywords:
+        # 既没指代也没说是什么（光一句「完成了」）：**不猜**。用户可能是在
+        # 答我上一个问题，也可能是说某件具体的事 —— 猜错就是把别人的事改了。
+        return None, tuple(open_tasks)
+
+    words = [w for w in mutation.keywords.split(" ") if w]
+    if not words:
+        return None, tuple(open_tasks)
+    hits = [t for t in open_tasks if all(w in t.title for w in words)]
+    if not hits:
+        # 退一步：任一词命中。用户说得比标题简略是常态（「周报」）。
+        hits = [t for t in open_tasks if any(w in t.title for w in words)]
+    if len(hits) == 1:
+        return hits[0], ()
+    return None, tuple(hits)
+
+
+def apply_mutation(tasks: Any, task: Any, mutation: Mutation, lock: Any) -> Any:
+    """真正动那一条。**唯一的写入口**。
+
+    * ``DONE`` → :meth:`TasksService.complete`；
+    * ``DROP`` → :meth:`TasksService.drop`（放弃，撤得回来；**不删**）；
+    * ``RESCHEDULE`` → :meth:`TasksService.schedule`。
+    """
+    with lock:
+        if mutation.action is DONE:
+            return tasks.complete(task.id)
+        if mutation.action is DROP:
+            return tasks.drop(task.id)
+        if mutation.action is RESCHEDULE and mutation.when is not None:
+            return tasks.schedule(task.id, mutation.when)
+    return task

@@ -19,11 +19,13 @@
 
 from __future__ import annotations
 
+import io
 from datetime import date, datetime
 
 import pytest
 
 from freeagent.app import build_app
+from freeagent.cli.app import Repl
 from freeagent.services.capture import strip_write_prefix
 from freeagent.services.sorting import DISCLAIMER_MARKER as DISCLAIMER_NEEDLE
 from freeagent.services.clock import FrozenClock
@@ -213,3 +215,51 @@ class TestWritePrefix:
         app.chat.respond("记一件事：周五前把合同发给张总")
         titles = [t.title for t in app.tasks.list_all()]
         assert titles == ["周五前把合同发给张总"], titles
+
+
+class TestOneReceiptTwoEntries:
+    """同一句话，飞书与 Web 必须回同一句（V1.338）。
+
+    来由是用户的真机测试：Web 那边 V1.336 已经改成「已记下：标题 —— …」，
+    飞书那条路仍在念
+    ``形状 动作｜状态 待办｜角色 工作 / 已排到 2026-12-18 / id=21a5…``。
+    **两份实现是这件事反复复发的原因**，所以现在两个入口都调
+    ``services.receipt.receipt_line``，并且这条测试逐字比两边的回执 ——
+    下次有人只改一边，这里会红。
+    """
+
+    TEXT = "周五前把合同发给张总"
+
+    def _feishu(self, app, text):
+        from freeagent.cli.app import CHANNEL_FEISHU, _ChannelCtx
+
+        buf = io.StringIO()
+        repl = Repl(app, out=buf, channel_ctx=_ChannelCtx(
+            chat_id="oc_x", channel=CHANNEL_FEISHU))
+        repl.handle(text)
+        return buf.getvalue()
+
+    def test_both_entries_say_the_same_sentence(self, tmp_path):
+        clock = FrozenClock(datetime(2026, 9, 26, 14, 0))
+        web = build_app(tmp_path / "web.db", clock=clock)
+        feishu = build_app(tmp_path / "feishu.db", clock=clock)
+        # 不建角色 —— 两边都应落回「未分类」，这才比的是同一件事。
+        said_web = web.chat.respond(self.TEXT).text.strip()
+        said_feishu = self._feishu(feishu, self.TEXT).strip()
+        # 终端那一侧会先打「已建角色脉络」，比的是**回执那一句**。
+        line = lambda s: next(  # noqa: E731 - 就一行
+            bar for bar in s.splitlines() if bar.startswith("已记下"))
+        assert line(said_web) == line(said_feishu), (said_web, said_feishu)
+
+    def test_feishu_receipt_hides_internal_shape(self, app):
+        out = self._feishu(app, self.TEXT)
+        for word in ("形状", "状态 待办", "id=", "/contact", "2026-"):
+            assert word not in out, f"推送通道不该露 {word!r}：{out!r}"
+        assert "已记下：周五前把合同发给张总" in out
+
+    def test_terminal_still_gets_the_detail_block(self, app):
+        """终端要 id 去敲命令 —— 详细块是终端的能力，不是遗留。"""
+        buf = io.StringIO()
+        Repl(app, out=buf).handle(self.TEXT)
+        out = buf.getvalue()
+        assert "形状" in out and "id=" in out

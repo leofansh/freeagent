@@ -40,6 +40,7 @@ from ..help_text import render_help
 from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
+from ..services.receipt import receipt_line
 from ..services.focus import Focus, FocusState, focus_of
 # 屏尾与晨报那几行收在服务层（V1.326/V1.327）：Web 今日页要用同一份实现，
 # 长在这里就只有终端看得见。``promise_due_line`` / ``waiting_due_line`` 仍
@@ -77,7 +78,6 @@ from ..services.context import (
     turns_text,
 )
 from ..services.llm import (
-    CANNOT_MUTATE_HINT,
     InputIntent,
     IntentKind,
     RoleHint,
@@ -1330,8 +1330,20 @@ class Repl:
             )
             return True
         if intent is InputIntent.MUTATE:
-            self._say("（这句是要改已有的一条，我没有建新事务）")
-            self._say(CANNOT_MUTATE_HINT)
+            # V1.339：改已有的一条**真做**（完成 / 放下 / 改期），与 Web 走
+            # 同一个 ``ChatService.mutate``。此前这里是一个「还不会」的
+            # 死胡同，而且顺手教了三行命令 —— 飞书里没有命令行可打。
+            reply = self.app.chat.respond(
+                text, context_ids=self._last_items, context=ctx,
+                speaker=self._speaker(),
+            )
+            self._say(reply.text)
+            self._last_items = [item.task_id for item in reply.items]
+            self._last_choices = (
+                tuple(reply.suggestions)
+                if reply.kind is ChatReplyKind.CLARIFY
+                else ()
+            )
             return True
         existing = self.app.roles.list_roles()
         if not existing:
@@ -1627,31 +1639,53 @@ class Repl:
         scheduled = captured.scheduled
         due = captured.due
         reminder = captured.reminder
+        # V1.338：推送通道（飞书）只念**一句话** —— 与 Web 走同一个
+        # ``services.receipt.receipt_line``。此前这里是**第二份实现**，念的是
+        #   ``形状 动作｜状态 待办｜角色 工作`` / ``已排到 2026-12-18`` /
+        #   ``提到 张总，可挂关系账（/contact 张总）`` / ``id=21a5…``
+        # 四样用户都用不上：形状是字段名、日期是库里格式、id 给程序用、
+        # ``/contact`` 是在推送通道里教人打命令（V1.235 早就判过不行）。
+        push = self._is_push_channel()
         self._say()
-        self._say(f"已记下：{task.title}")
-        self._say(
-            f"  形状 {task.kind.label}｜状态 {task.state.label}"
-            f"｜角色 {'、'.join(self._names().get(r, '?') for r in task.role_ids)}"
-        )
-        # V1.84：不再自动追问「意图还没说清楚」—— 快速记一笔不该被盘问。
-        # intent 是可选项，缺了有 [TODO] 兜底（rules.py / deepseek.py），
-        # 用户真要补自会用 /steps、/draft 或再补一句。**默认安静记下**。
-        if captured.waiting_on is not None:
-            self._say(f"  在等：{captured.waiting_on.who_or_what}")
-        if reminder is not None:
-            self._say(f"  提醒时间：{reminder:%Y-%m-%d %H:%M}")
-        if due is not None:
-            self._say(f"  截止时间：{due:%Y-%m-%d %H:%M}")
-        if scheduled is not None:
-            self._say(f"  已排到 {scheduled}")
-        # V1.84：提到已登记的关系对象（张总这种）就顺势提一句可挂账 ——
-        # **只提示不静默挂**（守 11.19「只显式触发」）：用户知道能挂，但
-        # 挂不挂、挂到谁由他拍板。零误判 —— 只认已登记的名字（mentioned_
-        # contacts 里那套逻辑，见 promise.py）。
-        for contact in self.app.promise.mentioned_contacts(task.title):
-            self._say(f"  提到 {contact.name}，可挂关系账（/contact {contact.name}）")
+        if push:
+            self._say(
+                receipt_line(
+                    title=task.title,
+                    today=self.app.clock.today(),
+                    role_names="、".join(
+                        self._names().get(r, "?") for r in task.role_ids
+                    ),
+                    waiting_on=captured.waiting_on,
+                    scheduled=scheduled,
+                    due=due,
+                    reminder=reminder,
+                )
+            )
+        else:
+            self._say(f"已记下：{task.title}")
+            self._say(
+                f"  形状 {task.kind.label}｜状态 {task.state.label}"
+                f"｜角色 {'、'.join(self._names().get(r, '?') for r in task.role_ids)}"
+            )
+            # V1.84：不再自动追问「意图还没说清楚」—— 快速记一笔不该被盘问。
+            # intent 是可选项，缺了有 [TODO] 兜底（rules.py / deepseek.py），
+            # 用户真要补自会用 /steps、/draft 或再补一句。**默认安静记下**。
+            if captured.waiting_on is not None:
+                self._say(f"  在等：{captured.waiting_on.who_or_what}")
+            if reminder is not None:
+                self._say(f"  提醒时间：{reminder:%Y-%m-%d %H:%M}")
+            if due is not None:
+                self._say(f"  截止时间：{due:%Y-%m-%d %H:%M}")
+            if scheduled is not None:
+                self._say(f"  已排到 {scheduled}")
+            # V1.84：提到已登记的关系对象（张总这种）就顺势提一句可挂账 ——
+            # **只提示不静默挂**（守 11.19「只显式触发」）。零误判 —— 只认
+            # 已登记的名字。**推送通道不提示**：那句话的后半截是命令，
+            # 而飞书里没有命令可打（V1.338）。
+            for contact in self.app.promise.mentioned_contacts(task.title):
+                self._say(f"  提到 {contact.name}，可挂关系账（/contact {contact.name}）")
+            self._say(f"  id={task.id}")
         self._last_capture = (task.id, task.title)
-        self._say(f"  id={task.id}")
         self._say()
         # 情境建议按钮（V1.235）：远程通道**不再教命令** —— 那行
         # ``/draft xxx 出个骨架`` 在飞书里就是要用户手打的指令，与

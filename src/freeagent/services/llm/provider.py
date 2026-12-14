@@ -41,7 +41,6 @@ __all__ = [
     "guess_to_input",
     "WRITING_INTENT_KINDS",
     "NOT_A_TASK_HINT",
-    "CANNOT_MUTATE_HINT",
 ]
 
 KIND_ACTION = "action"
@@ -466,11 +465,9 @@ NOT_A_TASK_HINT = (
     "/task <id> 看某一条的上下文。"
 )
 
-CANNOT_MUTATE_HINT = (
-    "我还没学会「改已有的一条」—— 现在只能新建事务。\n"
-    "改排期用 /today-pin <id> <日期>，放弃用 /drop <id>，"
-    "改形状用 /kind <id> <action|wait|reminder>。"
-)
+# V1.339：``CANNOT_MUTATE_HINT`` 已退场 —— 它说的是「我还没学会改已有的一条」，
+# 而改（完成 / 放下 / 改期）现在真做了。留着它只有一个作用：让人以为某处还在
+# 通往那个死胡同。拒绝文案的真源在 ``services/chat.py::ChatService._cannot_mutate``。
 
 
 @dataclass(frozen=True, slots=True)

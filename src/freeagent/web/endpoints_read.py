@@ -155,7 +155,7 @@ def chat_menu(app: App) -> dict:
         "can_do": list(CAN_DO),
         "drafts": [dict(d) for d in TASK_DRAFTS],
         "draft_note": TASK_DRAFTS_NOTE,
-        "notice": "我能读你已记的事，也能记新的；不改已有事务。",
+        "notice": "我能读你已记的事，也能记新的；已记的可以标完成、放下或改期，但不会替你删掉。",
     }
 
 

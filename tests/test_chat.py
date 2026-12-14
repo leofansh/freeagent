@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import pytest
 
+from datetime import date
+
 from freeagent.app import build_app
-from freeagent.domain import TaskKind, WaitingKind, WaitingOn
+from freeagent.domain import TaskKind, TaskState, WaitingKind, WaitingOn
 from freeagent.services.chat import CAN_DO, ChatReply, ChatReplyKind
 from freeagent.services.clock import FrozenClock
 
@@ -283,29 +285,49 @@ class TestMultiTurn:
 class TestMultiTurnKeepsSafetyBoundary:
     """多轮**不能**变成越权的入口。
 
-    这是最该盯住的一条：有了上下文之后，用户很容易顺势说
-    「把它标完成」「把它删了」——如果这时真改了数据，
-    上一轮堵住的坑就白堵了。
+    这一条是 V1.339 有意改写的契约：此前这里断言「说『把它标完成』必须
+    一动不动」—— 那是「还不会改」的年代。现在改是**真做**的，边界因此
+    从「不改」换成「只改它指的那一条、只改该改的那个字段、删不掉」：
+
+    * 指代只落在上下文第一条，别的条一个字节不动；
+    * 「删了」落成放下（行还在，撤得回来），不是物理删除；
+    * 说得出动作、说不出是哪天 —— 问一句，不动数据。
     """
 
-    @pytest.mark.parametrize("text", [
-        "把它标完成",
-        "把它删了",
-        "把它改到下周三",
-        "第一个改个时间",
-    ])
-    def test_mutate_after_listing_is_refused(self, chat, text):
-        ids = [i.task_id for i in chat.chat.respond("今天要做什么").items]
-        before = chat.tasks.list_all()
-        snapshot = [(t.id, t.state, t.scheduled_for) for t in before]
+    def _ids(self, chat):
+        return [i.task_id for i in chat.chat.respond("今天要做什么").items]
 
-        reply = chat.chat.respond(text, context_ids=ids)
+    def test_it_only_touches_the_referred_one(self, chat):
+        ids = self._ids(chat)
+        before = {t.id: (t.state, t.scheduled_for) for t in chat.tasks.list_all()}
+        chat.chat.respond("把它标完成", context_ids=ids)
+        after = {t.id: (t.state, t.scheduled_for) for t in chat.tasks.list_all()}
+        assert after[ids[0]][0] is TaskState.DONE
+        for task_id, snap in after.items():
+            if task_id != ids[0]:
+                assert snap == before[task_id], f"{task_id} 被连带改了"
 
-        after = [(t.id, t.state, t.scheduled_for) for t in chat.tasks.list_all()]
-        assert after == snapshot, f"多轮下真的改了数据：{text}"
-        assert reply.kind in (ChatReplyKind.CANNOT, ChatReplyKind.ANSWER), (
-            f"应拒绝或转成只读回答，拿到 {reply.kind.value}"
+    def test_delete_word_drops_instead_of_deleting(self, chat):
+        ids = self._ids(chat)
+        chat.chat.respond("把它删了", context_ids=ids)
+        assert any(t.id == ids[0] for t in chat.tasks.list_all()), (
+            "「删掉」落地成放下，行不能消失"
         )
+
+    def test_reschedule_touches_only_the_day(self, chat):
+        ids = self._ids(chat)
+        before = {t.id: (t.state, t.scheduled_for) for t in chat.tasks.list_all()}
+        chat.chat.respond("把它改到下周三", context_ids=ids)
+        task = chat.tasks.get(ids[0])
+        assert task.scheduled_for != before[ids[0]][1]
+        assert task.state is before[ids[0]][0], "改期不该顺带改状态"
+
+    def test_no_date_means_ask_and_do_nothing(self, chat):
+        ids = self._ids(chat)
+        before = [(t.id, t.state, t.scheduled_for) for t in chat.tasks.list_all()]
+        reply = chat.chat.respond("第一个推迟", context_ids=ids)
+        assert reply.kind is ChatReplyKind.CLARIFY
+        assert [(t.id, t.state, t.scheduled_for) for t in chat.tasks.list_all()] == before
 
     def test_recording_after_listing_still_works(self, chat):
         """别把正常记事也堵了 —— 有上下文不代表不能记新的。"""
@@ -318,19 +340,28 @@ class TestMultiTurnKeepsSafetyBoundary:
 
 
 # =============================================================================
-# 边界：不改已有事务
+# 边界：改已有事务只在指得清的时候动手（V1.339 改写）
 # =============================================================================
 class TestRefusesToMutate:
-    @pytest.mark.parametrize("text", [
-        "把周报改到下周三",
-        "删掉那条旧提醒",
-        "把会议推迟到明天",
-    ])
-    def test_mutate_request_changes_nothing(self, chat, text):
+    """**指不清就不动。** 原先这一类是「一律不动」，现在是「指得清才动」。
+
+    这三句在夹具里各是一种情形：「把周报改到下周三」能对上「销售周报初稿」
+    （唯一命中，该真改）；另外两句对不上任何一条（该问、不该挑一条改）。
+    两条路都守着同一个不变式 —— **没指清就一个字节都不动**。
+    """
+
+    def test_unique_match_really_moves(self, chat):
+        reply = chat.chat.respond("把周报改到下周三")
+        assert reply.kind is ChatReplyKind.RECORDED
+        task = next(t for t in chat.tasks.list_open() if t.title == "销售周报初稿")
+        assert task.scheduled_for == date(2026, 9, 30)
+
+    @pytest.mark.parametrize("text", ["删掉那条旧提醒", "把会议推迟到明天"])
+    def test_unmatched_target_changes_nothing(self, chat, text):
         before = chat.tasks.list_all()
         reply = chat.chat.respond(text)
-        assert reply.kind is ChatReplyKind.CANNOT
-        assert "做不到" in reply.text
+        assert reply.kind in (ChatReplyKind.CLARIFY, ChatReplyKind.CANNOT)
+        assert "做不到" not in reply.text, "现在会改，别说「做不到」"
         after = chat.tasks.list_all()
         assert len(after) == len(before)
         for a, b in zip(before, after):
@@ -349,8 +380,10 @@ class TestOpening:
             assert question in reply.text
 
     def test_help_states_the_boundary(self, chat):
-        """必须说清「不改已有事务」，否则用户会以为助手全能。"""
-        assert "不改已有事务" in chat.chat.respond("你能做什么").text
+        """要说清边界 —— 能改哪三种、以及**不会替你删掉**（V1.339 改写）。"""
+        text = chat.chat.respond("你能做什么").text
+        assert "不会替你删掉" in text
+        assert "标完成" in text
 
     def test_blank_input_is_polite(self, chat):
         reply = chat.chat.respond("   ")

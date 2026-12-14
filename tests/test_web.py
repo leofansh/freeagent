@@ -1230,7 +1230,7 @@ class TestChatEndpoint:
         _status, data, _h = get(served[0], "/api/chat")
         assert data["kind"] == "menu"
         assert data["can_do"], "必须告诉用户能问什么"
-        assert "不改已有事务" in data["notice"], "要说明边界"
+        assert "不会替你删掉" in data["notice"], "要说明边界（V1.339 改写：能改三种，但不删）"
 
     def test_page_opens_with_a_chat_box(self, served):
         _status, body, _h = get(served[0], "/")
@@ -1265,13 +1265,19 @@ class TestChatEndpoint:
         else:
             assert data["kind"] == "clarify", "不确定归属时只能追问"
 
-    def test_mutate_request_changes_nothing(self, served, seeded):
+    def test_mutate_request_really_moves(self, served, seeded):
+        """V1.339 有意改写：改已有的一条从「拒绝」变成「真做」。
+
+        从 HTTP 这条路上说一句「把周报改到下周三」，库里那条的排期要动，
+        而**条数不变**（不是新建一条）。
+        """
         before = get(served[0], "/api/all?scope=all")[1]
         status, data = post(served[0], "/api/chat", {"text": "把周报改到下周三"})
         assert status == 200
-        assert data["kind"] == "cannot"
+        assert data["kind"] == "recorded", data
+        assert "改到" in data["text"]
         after = get(served[0], "/api/all?scope=all")[1]
-        assert after["count"] == before["count"]
+        assert after["count"] == before["count"], "改期不该多出一条"
 
     def test_suggestions_come_back(self, served, seeded):
         _status, data = post(served[0], "/api/chat", {"text": "你能做什么"})
