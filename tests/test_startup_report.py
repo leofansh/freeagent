@@ -5,7 +5,10 @@
 也不假装有），所以这一版只做**看得见的那一半**：每次开工先说一句。
 
 边界比功能重要：只报逾期类、只说最久那一件、零候选不说话、
-统计坏了要说明白 —— 以及它**不是提醒**（不占坑、不落库、不结账）。
+统计坏了要说明白。V1.334 起又加两条：**一天只说一次**（``daily_digests``
+里按用途占坑，与 ``run-due`` 共用）与**跟上次比**（``scorecard_days`` 里
+已记的逾期件数当基准）。这两条的细节在 ``tests/test_upfront.py``；这个文件
+只钉终端这一侧的口径没有走样。
 """
 
 from __future__ import annotations
@@ -113,13 +116,22 @@ class TestStartupReport:
         text = repl._startup_report()
         assert "读不出来" in text, "坏掉时说判不了，而不是安静地当成没事"
 
-    def test_report_is_read_only(self, env) -> None:
-        """开机简报不改任何状态：不是提醒，不占坑、不结账。"""
+    def test_report_only_leaves_the_day_token(self, env) -> None:
+        """开机简报不改台账：只落一枚「今天说过了」的坑位（V1.334 起的契约）。
+
+        这条断言在 V1.334 被**有意改写**：原来钉的是「一个字都不写」，
+        因为那时每次开工都要重说一遍；现在一天只说一次，就必须落一枚
+        当天的坑位，否则第二个出口（``run-due`` / 再开一次终端）无从知道
+        自己该不该安静。除这一行外仍然不碰任何状态，且再说一次不会再写。
+        """
         app, repl, _buf, _clock, role = env
         _waiting(app, role, follow_up_at=datetime(2026, 10, 18, 9, 0))
         before = app.conn.total_changes
         repl._startup_report()
-        assert app.conn.total_changes == before
+        after = app.conn.total_changes
+        assert after == before + 1, "只该落一枚当天坑位"
+        assert repl._startup_report() == ""
+        assert app.conn.total_changes == after, "第二次连坑位都不该再写"
 
     def test_run_prints_it_before_the_prompt(self, env, monkeypatch) -> None:
         """真跑一次主循环：先看一眼就该看到这句，而不是敲了命令才有。"""
