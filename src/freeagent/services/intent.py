@@ -31,6 +31,7 @@ __all__ = [
     "ACK_REPLY",
     "CLARIFY_OPTIONS",
     "clarify_option_reply",
+    "clarify_write_selected",
     "CLARIFY_WRITE_REPLY",
     "CLARIFY_NONE_REPLY",
 ]
@@ -300,6 +301,16 @@ _NON_VIEW_OPTIONS = {
     CLARIFY_OPTIONS[0]: CLARIFY_WRITE_REPLY,
     CLARIFY_OPTIONS[3]: CLARIFY_NONE_REPLY,
 }
+
+
+def clarify_write_selected(text: str) -> bool:
+    """这句话是不是**点了「记一件事」**（V1.333）。
+
+    与 :func:`clarify_option_reply` 同一张表：判成「点了写类」才许「下一句
+    就是那件事」的一次性许可。散着写字符串比较，改文案时会漏一处而另一处
+    照旧 —— 症状是「点了按钮，下一句又被问一遍要不要记」。
+    """
+    return text.strip().rstrip("。.!！") == CLARIFY_OPTIONS[0]
 
 
 def clarify_option_reply(text: str) -> str | None:

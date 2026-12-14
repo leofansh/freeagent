@@ -57,6 +57,7 @@ from ..services.intent import (
     UNDO_RECENT_AMBIGUOUS_REPLY,
     UNDO_RECENT_MINUTES,
     clarify_option_reply,
+    clarify_write_selected,
     is_deferred,
     is_undo,
     pleasantry_reply,
@@ -1226,6 +1227,11 @@ class Repl:
         # 才转 ChatService，其余直接记事，于是「都不是」会被记成一条事务。
         option_reply = clarify_option_reply(text)
         if option_reply is not None:
+            # 点了「记一件事」= 下一句才是内容（V1.333）：许一次，下一句
+            # 不再被同一张卡拦一次。许可由 ChatService 持有（Web 与这里
+            # 共用同一个判定），Repl 只是**说出来**的那个人。
+            if clarify_write_selected(text):
+                self.app.chat.expect_next_as_write()
             self._say(option_reply)
             return True
 

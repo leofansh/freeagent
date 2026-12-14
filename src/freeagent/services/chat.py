@@ -50,6 +50,7 @@ from ..services.intent import (
     UNDO_AMBIGUOUS_REPLY,
     UNDO_EMPTY_REPLY,
     clarify_option_reply,
+    clarify_write_selected,
     is_deferred,
     is_greeting,
     is_undo,
@@ -67,6 +68,7 @@ from ..services.llm.provider import (
     guess_to_input,
     is_confidently_recordable,
     query_shaped,
+    read_intent,
     resolve_intent,
 )
 from ..services.roles import RoleService
@@ -292,6 +294,18 @@ _OPEN_STATES: frozenset[TaskState] = frozenset(
 
 _VIEW_QUERY_MAX_LEN = 12
 
+#: 「记一件事」点过之后，这一句要**多长**才敢直接落库（V1.333）。
+#:
+#: 他点过按钮，意愿已经明确，`is_confidently_recordable` 那三个启发式信号
+#: （动词开头 / 时间标记 / ≥10 字）就不该再拦一遍 —— 那是**用猜测否定他
+#: 说过的话**。真机复现：「周五前给张总报价」9 个字，三条信号一条不中，
+#: 于是点了「记一件事」还是被问第二遍。
+#:
+#: 但仍留一个下限：4 个字的「那个东西」落成任务就是一条脏数据，而且这类
+#: 短指代多半是**接着上一个问题**说的，不是新的一件。8 字是这一档的分界
+#: （「周五前给张总报价」9 字过、「那个东西」4 字不过）。
+_EXPECT_WRITE_MIN_LEN = 8
+
 #: **封闭**视图集：``(名字, 中文说明)``。
 #:
 #: 说明在这里而不在 LLM 那一侧，因为「这个视图到底显示什么」是领域知识 ——
@@ -402,6 +416,10 @@ class ChatService:
         #: 写库用的锁（与 ``Repl`` / 飞书共用同一把）。见 :data:`_NULL_LOCK`。
         self._lock = lock
 
+        #: 「我刚问过他这句是不是要记的事，他说了『记一件事』/『说完整些』」
+        #: 的一次性许可（V1.333）。见 :meth:`_ask_for_the_thing_itself`。
+        self._expect_write = False
+
     # -- 入口 ---------------------------------------------------------------- #
     def respond(
         self,
@@ -483,6 +501,11 @@ class ChatService:
         # 「记一件事」则会被再问一遍同一句 —— 点了却回到同一张卡。
         option_reply = clarify_option_reply(stripped)
         if option_reply is not None:
+            # 点了「记一件事」= 他给了**方向**，下一句才是内容（V1.333）。
+            # 不记住这次许可，下一句照样可能被判 UNKNOWN，于是又发同一张
+            # 卡 —— 用户看到的是「我说了要记，它还在问我要不要记」。
+            if clarify_write_selected(stripped):
+                self._expect_write = True
             return ChatReply(ChatReplyKind.ANSWER, option_reply)
 
         # 指代优先于意图：上一轮给了 7 条，现在问「第二个」不该被当成
@@ -491,11 +514,22 @@ class ChatService:
         if referred is not None:
             return self._answer_about(stripped, referred)
 
+        # 上一句是我在问「你是要记一件事，还是想看点什么？」/「说完整些」，
+        # 他这一句就是**那件事本身**（V1.333）。这是一次性许可，读完即清：
+        # 只在**这句话不像提问**时兑现 —— 「那个报价到底多少钱」不是让我
+        # 记一条。许可来自 :meth:`_clarify` 与「记一件事」那个选项，
+        # 指代 / 撤回的追问**不给**这个许可（那边下一句该是「第二个」，
+        # 强行落库就是往库里塞一条叫「第二个」的事务）。
+        expect_write = self._take_expect_write(stripped)
+
         # 模型已说拿不准（V1.329）：到这儿就不再猜了。上面的招呼 / 致谢 /
         # 暂缓 / 撤回 / 帮助 / 指代都是**精确规则**（命中就确定），照走；
         # 从这里开始的「只读视图先试」与「RECORD 需要正向信号」都是**猜**，
         # 拿不准时连猜都不该猜 —— 直接问一句，两个方向都摆出来。
-        if uncertain:
+        #
+        # 例外只有一条（V1.333）：问过一次、他也答了「记一件事」，这句话
+        # 就是答案本身 —— 再问一遍同一句是把同一句话问第二遍。
+        if uncertain and not expect_write:
             return self._clarify(stripped)
 
         # **只读视图先试**，然后才谈写。
@@ -515,10 +549,16 @@ class ChatService:
         guess = resolve_intent(
             stripped, self._llm, enabled=self._intent_routing, context=context
         )
-        if guess.kind is IntentKind.UNKNOWN:
+        if guess.kind is IntentKind.UNKNOWN and not expect_write:
             # 模型拿不准：不替他决定记不记，给中性澄清（失败方向是「问」）。
             return self._clarify(stripped)
-        intent = guess_to_input(guess)
+        if guess.kind is IntentKind.UNKNOWN:
+            # 他已经答过「记一件事」：这句按记事走，但**仍过正向信号那道闸**
+            # （见下）—— 许可只是让他那一句话不被再问一遍，不是给他一把
+            # 谁都能开的后门。
+            intent = InputIntent.RECORD
+        else:
+            intent = guess_to_input(guess)
         if intent is InputIntent.MUTATE:
             return self._cannot_mutate(stripped)
 
@@ -544,7 +584,10 @@ class ChatService:
         # 代价不对称：多问一句 vs 往角色结构里塞脏数据（角色还会反过来驱动
         # 分类，污染自我强化）。所以失败方向必须是「问」。
         if not is_confidently_recordable(stripped):
-            return self._clarify(stripped)
+            # 他点过「记一件事」、这句也够长：意愿是**他说的**，比三个
+            # 启发式信号更硬（V1.333）。否则仍按老规矩问一句。
+            if not (expect_write and len(stripped) >= _EXPECT_WRITE_MIN_LEN):
+                return self._clarify(stripped)
         return self._record(stripped)
 
     def _undo_last_capture(self, context_ids: Sequence[str]) -> ChatReply:
@@ -599,6 +642,30 @@ class ChatService:
             suggestions=CAN_DO,
         )
 
+    def expect_next_as_write(self) -> None:
+        """许一次「下一句就是他要记的那件事」（V1.333）。
+
+        给入口用：``Repl`` 自己回了「好。把这件事说一句就行」时句话不经过
+        :meth:`respond`，服务这边就不知道已经许过 —— 于是下一句照样可能
+        被再问一遍同一张卡。
+        """
+        self._expect_write = True
+
+    def _take_expect_write(self, text: str) -> bool:
+        """上一轮我请他「把那件事说一句」，这一句还算不算数（V1.333）。
+
+        **一次性**：读完即清，不管这句最后有没有落库 —— 许可只覆盖紧接
+        着的那一句。问句不算（他改口问别的了），其余都算。
+
+        为什么许可不存盘：它是「这句话在回哪一问」，跨进程没有意义 ——
+        重启后那句原话早已不在，硬把它翻出来只会把不相干的一句记成事务。
+        """
+        armed = self._expect_write
+        self._expect_write = False
+        if not armed:
+            return False
+        return read_intent(text) is not InputIntent.QUESTION
+
     def _clarify(self, text: str) -> ChatReply:
         """没把握时不猜，给选项。**这是 A+B 方案的 B**（文字版）。
 
@@ -610,6 +677,9 @@ class ChatService:
         那就两个都给，让他点/回一句即可。**分不清就别替他决定。**
         """
         options = CLARIFY_OPTIONS
+        # 问出口就算许了一次（V1.333）：他下一句可能是「记一件事」，也可能
+        # 直接说那件事 —— 两种都不该再被同一张卡拦一次。
+        self._expect_write = True
         return ChatReply(
             ChatReplyKind.CLARIFY,
             f"「{text}」我没把握 —— 你是要记一件事，还是想看点什么？\n"
