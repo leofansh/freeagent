@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Sequence
 
 __all__ = [
@@ -52,6 +52,7 @@ __all__ = [
     "is_delete_request",
     "pick_target",
     "plan_mutation",
+    "stale_day_in_title",
 ]
 
 DONE = "done"
@@ -298,7 +299,13 @@ def pick_target(
     return None, tuple(hits)
 
 
-def apply_mutation(tasks: Any, task: Any, mutation: Mutation, lock: Any) -> Any:
+def apply_mutation(
+    tasks: Any,
+    task: Any,
+    mutation: Mutation,
+    lock: Any,
+    today: Any = None,
+) -> Any:
     """真正动那一条。**唯一的写入口**。
 
     * ``DONE`` → :meth:`TasksService.complete`；
@@ -311,6 +318,9 @@ def apply_mutation(tasks: Any, task: Any, mutation: Mutation, lock: Any) -> Any:
     回执写着「改到 12 月 18 日了」，就再也不会回来核，这条事务等于废了。
     只搬**日期**、不动**时刻**：他改的是哪天办，不是几点。
     重复提醒规则（``reminder_rule``）不在这里搬，它自己算下一次。
+
+    ``today`` 给了才顺手收拾标题（V1.354）—— 标题里那句「明天」是用户
+    当初的原话，改到别处之后它就成了假话，而且紧挨着一个真的日子。
     """
     with lock:
         if mutation.action is DONE:
@@ -333,5 +343,36 @@ def apply_mutation(tasks: Any, task: Any, mutation: Mutation, lock: Any) -> Any:
                         day=mutation.when.day,
                     ),
                 )
+            if today is not None:
+                cleaner = stale_day_in_title(saved.title, mutation.when, today)
+                if cleaner is not None:
+                    saved = tasks.set_title(task.id, cleaner)
             return saved
     return task
+
+
+#: 标题开头的相对日子：``明天上午十点跟张总对预算`` 里那两个字。
+_LEADING_DAY_RE = re.compile(r"^(今天|明天|后天|大后天|昨天|前天)")
+_DAY_OFFSETS = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3, "昨天": -1, "前天": -2}
+
+
+def stale_day_in_title(title: str, new_day: Any, today: Any) -> str | None:
+    """标题开头那个日子说不动新日期时，返回去掉它的标题；否则 ``None``。
+
+    只在**开头**动，且**只删日子那两个字**：``明天上午十点跟张总对预算``
+    → ``上午十点跟张总对预算``，钟点与内容一个字不改。三条克制：
+
+    * 说对了就不动（改回明天的那条，标题里写「明天」是真话）；
+    * 去掉之后**没剩东西**就不动（「明天回电话」→「回电话」可以，但
+      「明天」两个字自成的标题不许变成空标题）；
+    * 只认开头。句子中间那句「明天」可能是别人说的期限，删了会改意思 ——
+      宁可留着，也不猜。
+    """
+    match = _LEADING_DAY_RE.match(title)
+    if match is None:
+        return None
+    said = today + timedelta(days=_DAY_OFFSETS[match.group(1)])
+    if said == new_day:
+        return None
+    rest = title[match.end():].lstrip("，,、:： ")
+    return rest or None

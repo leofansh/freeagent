@@ -516,6 +516,29 @@ class TaskService:
         self.rebuild_progress_note(task_id)
         return saved
 
+    def set_title(self, task_id: str, title: str) -> Task:
+        """改标题（V1.354）。目前只有一个调用者：**改期时说不动日子了**。
+
+        标题里那句「明天」是用户当初的原话，改期之后它就成了假话 —— 而
+        标题会原样出现在每一屏上，紧挨着一个真的日子。这里只改字，不改
+        别的；空标题直接拒（``invariant`` 不允许），因为那会让一整条事务
+        变成无名的一行。
+        """
+        now = self._clock.now()
+        current = self._tasks.get(task_id)
+        cleaned = (title or "").strip()
+        if not cleaned or cleaned == current.title:
+            return current
+        candidate = _replace(current, title=cleaned)
+        validate_task(candidate)
+        saved = self._tasks.update(candidate, now)
+        self._records.append(
+            task_id, RecordType.NOTE,
+            f"标题：{current.title} → {cleaned}", now,
+        )
+        self.rebuild_progress_note(task_id)
+        return saved
+
     def set_intent(self, task_id: str, intent: str) -> Task:
         now = self._clock.now()
         current = self._tasks.get(task_id)

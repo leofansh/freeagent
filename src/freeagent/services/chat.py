@@ -1051,6 +1051,7 @@ class ChatService:
         after = apply_mutation(
             self._tasks, task, change,
             self._lock if self._lock is not None else _NULL_LOCK,
+            self._clock.today(),
         )
         if change.action == RESCHEDULE:
             return self._moved_reply(task, after, text)
@@ -2623,6 +2624,7 @@ class ChatService:
         after = apply_mutation(
             self._tasks, target, plan,
             self._lock if self._lock is not None else _NULL_LOCK,
+            self._clock.today(),
         )
         return ChatReply(
             ChatReplyKind.RECORDED,

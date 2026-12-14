@@ -241,6 +241,57 @@ class TestTheReplySaysBothDays:
         assert "12 月 18 日" in reply.text
 
 
+class TestTheTitleStopsLying:
+    """改期之后标题里那个「明天」不许留着（V1.354）。
+
+    实测：「记一下：明天下午三点给张总回电话」→「改到周五」之后，标题仍是
+    「明天下午三点给张总回电话」，在「全部」屏上和真的「12 月 18 日」并排
+    出现 —— 一行字自己跟自己打架，用户不知道信哪个。
+    """
+
+    def test_the_leading_day_goes_when_the_day_moves(self, mine):
+        app, task = mine
+        app.tasks.set_title(task.id, "明天上午十点跟张总对预算")
+        apply_mutation(
+            app.tasks, app.tasks.get(task.id),
+            plan_mutation("改到周五", TODAY), app.lock, TODAY,
+        )
+        assert app.tasks.get(task.id).title == "上午十点跟张总对预算"
+
+    def test_a_title_that_still_tells_the_truth_is_left_alone(self, mine):
+        app, task = mine
+        app.tasks.set_title(task.id, "明天上午十点跟张总对预算")
+        apply_mutation(
+            app.tasks, app.tasks.get(task.id),
+            plan_mutation("改到明天", TODAY), app.lock, TODAY,
+        )
+        assert app.tasks.get(task.id).title == "明天上午十点跟张总对预算"
+
+    def test_a_title_that_is_only_a_day_is_not_emptied(self, mine):
+        app, task = mine
+        app.tasks.set_title(task.id, "明天")
+        apply_mutation(
+            app.tasks, app.tasks.get(task.id),
+            plan_mutation("改到周五", TODAY), app.lock, TODAY,
+        )
+        assert app.tasks.get(task.id).title == "明天", "宁可留着，也不许变成空标题"
+
+    def test_a_day_in_the_middle_of_a_title_is_not_touched(self):
+        """句子中间那个「明天」可能是别人说的期限，删了会改意思。"""
+        from freeagent.services.mutate import stale_day_in_title
+
+        assert stale_day_in_title("跟张总确认明天的会议", date(2026, 12, 18), TODAY) is None
+
+    def test_a_title_without_a_day_is_not_touched(self):
+        from freeagent.services.mutate import stale_day_in_title
+
+        assert stale_day_in_title("写销售周报", date(2026, 12, 18), TODAY) is None
+
+    def test_an_empty_title_is_refused(self, mine):
+        app, task = mine
+        assert app.tasks.set_title(task.id, "   ").title == task.title
+
+
 class TestThroughTheChat:
     """三个入口走同一个 :meth:`ChatService.mutate`。"""
 
