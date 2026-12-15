@@ -76,9 +76,11 @@ MOVES = (
 SCOPES = (
     "today",          # 今天要动的事
     "week",           # 今天起七天
+    "next_week",      # 下周一~周日（V1.377：问「下周」时 week 答的是这周，范围就错了）
     "waiting",        # 我在等别人什么
     "reminders",      # 有哪些提醒
     "done_last_week", # 上周做完的
+    "done_this_week", # 这周做完的（V1.373：此前只有「上周」，问这周也会被答成上周）
     "all",            # 全部未结束
     "task",           # 某一件事（配 aspect）
 )
@@ -93,9 +95,11 @@ ASPECTS = ("due", "progress", "why")
 _LEGACY_VIEWS = {
     "today": ("show", "today", ""),
     "week": ("show", "week", ""),
+    "next_week": ("show", "next_week", ""),
     "waiting": ("show", "waiting", ""),
     "reminders": ("show", "reminders", ""),
     "week_done": ("show", "done_last_week", ""),
+    "this_week_done": ("show", "done_this_week", ""),
     "all": ("show", "all", ""),
     "due": ("show", "task", "due"),
     "progress": ("show", "task", "progress"),
@@ -129,6 +133,8 @@ _ALIASES = {
     "this_week": "week",
     "week_view": "week",
     "thisweek": "week",
+    "nextweek": "next_week",
+    "next_week": "next_week",
     "view": "show",
     "list": "show",
     "look": "show",
@@ -146,9 +152,15 @@ _NEEDS_TARGET = frozenset({"complete", "drop", "reschedule", "delete"})
 VIEW_PHRASE = {
     "today": "今天该做什么",
     "week": "这周我得盯哪几件事",
+    # V1.377：week 的范围是「今天起七天」，问「下周有什么安排」时它答的
+    # 是这周剩下的日子 —— 内容没错，范围错了，而回执读起来完全正常。
+    "next_week": "下周有什么安排",
     "waiting": "我在等什么",
     "reminders": "有什么提醒",
     "week_done": "我上周完成了什么",
+    # V1.373：闭集里原先只有「上周做完的」，于是「这周我做了什么」只能被
+    # 答成上周。这一格补的是**同一件事的另一个范围**，不是新动词。
+    "this_week_done": "我这周做了什么",
     "all": "全部未结束的事",
 }
 

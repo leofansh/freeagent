@@ -893,6 +893,36 @@ class RecordRepo(_RepoBase):
         records = [self._row_to_record(r) for r in rows]
         return tuple(reversed(records))
 
+    def list_since(
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        types: Sequence[RecordType] | None = None,
+    ) -> list[TaskRecord]:
+        """某一段时间里的记录，按时间升序。**跨任务**取（V1.364）。
+
+        为什么要有它：``list_all`` 之后再在 Python 里筛，等于把整库记录
+        读进内存换一个 where —— 记录表是只追加的，它只会越来越长。
+        而这类查询（「这周做了几次」）天生带窗口，窗口就该下到 SQL。
+
+        ``types`` 为 ``None`` 时取全部类型（与 ``list_all`` 同一语义，
+        只是加了窗口）。时间段是**左闭右开**：``until`` 那天的零点归下一天，
+        不归这一天。``until`` 为空表示「到现在为止」。
+        """
+        sql = "SELECT * FROM task_records WHERE ts >= ?"
+        params: list[object] = [since.isoformat()]
+        if until is not None:
+            sql += " AND ts < ?"
+            params.append(until.isoformat())
+        if types:
+            marks = ",".join("?" for _ in types)
+            sql += f" AND type IN ({marks})"
+            params.extend(t.value for t in types)
+        sql += " ORDER BY ts ASC, seq ASC"
+        rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
     def list_all(self) -> list[TaskRecord]:
         """全量记录，按时间升序。
 
@@ -1701,6 +1731,59 @@ class ReminderSendsRepo(_RepoBase):
             self._conn.execute(
                 "DELETE FROM reminder_sends WHERE task_id = ? AND token = ?",
                 (task_id, token),
+            )
+
+
+class ReminderSnoozeRepo(_RepoBase):
+    """「这一次延后到什么时候」（V1.365，表 ``reminder_snoozes``）。
+
+    **只存取，不判断**：什么时候该响、延后算不算过期，全部由
+    :class:`~freeagent.services.reminders.ReminderEngine` 拿时钟去判。
+    存储层知道「有这么一个时刻」就够了。
+
+    与 ``tasks.reminder_time`` 是两件事，不是一个字段的两种写法：
+    ``reminder_time`` 是「下一次」（周期任务响完后已经是明天八点），
+    这里存的是「刚才那一次，他想晚点再看」。写在一起就会把明天的排程
+    覆盖掉 —— 症状是「延后一次，明天不响了」。
+    """
+
+    def set(self, task_id: str, until: datetime, now: datetime) -> None:
+        """写/覆盖这一条事务的延后时刻。
+
+        覆盖写而不是「已存在就拒绝」：一天里延后两次很常见
+        （「十分钟后」后又「再等半小时」），后一次才是他现在想要的。
+        """
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO reminder_snoozes (task_id, until, set_at)"
+                " VALUES (?, ?, ?)"
+                " ON CONFLICT(task_id) DO UPDATE SET"
+                " until = excluded.until, set_at = excluded.set_at",
+                (task_id, until.isoformat(), now.isoformat()),
+            )
+
+    def until(self, task_id: str) -> datetime | None:
+        """这一条事务的延后时刻；没有延后返回 ``None``。"""
+        row = self._conn.execute(
+            "SELECT until FROM reminder_snoozes WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        return None if row is None else _dt_in(row[0])
+
+    def due(self, now: datetime) -> list[tuple[str, datetime]]:
+        """延后时刻已经到了的 ``(task_id, until)`` 列表，按时刻升序。"""
+        rows = self._conn.execute(
+            "SELECT task_id, until FROM reminder_snoozes WHERE until <= ?"
+            " ORDER BY until ASC",
+            (now.isoformat(),),
+        ).fetchall()
+        return [(r["task_id"], _dt_in(r["until"])) for r in rows]
+
+    def clear(self, task_id: str) -> None:
+        """延后交付之后销账。没延后过也不报错（幂等）。"""
+        with self._tx():
+            self._conn.execute(
+                "DELETE FROM reminder_snoozes WHERE task_id = ?", (task_id,)
             )
 
 

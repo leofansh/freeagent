@@ -20,7 +20,25 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-__all__ = ["receipt_line", "speak_day"]
+__all__ = ["receipt_line", "recurring_words", "speak_day"]
+
+_WEEKDAY_WORD = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日"}
+
+
+def recurring_words(rule: Any) -> str:
+    """重复规则说人话：「每天 08:00」「每周三 09:00」（V1.358）。
+
+    **不带时区**。``RecurrenceRule.describe()`` 写成「每天 08:00
+    （Shanghai）」，那是配置排查看的；用户要确认的是「它到底几点叫我」。
+    """
+    hhmm = rule.time[:5]
+    if rule.kind == "daily":
+        return f"每天 {hhmm}"
+    if tuple(rule.weekdays) == (1, 2, 3, 4, 5):
+        # 「每周一、周二、周三、周四、周五 09:00」没人这么说话（V1.362）。
+        return f"工作日 {hhmm}"
+    days = "、".join(f"周{_WEEKDAY_WORD[d]}" for d in rule.weekdays)
+    return f"每{days} {hhmm}"
 
 
 def speak_day(day: date, today: date) -> str:
@@ -50,11 +68,16 @@ def receipt_line(
     scheduled: date | None = None,
     due: datetime | None = None,
     reminder: datetime | None = None,
+    recurring: str | None = None,
 ) -> str:
     """一句话回执：**先说记成了什么**，再一句人话讲清时间与归属。
 
     顺序是有讲究的：用户要确认的永远是「它把我那句记成什么了」，所以标题在最前；
     其余（哪个脉络、排到哪天、什么时候提醒）是次要信息，跟在破折号后面。
+
+    ``recurring``（V1.358）是「每天 08:00」这样的说法，有它时**顶掉**
+    「08:00 提醒你」：同一句里两句话都说「八点」，一句说天天、一句说一次，
+    读的人只会记住后一句 —— 而那正是错的。
     """
     clean = (title or "").strip().rstrip("。")
     bits: list[str] = []
@@ -67,10 +90,19 @@ def receipt_line(
         bits.append(_scheduled_phrase(scheduled, today))
     else:
         # 必须明说：不说的话用户记完再问「今天该做什么」看不到它，会再记一遍。
-        bits.append("还没排期，今天这一屏里不会出现")
+        # 说人话（V1.367）：「这一屏」是界面里的词，老板不看界面结构，他要
+        # 知道的是「今天要不要惦记这件事」。
+        bits.append("还没排日子，今天不用惦记它")
     if due is not None:
         bits.append(f"{due:%H:%M} 前截止")
-    if reminder is not None:
-        bits.append(f"{reminder:%H:%M} 提醒你")
+    if recurring:
+        bits.append(f"{recurring} 提醒你")
+    elif reminder is not None:
+        # 跨天要说日子（V1.369）：「两小时后提醒我」在晚上十一点说，落到的是
+        # 明天 01:00 —— 只念「01:00 提醒你」会读成今天凌晨，方向反了。
+        if reminder.date() != today:
+            bits.append(f"{speak_day(reminder.date(), today)} {reminder:%H:%M} 提醒你")
+        else:
+            bits.append(f"{reminder:%H:%M} 提醒你")
     tail = f" —— {'，'.join(bits)}。" if bits else "。"
     return f"已记下：{clean}{tail}"

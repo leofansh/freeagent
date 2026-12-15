@@ -24,7 +24,12 @@ from freeagent.app import build_app
 from freeagent.cli.app import Repl
 from freeagent.services.chat import ChatReplyKind
 from freeagent.services.clock import FrozenClock
-from freeagent.services.intent import ACK_REPLY, THANKS_REPLY, pleasantry_reply
+from freeagent.services.intent import (
+    ACK_REPLY,
+    SIGNOFF_REPLY,
+    THANKS_REPLY,
+    pleasantry_reply,
+)
 from freeagent.services.sorting import EnergyWindows
 
 NOW = datetime(2026, 12, 9, 9, 0)
@@ -73,6 +78,20 @@ class TestJudge:
         """招呼仍归招呼那道闸 —— 两闸不重叠，谁先谁后都不该互相抢。"""
         assert pleasantry_reply("你好") is None
         assert pleasantry_reply("在吗") is None
+
+    @pytest.mark.parametrize(
+        "text", ["行，先这样", "先这样吧", "就这样", "先到这儿", "没别的事了"]
+    )
+    def test_signoff_gets_one_line(self, text: str) -> None:
+        """收尾语只回一句（V1.367）—— 实测它会念一串还没办的事。"""
+        assert pleasantry_reply(text) == SIGNOFF_REPLY
+
+    @pytest.mark.parametrize(
+        "text", ["就这样定了吧", "先这样发给张总", "先这样，明天再说"]
+    )
+    def test_signoff_does_not_swallow_business(self, text: str) -> None:
+        """带对象/带后续的一律放行 —— 收尾闸吞掉的会是一条真事。"""
+        assert pleasantry_reply(text) is None
 
 
 class TestTerminal:

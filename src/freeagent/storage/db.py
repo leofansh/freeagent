@@ -131,7 +131,7 @@ __all__ = [
 #:      「判错」：字段被改不等于我判错了（需求会变、人会改口），屏上只敢说
 #:      「你改过我 N 次」。append-only，old_value 存全文 —— 只存 diff 没法
 #:      回答「当初记的是什么」。
-SCHEMA_VERSION = 55
+SCHEMA_VERSION = 56
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -974,6 +974,22 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         # 可空：V1.303 那批历史行没有这一格（不补 0 —— 0 是「一条没改」，
         # 而事实是那几天没记）。
         "ALTER TABLE scorecard_days ADD COLUMN corrections_7d INTEGER",
+    ),
+    (
+        "55 → 56：reminder_snoozes（这一次延后到什么时候，V1.365）",
+        # 为什么不能直接改 tasks.reminder_time：那个字段是「**下一次**」
+        # （周期任务响过一次后已经是明天八点）。「这一次十分钟后再叫」
+        # 是另一件事 —— 写进 reminder_time 会把明天的排程覆盖掉，
+        # 症状是「延后一次，明天不响了」。
+        #
+        # 为什么是一张表而不是 tasks 加一列：Task 的形状被十几处序列化 /
+        # 替身读着，加一列要为「没人用的状态」改一圈；而延后天生是
+        # 「一条事务最多一个」的关系，主键 task_id 正好表达它。
+        "CREATE TABLE IF NOT EXISTS reminder_snoozes ("
+        "task_id TEXT PRIMARY KEY NOT NULL"
+        " REFERENCES tasks(id) ON DELETE CASCADE, "
+        "until TEXT NOT NULL, "
+        "set_at TEXT NOT NULL)",
     ),
 )
 

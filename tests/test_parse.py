@@ -6,7 +6,12 @@ from datetime import date, datetime, time
 
 import pytest
 
-from freeagent.cli.parse import parse_date_expr, parse_time_expr
+from freeagent.cli.parse import (
+    RecurringSpec,
+    parse_date_expr,
+    parse_recurrence,
+    parse_time_expr,
+)
 
 TODAY = date(2026, 9, 26)  # 周六
 
@@ -96,3 +101,78 @@ def test_cn_number_rejects_nonsense():
 
     assert _cn_number("零一") is None
     assert _cn_number("猫") is None
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # 「上周X」= 上一自然周的第 X 天（V1.355）。此前被认成「本周X」——
+        # 那是**未来**的日子，而说话人指的是过去。
+        ("上周三", date(2026, 9, 16)),
+        ("上个星期三", date(2026, 9, 16)),
+        ("改到上周五", date(2026, 9, 18)),
+        # 对照组：不带「上」的仍然按本周算，已过则顺延（既有行为）。
+        ("周三", date(2026, 9, 30)),
+        ("下周三", date(2026, 9, 30)),
+    ],
+)
+def test_last_week_is_behind_us(text, expected):
+    assert parse_date_expr(text, TODAY) == expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # 往前的日子此前没登记（V1.355）：一句「改到前天」解析不出日子，
+        # 过去日那道闸就认不出来 —— Web 实测正是从这一格漏过去的。
+        ("前天", date(2026, 9, 24)),
+        ("大前天", date(2026, 9, 23)),
+        ("改到前天", date(2026, 9, 24)),
+        ("改到大前天", date(2026, 9, 23)),
+    ],
+)
+def test_the_days_before_yesterday(text, expected):
+    assert parse_date_expr(text, TODAY) == expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # 「每天八点提醒我」—— 重复词 + 钟点 + 提醒意图，三样齐了才算（V1.358）。
+        ("每天早上八点提醒我看日报", RecurringSpec("daily", "08:00", ())),
+        ("每天 8:30 提醒我吃药", RecurringSpec("daily", "08:30", ())),
+        # 没说钟点：给 09:00，回执会把钟点说出来，用户能当场纠。
+        ("每天提醒我喝水", RecurringSpec("daily", "09:00", ())),
+        # 每周X：星期几必须留住，否则「每周三」会变成「每天」。
+        ("每周三下午三点提醒我跟产品对需求", RecurringSpec("weekly", "15:00", (3,))),
+        ("每星期五上午十点提醒我写周报", RecurringSpec("weekly", "10:00", (5,))),
+        # 工作日 = 每周五天的 weekly（V1.362）。三种说法都认。
+        ("工作日早上九点提醒我看日报", RecurringSpec("weekly", "09:00", (1, 2, 3, 4, 5))),
+        ("周一到周五下午六点提醒我复盘", RecurringSpec("weekly", "18:00", (1, 2, 3, 4, 5))),
+        ("每个工作日九点提醒我打卡", RecurringSpec("weekly", "09:00", (1, 2, 3, 4, 5))),
+        # 「星期三」的「天」不是「每天」：认错就成了一条天天响的闹钟。
+        ("每星期三下午三点提醒我跟产品对需求", RecurringSpec("weekly", "15:00", (3,))),
+    ],
+)
+def test_a_recurring_reminder_is_read(text, expected):
+    assert parse_recurrence(text, TODAY) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 陈述日常，不是叫我定闹钟 —— 少了这道闸，「我每天都在写周报」
+        # 会被落成一条每天九点响的提醒。
+        "我每天都在写周报",
+        # 每周X 却没给钟点：不拿 09:00 硬套，宁可问一句。
+        "每周三提醒我跟产品对需求",
+        # 工作日照样要钟点（V1.362）：道理同上。
+        "工作日提醒我看日报",
+        # 没有重复词。
+        "明天下午三点提醒我开会",
+        # 「经常」不是周期。
+        "经常提醒我自己喝水",
+    ],
+)
+def test_a_recurring_reminder_is_not_guessed(text):
+    assert parse_recurrence(text, TODAY) is None

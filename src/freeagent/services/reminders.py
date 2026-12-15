@@ -38,7 +38,12 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
 from ..domain import NotFoundError, RecordType, Task
-from ..storage.repos import RecordRepo, ReminderSendsRepo, TaskRepo
+from ..storage.repos import (
+    RecordRepo,
+    ReminderSendsRepo,
+    ReminderSnoozeRepo,
+    TaskRepo,
+)
 from .clock import Clock
 from .recurrence import RecurrenceError, parse_rule
 
@@ -128,6 +133,13 @@ class ReminderEntry:
     due_at: datetime
     missed: bool
 
+    #: 这一条是「延后到期」而不是「排程到点」（V1.365）。
+    #:
+    #: 两种条目都要推、都要去重，但送达之后的收尾相反：到点的那条若带
+    #: 周期规则要推进到下一次；延后的这条只销掉延后行，``reminder_time``
+    #: **一个字都不能动**（它已经是明天那一次了）。
+    snoozed: bool = False
+
 
 @dataclass(frozen=True, slots=True)
 class ReminderDigest:
@@ -199,6 +211,7 @@ class ReminderEngine:
         *,
         quiet_hours: QuietHours | None = None,
         sends: ReminderSendsRepo | None = None,
+        snoozes: "ReminderSnoozeRepo | None" = None,
     ) -> None:
         self._tasks = tasks
         self._records = records
@@ -208,6 +221,9 @@ class ReminderEngine:
         #: 令牌仍是唯一凭据。build_app 恒传；那个回退只给老测试兜底，
         #: 不许新代码依赖它（跨进程原子性只在 sends 存在时成立）。
         self._sends = sends
+        #: 延后表（V1.365，表 ``reminder_snoozes``）。``None`` = 老装配
+        #: （手工 new 的替身），此时 due() 只看到点的那一路，行为与从前一致。
+        self._snoozes = snoozes
         #: 安静窗口（9.8）。``None`` = 不启用（默认朝关）。
         #:
         #: 刻意放在引擎里而不是调用方：三条通道（终端 / 飞书 / Web）共用
@@ -228,6 +244,22 @@ class ReminderEngine:
     def _token(reminder_time: datetime) -> str:
         """去重令牌：同一次提醒只发一遍。"""
         return f"at:{reminder_time.isoformat()}"
+
+    @staticmethod
+    def _snooze_token(until: datetime) -> str:
+        """延后那一次的去重令牌（V1.365）。
+
+        前缀必须与 :meth:`_token` 不同：同一个事务在同一天既可能「到点」
+        也可能「延后到期」，两条是**两次不同的打扰**，混用一个令牌会让
+        第二次被当成「已发过」而静默吞掉。
+        """
+        return f"snooze:{until.isoformat()}"
+
+    def token_of(self, entry: ReminderEntry) -> str:
+        """一条提醒的去重令牌。两种条目各有各的前缀。"""
+        if entry.snoozed:
+            return self._snooze_token(entry.due_at)
+        return self._token(entry.due_at)
 
     def _already_sent(self, task_id: str, token: str) -> bool:
         """审计记录里有没有这个令牌 = 这条**确认送达过**没有。
@@ -291,6 +323,29 @@ class ReminderEngine:
             )
             (missed if entry.missed else fired).append(entry)
 
+        # 延后到期的那一路（V1.365）：「十分钟后再叫我」推完之后
+        # ``tasks.reminder_time`` 还是明天八点，延后时刻只活在这张表里。
+        if self._snoozes is not None:
+            for task_id, until in self._snoozes.due(now):
+                token = self._snooze_token(until)
+                if self._already_sent(task_id, token):
+                    continue
+                if self._sends is not None and not self._claim(task_id, token, now):
+                    continue
+                try:
+                    task = self._tasks.get(task_id)
+                except NotFoundError:
+                    # 事务没了，延后行也跟着级联没了；这里只是防御一次竞态。
+                    continue
+                entry = ReminderEntry(
+                    task_id=task_id,
+                    title=task.title,
+                    due_at=until,
+                    missed=now - until > MISSED_AFTER,
+                    snoozed=True,
+                )
+                (missed if entry.missed else fired).append(entry)
+
         return ReminderDigest(fired=tuple(fired), missed=tuple(missed))
 
     def _claim(self, task_id: str, token: str, now: datetime) -> bool:
@@ -316,7 +371,7 @@ class ReminderEngine:
         if self._sends is None or digest.is_empty:
             return
         for entry in digest.entries:
-            self._sends.release(entry.task_id, self._token(entry.due_at))
+            self._sends.release(entry.task_id, self.token_of(entry))
 
     def acknowledge(self, digest: ReminderDigest) -> None:
         """确认送达：写审计记录，并**推进重复提醒到下一次**。
@@ -347,9 +402,15 @@ class ReminderEngine:
             self._records.append(
                 entry.task_id,
                 RecordType.REMINDER_FIRED,
-                self._token(entry.due_at),
+                self.token_of(entry),
                 now,
             )
+            if entry.snoozed:
+                # 延后那一次交付完了，销账。**不推进** ``reminder_time``：
+                # 它已经是明天那一次，动它就是「延后一次，明天不响了」。
+                if self._snoozes is not None:
+                    self._snoozes.clear(entry.task_id)
+                continue
             self._advance_recurring(entry.task_id, now)
 
     def _advance_recurring(self, task_id: str, now: datetime) -> None:

@@ -34,6 +34,7 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
 from ..domain import ORIGIN_SELF, TaskKind, WaitingKind, WaitingOn
+from .receipt import recurring_words
 
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
     from ..domain import Task
@@ -92,6 +93,49 @@ def guess_wait_target(text: str) -> str:
     return "对方"
 
 
+#: 「每天 / 每周三」和「早上八点」这类**时间前缀**（V1.358）。
+#: 剥掉它们，标题才是事情本身：「每天早上八点提醒我看日报」→「看日报」。
+#: 不剥的话每一屏都是「每天 … 提醒你喝水」—— 日期已经在「提醒」那一格说过了。
+_PERIOD_RE = re.compile(
+    r"^(?:每周一(?:到|至)周五|周一到周五|周一至周五|工作日|"
+    r"每天|每日|天天|每(?:周|星期)\s*[一二三四五六日天1-7])"
+)
+_CLOCK_NUM = r"\d{1,2}|[〇零一二两三四五六七八九十]{1,3}"
+_CLOCK_PREFIX_RE = re.compile(
+    rf"^(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?\s*"
+    rf"(?:{_CLOCK_NUM})\s*(?:点|[:：])\s*(?:(?:{_CLOCK_NUM})|半)?\s*分?"
+)
+_REMIND_PREFIX_RE = re.compile(r"^(?:提醒一下|提醒|叫我|喊我|通知我)\s*(?:我|您)?[，,、 ]*")
+#: 剥完之后短于这个长度就不剥 —— 「每天八点提醒我」剥空了，那句原话就是内容。
+_MIN_RECURRING_TITLE = 2
+
+
+def _strip_recurring_prefix(text: str) -> str:
+    """把「每天八点提醒我」这层壳剥掉，留下事情本身（V1.358）。
+
+    只剥**开头**，且一轮一轮地剥（周期 → 钟点 → 提醒词），每轮剥完再看
+    下一轮：「每天早上八点提醒我看日报」要走三步。剥空了就退回原话。
+    """
+    current = text.strip()
+    for _ in range(3):
+        for pattern in (_PERIOD_RE, _CLOCK_PREFIX_RE, _REMIND_PREFIX_RE):
+            match = pattern.match(current)
+            if match and match.end() > 0:
+                candidate = current[match.end():].lstrip("，,、：: 　")
+                if len(candidate) >= _MIN_RECURRING_TITLE:
+                    current = candidate
+    return current
+
+
+def _recurring_phrase(rule: Any, _hhmm: str = "") -> str:
+    """回执里那句周期说法 —— 实现在 ``services.receipt.recurring_words``。
+
+    放在 receipt 是因为**要说的不只是记事回执**：「有什么提醒」那一屏也要
+    把「每天 08:00」说出来，两份实现必然漂移。
+    """
+    return recurring_words(rule)
+
+
 @dataclass(frozen=True, slots=True)
 class Capture:
     """一句话落成的那条事务，连同回执要用的几个事实。"""
@@ -101,6 +145,9 @@ class Capture:
     due: datetime | None
     reminder: datetime | None
     waiting_on: WaitingOn | None
+    #: 重复提醒的人话说法（「每天 08:00」「每周三 09:00」），没有就是 ``None``。
+    #: 回执要用它替掉「一次性的 8 点提醒」—— 这两句说反了，用户会以为只说了一次。
+    recurring: str | None = None
 
 
 def capture_task(
@@ -130,9 +177,17 @@ def capture_task(
     - 说了具体钟点、且形状是 REMINDER → ``reminder_time``；
     - 说了具体钟点、别的形状 → ``due_time``（截止时间）；
     - 「下午三点提醒我」没说哪天 → 补成**今天**，否则提醒永远不触发；
-    - 只说了日期 → ``scheduled_for``，进今天视图。
+    - 只说了日期 → ``scheduled_for``，进今天视图；
+    - 说了「每天 / 每周X」→ 落成**重复规则**，``reminder_time`` 由规则
+      算下一次（V1.358）。
     """
-    from ..cli.parse import parse_date_expr, parse_time_expr
+    from ..cli.parse import (
+        parse_date_expr,
+        parse_delay,
+        parse_recurrence,
+        parse_time_expr,
+        strip_delay_frame,
+    )
 
     task_kind = kind if isinstance(kind, TaskKind) else TaskKind(kind)
 
@@ -142,10 +197,41 @@ def capture_task(
     # 收在这一处而不是各入口各剥一遍：三个入口都从这里进（V1.237）。
     text = strip_write_prefix(text)
 
+    # 时长必须**在剥标题之前**读（V1.371 踩过：先剥、后读，剥完只剩
+    # 「看日报」，于是这句话不再有时长，提醒那一格空着落下 —— 而回执
+    # 照样说「记下了」）。
+    delay = parse_delay(text)
+    spoken = text  # 剥过标题的 text 已经没有「提醒我」了，判形状要用原话
+    # 有提醒形状的时长句，时间会被写进 ``reminder_time``，标题里就不必再说
+    # 一遍。没有提醒形状的（「十分钟后开会」）**必须留着** —— 那条待办没有
+    # 时间字段，剥掉之后「十分钟后」这个信息就真没了（V1.371 实测返修）。
+    delay_is_a_reminder = delay is not None and any(
+        word in spoken for word in ("提醒我", "叫我", "喊我", "通知我", "再提醒")
+    )
+
+    today = clock.today()
+
+    # 重复句的**时间前缀不进标题**（V1.358）：日期与周期已经在「提醒」
+    # 那一格说清楚了，标题里再写一遍就成了「每天八点提醒你喝水」这种念稿子。
+    # 必须在 ``refine_title`` 之前剥 —— 模型的标题是从这句话里改写的，
+    # 剥在后面等于剥给模型看不见。
+    spec = parse_recurrence(text, today)
+    if spec is not None:
+        bare = _strip_recurring_prefix(text)
+        if bare and bare != text:
+            text = bare
+    elif delay_is_a_reminder:
+        # 相对时长那一类同样不念稿子（V1.371）：回执会写「11:00 提醒你」，
+        # 标题里再来一句「十分钟后提醒看日报」就是同一件事说两遍。
+        # 实测原话：「记下了，十分钟后提醒你看日报，排在今天，今天 12:53
+        # 提醒你」—— 老板听到的是三个时间点。
+        bare = strip_delay_frame(text)
+        if len(bare) >= 2:
+            text = bare
+
     # ── 锁外：网络 ────────────────────────────────────────────────────
     resolved_title = title if title is not None else llm.refine_title(text)
 
-    today = clock.today()
     scheduled = parse_date_expr(text, today)
     if scheduled is None and default_day is not None:
         # 「明天上午十点跟张总对预算，下午三点把材料发给财务」的第二段里
@@ -161,15 +247,52 @@ def capture_task(
             since=clock.now(),
         )
 
+    # 重复提醒（V1.358）：「每天早上八点提醒我看日报」若只说成一次性提醒，
+    # 明天响过就再也不会响，而用户以为自己在办一件长期的事。
+    rule = None
+    recurring: str | None = None
+    if spec is not None:
+        from .recurrence import RecurrenceRule, local_zone_name
+
+        rule = RecurrenceRule(
+            kind=spec.kind,
+            time=spec.time,
+            timezone=local_zone_name(),
+            weekdays=spec.weekdays,
+        )
+        recurring = _recurring_phrase(rule)
+
     due = None
     reminder = None
     parsed_time = parse_time_expr(text, scheduled or today)
     if parsed_time is not None:
-        if task_kind is TaskKind.REMINDER:
+        if task_kind is TaskKind.REMINDER or rule is not None:
+            # 带重复的一句话必定是提醒（「每天八点提醒我」哪怕模型判成
+            # 动作，用户的意思也是到点叫他），所以规则在时按提醒落。
             reminder = parsed_time
         else:
             due = parsed_time
-    if scheduled is None and task_kind is TaskKind.REMINDER and reminder is not None:
+    if parsed_time is None and rule is None and reminder is None:
+        # 「十分钟后提醒我看日报」（V1.369）。这类句子没有钟点，这里过去
+        # 认不出来，于是它落成一条**没有时间的待办**：回执说「还没排日子」，
+        # 而用户听到的是「十分钟后会叫我」—— 说了做不到，比不记更糟。
+        #
+        # 两个条件都要：有时长、有**提醒形状**。「十分钟后开会」没有提醒
+        # 形状，它只是在描述以后的事，落成待办就是对的。
+        if delay_is_a_reminder:
+            reminder = clock.now() + delay
+            if scheduled is None:
+                scheduled = reminder.date()
+    if rule is not None:
+        # 有规则时，**下一次由规则算**，不用 parse 出来那个时刻：早上十点
+        # 说「每天八点」，parse 给的是「今天八点」—— 一个已经过去、永远
+        # 不会响的时刻。规则知道跳过今天。
+        reminder = rule.next_after(clock.now())
+        if parse_date_expr(text, today) is None and default_day is None:
+            # 原话没说哪天（「每天八点提醒我看日报」）：排期就跟着下一次走，
+            # 今天已过点就落在明天，别让它挂在今天这一屏上装样子。
+            scheduled = reminder.date()
+    elif scheduled is None and task_kind is TaskKind.REMINDER and reminder is not None:
         scheduled = reminder.date()
 
     # ── 锁内：角色解析 + 建事务的三条语句 ─────────────────────────────
@@ -186,6 +309,12 @@ def capture_task(
             waiting_on=waiting_on,
             origin=ORIGIN_SELF,
         )
+        if rule is not None:
+            # 装规则顺便把 ``reminder_time`` 对齐到下一次（V1.357 修好的
+            # 就是这条路：naïve 时刻原先是直接抛异常的）。放在 create
+            # 之后而不是之前：规则要挂在已有的事务上。
+            task = tasks.set_reminder_rule(task.id, rule)
+            reminder = task.reminder_time
 
     return Capture(
         task=task,
@@ -193,4 +322,5 @@ def capture_task(
         due=due,
         reminder=reminder,
         waiting_on=waiting_on,
+        recurring=recurring,
     )

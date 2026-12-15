@@ -193,5 +193,7 @@ class TestMigration:
         # v55（V1.314）：scorecard_days 加 corrections_7d。
         # v54（V1.312）：standing_orders 加 last_fingerprint / same_streak。
         # v53（V1.310）：standing_orders 加 last_report（交出去的账要能回看）。
-        assert SCHEMA_VERSION == 55
+        # v56（V1.365）：reminder_snoozes（这一次延后到什么时候）。
+        assert SCHEMA_VERSION == 56
+
 

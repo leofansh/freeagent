@@ -499,3 +499,40 @@ class TestItSoundsLikeAMemoNotACatalog:
             "第一个什么时候到期", "这件没设截止，只排在明天十点。", True
         )
         assert not _dodges_the_question("第一个什么时候到期", "明天十点截止。", False)
+
+
+class TestAQuestionIsNotAReceipt:
+    """做过的事，回执必须是陈述句（V1.356）。
+
+    实测（2026-12-14，Web）：模型对「改到昨天」给出 ``reschedule``，``reply``
+    却写着「…确认吗？」—— 然后照做了。若模型把这句原样搬到回执上，用户看到
+    的是「确认吗」，而库里已经改了 —— 他会以为没事发生。
+    """
+
+    def test_the_receipt_is_not_spoken_as_a_question(self, seeded):
+        app, report = seeded
+        app.chat._llm = _TalkLLM("写销售周报这件改到明天，确认吗？")
+        out = _run(app, "把周报改到明天")
+        assert "确认吗" not in out
+        assert "改到" in out
+
+    def test_a_real_clarify_may_still_ask(self, seeded):
+        """守卫不许误伤澄清 —— 问句在澄清里本来就是要的。"""
+        from freeagent.services.chat import ChatReply, ChatReplyKind
+
+        app, _ = seeded
+        app.chat._llm = _TalkLLM("你说的「那个」是指哪一条？")
+        reply = app.chat._maybe_voice(
+            ChatReply(ChatReplyKind.CLARIFY, "你说的是哪一条？"), asked="那个"
+        )
+        assert "哪一条" in reply.text
+
+    def test_the_guard_looks_at_the_tail_not_the_whole_sentence(self):
+        from freeagent.services.chat import _said_as_a_question
+
+        assert _said_as_a_question("改到明天，确认吗？")
+        assert _said_as_a_question("改到明天了，你看对吗")
+        assert _said_as_a_question("要改到明天吗")
+        assert not _said_as_a_question("改到明天了，明天 15:00 提醒你。")
+        assert not _said_as_a_question("标完成了：「写销售周报」。")
+

@@ -485,3 +485,123 @@ class TestTheClosedSetIsVerbsNotNouns:
         )
         assert "scope" in system and "aspect" in system
         assert "today" not in system.split("scope")[0]
+
+
+class TestTheDayHasAlreadyPassed:
+    """改到**已经过去**的日子：不落库，把原因和出口说清楚（V1.355）。
+
+    Web 实测（2026-12-14）同一句「改到昨天」跑了两次，模型一次反问、一次
+    **直接落库**，回执还写着「改到昨天了，提醒设在昨天 15:00」—— 提醒设在
+    过去就永远不响，而回执读起来像办妥了。
+    """
+
+    def test_it_does_not_write_a_day_in_the_past(self, two):
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-13", "confidence": 0.95,
+        })
+        reply = app.chat.respond("改到昨天")
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 15)
+        assert reply.kind.value == "clarify"
+
+    def test_it_says_the_reminder_would_never_fire(self, two):
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-13", "confidence": 0.95,
+        })
+        reply = app.chat.respond("改到昨天")
+        assert "昨天" in reply.text and "提醒" in reply.text
+        assert dict(reply.facts)["你说的那天"].startswith("昨天")
+
+    def test_the_three_ways_out_are_offered(self, two):
+        app, report, _ = two
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-13", "confidence": 0.95,
+        })
+        reply = app.chat.respond("改到昨天")
+        assert "把它标完成" in reply.suggestions
+        assert "改到今天" in reply.suggestions
+
+    def test_a_clarify_that_only_mentions_the_day_in_words_is_still_caught(self, two):
+        """模型把日子写在 reply 里、``when`` 空着 —— 实测就是这样跑掉的。"""
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        _wire(app, {
+            "move": "clarify", "target": report.id[:8],
+            "reply": "您是想改到昨天（12 月 13 日）吗？确认一下我再处理。",
+            "confidence": 0.55,
+        })
+        reply = app.chat.respond("改到昨天")
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 15)
+        assert "提醒" in reply.text, "不该只反问一句，得说清为什么不能改"
+
+    def test_low_confidence_does_not_excuse_a_written_day(self, two):
+        """日子过没过是确定性事实，不归置信度管。"""
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-12", "confidence": 0.2,
+        })
+        reply = app.chat.respond("改到前天")
+        assert "提醒" in reply.text
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 15)
+
+    def test_today_still_works(self, two):
+        """今天不算过去 —— 改到今天要照旧做成。"""
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-14", "confidence": 0.95,
+        })
+        app.chat.respond("改到今天")
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 14)
+
+    def test_a_question_about_last_week_is_not_a_reschedule(self, two):
+        """「上周那件事怎么样了」不是改期 —— 不许被过去日闸拦成「那天已经过了」。"""
+        app, report, _ = two
+        _wire(app, {"move": "clarify", "confidence": 0.4})
+        reply = app.chat.respond("上周那件事怎么样了")
+        assert "已经过去" not in reply.text
+
+
+class TestNobodySaysItWasRecordedWhenNothingWas:
+    """``reply`` 那一格**什么都没写**，就不许说「记下了」（V1.358）。
+
+    Web 实测「我每天都在写周报」得到：「收到，这条我记下了。要不要我把它
+    记成一条事务？」—— 前半句是假的，后半句它自己也知道没记。用户不会
+    回头核，第二天会以为有一条，其实没有。
+
+    补一句（V1.361）：那个句子现在**更早**就被 ``is_habit_statement()``
+    拦下了（它是在说情况，不该进记事），所以这两条改用一句普通的交代，
+    量的仍是「模型说记下了、而实际没写」这一格。
+    """
+
+    def test_it_turns_into_a_clarify(self, two):
+        app, report, _ = two
+        _wire(app, {
+            "move": "reply",
+            "reply": "收到，这条我记下了。要不要我把它记成一条事务？",
+            "confidence": 0.8,
+        })
+        before = len(app.tasks.list_all())
+        reply = app.chat.respond("帮我把那份材料过一遍")
+        assert len(app.tasks.list_all()) == before, "本来就什么都没写"
+        assert "记下了" not in reply.text, reply.text
+        assert reply.kind.value == "clarify"
+
+    def test_an_honest_reply_still_goes_through(self, two):
+        app, report, _ = two
+        _wire(app, {
+            "move": "reply",
+            "reply": "这条听着像日常陈述，不像一件要办的事。要记的话给我个时间。",
+            "confidence": 0.8,
+        })
+        reply = app.chat.respond("帮我把那份材料过一遍")
+        assert "日常陈述" in reply.text, reply.text

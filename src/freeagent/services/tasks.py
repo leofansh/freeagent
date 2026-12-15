@@ -16,6 +16,7 @@ from ..domain import (
     RecordType,
     Task,
     TaskKind,
+    TaskRecord,
     TaskState,
     ValidationError,
     WaitingOn,
@@ -157,6 +158,7 @@ class TaskService:
         has_pending: Callable[[str], bool] | None = None,
         leases: "LeaseRepo | None" = None,
         corrections: "CorrectionLedger | None" = None,
+        snoozes: "ReminderSnoozeRepo | None" = None,
     ) -> None:
         self._tasks = tasks
         self._records = records
@@ -176,6 +178,9 @@ class TaskService:
         #: 纯事务层的测试与脚本不必为了改一个到期时间先造一本账。但这意味着
         #: 那些路径上「你改过我几次」会偏小，所以装配处（app.py）一律传。
         self._corrections = corrections
+        #: 延后表（V1.365）。**可空**：没传就无法延后（老测试与脚本），
+        #: 此时 :meth:`snooze` 抛一句人话而不是静默什么都不做。
+        self._snoozes = snoozes
 
     # -- 创建 --------------------------------------------------------------- #
     def create(
@@ -293,6 +298,11 @@ class TaskService:
             )
         if new_state is TaskState.ACTIVE:
             self._records.append(task_id, RecordType.RESUME, "开始处理", now)
+
+        # 终态（做完/算了）连带撤掉延后（V1.366）：延后行是「还要它」的
+        # 登记，事务已经不在了，到期再响一次就是幽灵提醒。
+        if new_state in _TERMINAL:
+            self.unsnooze(task_id)
 
         self.rebuild_progress_note(task_id)
         return saved
@@ -583,6 +593,9 @@ class TaskService:
     def set_reminder_time(self, task_id: str, reminder_time: datetime | None) -> Task:
         now = self._clock.now()
         current = self._tasks.get(task_id)
+        # 改时间＝换了一个新去向，旧的延后作废（V1.366）。留着它会让
+        # 「改成九点」之后还多响一次十一点半。
+        self.unsnooze(task_id)
         return self._tasks.update(_replace(current, reminder_time=reminder_time), now)
 
     def set_reminder_rule(
@@ -611,6 +624,8 @@ class TaskService:
             return self._tasks.update(
                 _replace(current, reminder_rule=None), now
             )
+        # 规则一变，下一次也变了，旧延后跟着作废（V1.366）。
+        self.unsnooze(task_id)
         nxt = rule.next_after(now)
         return self._tasks.update(
             _replace(current, reminder_rule=rule.to_json(), reminder_time=nxt), now
@@ -681,11 +696,106 @@ class TaskService:
             via=via,
         )
 
+    def snooze(self, task_id: str, until: datetime) -> Task:
+        """「这一次十分钟后再叫我」—— 只登记延后时刻（V1.365）。
+
+        刻意**不动** ``reminder_time``：它在这个时刻已经是「下一次」了
+        （周期任务响完就推到明天八点），写进去等于把明天那次覆盖掉。
+
+        也刻意**不推进、不结束、不跳过**：这三个都是「这一下不再需要它」，
+        而延后是「还需要它，晚十分钟」。四件事四个去向，混成一个就没有
+        办法表达「我今天先不看，但别取消」。
+
+        落一条 ``NOTE`` 记录，是为了在进度里看得见「他延后过一次」——
+        一天延后三次和一次没延后，是两种完全不同的状态。
+        """
+        if self._snoozes is None:
+            raise ValidationError("这个装配下不能延后提醒（没有接延后表）")
+        now = self._clock.now()
+        self._snoozes.set(task_id, until, now)
+        self._records.append(
+            task_id, RecordType.NOTE, f"延后到 {until:%H:%M}", now
+        )
+        return self._tasks.get(task_id)
+
+    def snooze_of(self, task_id: str) -> datetime | None:
+        """这一条事务当前登记的延后时刻（没有就是 ``None``）。"""
+        if self._snoozes is None:
+            return None
+        return self._snoozes.until(task_id)
+
+    def unsnooze(self, task_id: str) -> None:
+        """撤掉这条事务的延后（V1.366）。
+
+        延后行是**独立的一个去向**，所以「这次别叫了」「标完成」「改时间」
+        这些动作必须连带把它撤掉 —— 否则延后到期还会再响一次，用户明明
+        刚说了「不用了」。擦不干净比没擦更糟。
+        """
+        if self._snoozes is None:
+            return
+        self._snoozes.clear(task_id)
+
     def note(self, task_id: str, content: str) -> Task:
         now = self._clock.now()
         self._records.append(task_id, RecordType.NOTE, content, now)
         self.rebuild_progress_note(task_id)
         return self._tasks.get(task_id)
+
+    def fired_reminders(
+        self, since: datetime, until: datetime | None = None
+    ) -> list[TaskRecord]:
+        """某段窗口里**真的推出去过**的提醒（V1.368）。只读。
+
+        为什么这条账单独问：延后行会销、``reminder_time`` 会推到下一次，
+        于是「十分钟前那条提醒说的是什么」在库面上一点痕迹都没有了 ——
+        而它恰恰是**送达过**的证据（``acknowledge`` 在送达确认之后才写，
+        见 9.2 那条规范）。用户开会回来问「刚才提醒我什么」，只有这张表
+        答得出。
+        """
+        return self._records.list_since(
+            since, until=until, types=(RecordType.REMINDER_FIRED,)
+        )
+
+    def records_of(self, task_id: str) -> list[TaskRecord]:
+        """这一条事务的全部记录，按时间升序（V1.368）。
+
+        与 :meth:`done_occurrences`（跨任务、带窗口）互补：那个用来数成绩，
+        这个用来答「提醒之后我动过它没有」—— 一条一条问，天然带窗口上限。
+        """
+        return self._records.list_for_task(task_id)
+
+    def note_occurrence_done(self, task_id: str, moment: datetime) -> TaskRecord:
+        """记一笔「这一次做完了」（V1.364）。**只记账，不动状态**。
+
+        周期任务的「标完成」等于把指针推到下一次（V1.363），事务始终是
+        同一条 open 的行。于是「今天这份看了」在库里完全不可见 —— 而「这周
+        我看了几天」正是用户最想问的那类问题。
+
+        ``moment`` 是**原定的那一次**（推进前的 ``reminder_time``），不是
+        「现在」：他可能十点才回来点完成，但那一次是八点的那一次。
+        写进 content 是为了事后能对上账，展示时不用它。
+
+        刻意**不**进 :data:`_NOTE_WORTHY`：进度摘要里每天多一行「完成这一次」
+        会把真正有用的三行挤掉，而这件事已经有自己的查询入口。
+        """
+        return self._records.append(
+            task_id,
+            RecordType.OCCURRENCE_DONE,
+            f"完成这一次（原定 {moment:%Y-%m-%d %H:%M}）",
+            self._clock.now(),
+        )
+
+    def done_occurrences(
+        self, since: datetime, until: datetime | None = None
+    ) -> list[TaskRecord]:
+        """某段窗口里「这一次做完了」的记录（V1.364）。只读。
+
+        给「这周看了几天」这类问题用。返回的是记录而不是计数：调用方要
+        按任务分组，也要说清是哪几天 —— 一个总数答不了「哪天没做」。
+        """
+        return self._records.list_since(
+            since, until=until, types=(RecordType.OCCURRENCE_DONE,)
+        )
 
     # -- 委派：恢复入口 -------------------------------------------------------- #
     def reset_delegation(self, task_id: str, reason: str | None = None) -> Task:

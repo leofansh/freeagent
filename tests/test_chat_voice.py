@@ -192,9 +192,14 @@ class TestReceipt:
         assert "排到 10 月 2 日" in text or "排到 10 月" in text
 
     def test_receipt_keeps_the_scheduled_warning(self, app):
-        """没排期的那些仍要明说 —— 否则用户以为没记上，会再记一遍。"""
+        """没排期的那些仍要明说 —— 否则用户以为没记上，会再记一遍。
+
+        V1.367 起说人话：「还没排日子，今天不用惦记它」—— 原来那句
+        「今天这一屏里不会出现」是界面结构的话，老板不看结构。
+        """
         text = app.chat.respond("把上季度的客户名单整理一版").text
-        assert "还没排期" in text
+        assert "还没排日子" in text
+        assert "不用惦记" in text
 
 
 class TestWritePrefix:

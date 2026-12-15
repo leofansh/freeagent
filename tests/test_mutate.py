@@ -38,6 +38,7 @@ from freeagent.services.mutate import (
     pick_target,
     plan_mutation,
 )
+from freeagent.services.recurrence import RecurrenceRule
 
 TODAY = date(2026, 12, 14)
 
@@ -219,6 +220,46 @@ class TestRescheduleCarriesTheReminder:
             plan_mutation("改到周五", TODAY), app.lock,
         )
         assert saved.reminder_time is None
+
+
+class TestARecurringReminderIsNotCarriedAlong:
+    """重复提醒**不**跟着改期搬（V1.357）。
+
+    一次性提醒跟着日子搬（V1.353），重复提醒由规则自己算下一次。
+    要是这里也搬，就等于把「每天早上八点」改成「12 月 18 日早上八点」——
+    天天响的提醒只剩一次，回执还写着改好了。
+
+    这条守卫此前一直没有测试：一写测试就撞上 ``next_after`` 的
+    naïve/aware 崩溃。后面查下去发现崩溃不是测试的问题，而是**产品 bug**
+    （``SystemClock.now()`` 是 naïve，规则内部是 aware），所以真机上
+    「每天八点提醒我」其实一直设不上。修好之后这条守卫才第一次测得动。
+    """
+
+    def _set_daily(self, app, task):
+        rule = RecurrenceRule(kind="daily", time="08:00", timezone="Asia/Shanghai")
+        return app.tasks.set_reminder_rule(task.id, rule)
+
+    def test_a_daily_reminder_can_be_set_at_all(self, mine):
+        """先钉住那个 bug 本身：设规则这条路不许抛。"""
+        app, task = mine
+        saved = self._set_daily(app, task)
+        assert saved.reminder_time == datetime(2026, 12, 15, 8, 0), (
+            "12-14 09:00 设「每天八点」→ 下一次应是明天八点，且是 naïve（库里的形状）"
+        )
+        assert saved.reminder_rule, "规则要真的写进去"
+
+    def test_moving_the_day_leaves_the_rule_in_charge(self, mine):
+        app, task = mine
+        saved = self._set_daily(app, task)
+        moved = apply_mutation(
+            app.tasks, app.tasks.get(saved.id),
+            plan_mutation("改到周五", TODAY), app.lock,
+        )
+        assert moved.scheduled_for == date(2026, 12, 18)
+        assert moved.reminder_rule, "规则不许被搬动弄丢"
+        assert moved.reminder_time == datetime(2026, 12, 15, 8, 0), (
+            "重复提醒的下一次由规则算，改哪天办都不该把它改成「18 日八点」"
+        )
 
 class TestTheReplySaysBothDays:
     """回执要同时给「原来哪天」和「改到哪天」（V1.353）。"""
@@ -422,3 +463,26 @@ class TestFeishuDoesNotTeachCommands:
         out = self._say(app, "把它改成等客户", [])
         for word in ("/today-pin", "/drop", "/kind"):
             assert word not in out, out
+
+
+class TestAPastDayIsNotWritten:
+    """规则这条路也不许把排期写到过去（V1.355）。
+
+    模型那条路有 ``_past_day_when()`` 兜着；这里是同一句话走到
+    ``ChatService.mutate()`` 时的样子 —— 两个入口同一道闸。
+    """
+
+    def test_it_refuses_and_changes_nothing(self, two):
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        reply = app.chat.respond("把周报改到昨天")
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 15)
+        assert reply.kind.value == "clarify"
+        assert "提醒" in reply.text
+
+    def test_it_points_at_the_way_out(self, two):
+        app, report, _ = two
+        app.tasks.schedule(report.id, date(2026, 12, 15))
+        reply = app.chat.respond("把周报改到上周三")
+        assert "把它标完成" in reply.suggestions
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 15)

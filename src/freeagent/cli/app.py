@@ -1674,6 +1674,7 @@ class Repl:
                     scheduled=scheduled,
                     due=due,
                     reminder=reminder,
+                    recurring=getattr(captured, "recurring", None),
                 )
             )
         else:

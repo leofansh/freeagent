@@ -86,6 +86,17 @@ class RecordType(str, Enum):
     RESUME = "resume"
     ROLLOVER = "rollover"
     REMINDER_FIRED = "reminder_fired"
+    #: 周期任务**这一次**做完了（V1.364）。
+    #:
+    #: 为什么需要一条独立的类型：带规则的「做完了」不是结束这条事务，
+    #: 而是把指针推到下一次（V1.363）—— 于是这件事**做完之后不留任何痕迹**，
+    #: 事务还是那条 open 的、日子还是那天，只有 `reminder_time` 悄悄变了。
+    #: 用户问「这周我看日报做了几天」，库里能查到的只有「它还在」。
+    #:
+    #: 与 ``status_change → done`` 分开命名：那条说「这件事结束了」，这条
+    #: 说「今天这一次结束了，明天还来」。混成一个值会让「这周完成了几件事」
+    #: 把每天的同一件事数成七件。
+    OCCURRENCE_DONE = "occurrence_done"
     #: 委派：把这件事交给外部执行器（opencode）。
     #: 记「派发出去了」是为了让**重跑幂等** —— 派过一次就不该再派。
     DELEGATION_DISPATCHED = "delegation_dispatched"

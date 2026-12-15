@@ -45,6 +45,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -54,11 +55,15 @@ __all__ = [
     "RecurrenceKind",
     "RecurrenceRule",
     "RecurrenceError",
+    "local_zone_name",
     "parse_rule",
 ]
 
 #: ``HH:MM`` 或 ``HH:MM:SS``。秒可选是因为「八点」和「八点整」是同一件事。
 _TIME_RE = re.compile(r"^(?P<h>[01]\d|2[0-3]):(?P<m>[0-5]\d)(?::(?P<s>[0-5]\d))?$")
+
+#: ``local_zone_name()`` 的最后一条来源。见那里的注释。
+_FALLBACK_ZONE = "Asia/Shanghai"
 
 #: 向前找多少天。daily 最多看 2 天，weekly 最多看 8 天（覆盖满一周 + 缓冲）。
 #: 上界存在是因为 DST 空洞可能连续两天不可达（罕见但可能），需要终止条件。
@@ -134,7 +139,13 @@ class RecurrenceRule:
 
     # -- 推导 ---------------------------------------------------------------- #
     def next_after(self, moment: datetime) -> datetime:
-        """严格晚于 ``moment`` 的下一个瞬时（带时区）。
+        """严格晚于 ``moment`` 的下一个瞬时。**时区形态跟着入参走。**
+
+        传 aware 就回 aware（带时区）；传 naïve 就回 naïve（本地墙钟，
+        解释用的是规则自己的时区）。这条对称是刻意的：库里
+        ``tasks.reminder_time`` 一直存的是 naïve 本地时刻，若这里无条件
+        返 aware，规则算出来的下一次就会和手工设的提醒变成两种形状，
+        读写、比较、展示全要分叉。
 
         找不到就抛 :class:`RecurrenceError` 而不是返回 ``None`` ——
         「配了一个永远不触发的提醒」是**配置错误**，该在设置时就说出来，
@@ -142,6 +153,19 @@ class RecurrenceRule:
         """
         tz = ZoneInfo(self.timezone)
         hour, minute, second = (int(p) for p in self.time.split(":"))
+        # naïve 输入按**规则的时区**解释（V1.357）。这一条是被真机逼出来的：
+        # ``SystemClock.now()`` 返回的是 naïve 本地时刻（``datetime.now()``），
+        # 而下面算出的 ``hit`` 是 aware 的 —— 两者一比就
+        # ``TypeError: can't compare offset-naive and offset-aware datetimes``。
+        # 也就是说，**任何一条「每天早上八点」在运行时都设不上**。
+        # 不改成「让时钟返 aware」，是因为 ``today()`` 与库里的时刻全是 naïve，
+        # 动那一层会牵连一大堆比较；在这里补一次解释更小、也更说得清：
+        # 用户说的「八点」本来就是他所在时区的墙钟。
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=tz)
+            want_naive = True
+        else:
+            want_naive = False
         # 先按当前时区算出「今天这张日历上的日期」。
         # 用 moment 自己的日期，而不是 UTC 日期 —— 否则东八区凌晨一点会算成前一天。
         local_day = moment.astimezone(tz).date()
@@ -157,7 +181,7 @@ class RecurrenceRule:
             naive = datetime(day.year, day.month, day.day, hour, minute, second)
             hit = _localize(naive, tz)
             if hit is not None and hit > moment:
-                return hit
+                return hit.replace(tzinfo=None) if want_naive else hit
         raise RecurrenceError(
             f"{_describe(self)} 在 {local_day} 之后 {_MAX_SCAN_DAYS} 天内没有可触发时刻"
         )
@@ -172,6 +196,8 @@ def _describe(rule: RecurrenceRule) -> str:
     zone = rule.timezone.split("/")[-1].replace("_", " ")
     if rule.kind == RecurrenceKind.DAILY:
         return f"每天 {hhmm}（{zone}）"
+    if tuple(sorted(rule.weekdays)) == (1, 2, 3, 4, 5):
+        return f"工作日 {hhmm}（{zone}）"
     days = "、".join(f"周{_WEEKDAY_CN[d]}" for d in sorted(rule.weekdays))
     return f"{days} {hhmm}（{zone}）"
 
@@ -195,6 +221,36 @@ def _localize(naive: datetime, tz: ZoneInfo) -> datetime | None:
     if early.utcoffset() != late.utcoffset():
         return min(early, late)
     return early
+
+
+def local_zone_name() -> str:
+    """这台机器所在地的 IANA 时区名（V1.358）。
+
+    重复提醒必须**显式**存时区（见模块开头），而用户不会说「按
+    Asia/Shanghai 每天早上八点」—— 那句时区得由我们补。三条来源：
+
+    1. 环境变量 ``FREEAGENT_TZ``：显式覆盖，跨时区/容器里最省事；
+    2. ``/etc/localtime`` 指向 ``zoneinfo/...``（Linux / macOS 的常态）；
+    3. 回落到 ``Asia/Shanghai``。
+
+    第 3 条是**已知局限**而不是猜测：Windows 只给「China Standard Time」
+    这种 id，与 ``zoneinfo`` 不通，硬映射要维护一张表和一次系统调用；
+    这个仓的零依赖约束下不值当。住在别的时区的人设一个 ``FREEAGENT_TZ``
+    就够，而默认值对主要使用者是对的。
+    """
+    override = os.environ.get("FREEAGENT_TZ", "").strip()
+    if override:
+        return override
+    try:
+        link = os.path.realpath("/etc/localtime")
+    except OSError:  # pragma: no cover - 几乎不发生
+        return _FALLBACK_ZONE
+    marker = "zoneinfo/"
+    if marker in link:
+        name = link.split(marker, 1)[1].strip("/")
+        if name:
+            return name
+    return _FALLBACK_ZONE
 
 
 def parse_rule(text: str | None) -> RecurrenceRule | None:

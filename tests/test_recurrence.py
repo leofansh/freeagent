@@ -132,6 +132,47 @@ class TestNoDstZone:
         assert nxt.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M") == "2026-09-30 08:00"
 
 
+class TestNaiveMomentKeepsItsShape:
+    """naïve 时刻也认，且**出口形状跟入口一致**（V1.357）。
+
+    这一组是真机逼出来的：``SystemClock.now()`` 返回的是 naïve 本地时刻
+    （``datetime.now()``，实测 ``tzinfo is None``），而规则内部算出来的是
+    aware —— 一比就
+    ``TypeError: can't compare offset-naive and offset-aware datetimes``。
+    也就是说，**任何一条「每天早上八点」在运行时都设不上**，
+    而 ``_advance_recurring`` 只捕 ``RecurrenceError``，这个 TypeError
+    会穿过通知流程。
+
+    出口跟着入口走（naïve 进 naïve 出）不是随手写的对称：库里
+    ``tasks.reminder_time`` 一直存 naïve，若这里无脑返 aware，
+    规则算出的下一次和手工设的提醒就成了两种形状。
+    """
+
+    def test_a_naive_moment_is_read_in_the_rules_zone(self):
+        r = daily("08:00", "Asia/Shanghai")
+        # 09:00 —— 今天八点已经过了，下一个是明天八点
+        assert r.next_after(datetime(2026, 12, 15, 9, 0)) == datetime(2026, 12, 16, 8, 0)
+
+    def test_a_naive_moment_before_the_hour_still_gets_today(self):
+        r = daily("08:00", "Asia/Shanghai")
+        # 凌晨 06:30 —— 今天的八点还没到
+        assert r.next_after(datetime(2026, 12, 15, 6, 30)) == datetime(2026, 12, 15, 8, 0)
+
+    def test_the_shape_comes_back_the_way_it_went_in(self):
+        r = daily("08:00", "Asia/Shanghai")
+        assert r.next_after(datetime(2026, 12, 15, 9, 0)).tzinfo is None
+        aware = r.next_after(datetime(2026, 12, 15, 9, 0, tzinfo=SHANGHAI))
+        assert aware.tzinfo is not None
+
+    def test_naive_and_aware_agree_on_the_instant(self):
+        r = daily("08:00", "Asia/Shanghai")
+        naive = r.next_after(datetime(2026, 12, 15, 9, 0))
+        aware = r.next_after(datetime(2026, 12, 15, 9, 0, tzinfo=SHANGHAI))
+        assert aware.replace(tzinfo=None) == naive, (
+            "两种入口必须指向同一个墙钟时刻 —— 否则库里存的「下一次」会随调用者变"
+        )
+
+
 class TestWeekly:
     # 刻意**不用** strftime 的 %a / %A —— 那是 locale 依赖的。
     # 踩过的坑：tests/test_feishu_log_encoding.py 会 setlocale(LC_ALL, ...)

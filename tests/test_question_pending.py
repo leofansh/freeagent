@@ -157,7 +157,8 @@ class TestMigration:
         # v55（V1.314）：scorecard_days 加 corrections_7d。
         # v54（V1.312）：standing_orders 加 last_fingerprint / same_streak。
         # v53（V1.310）：standing_orders 加 last_report（交出去的账要能回看）。
-        assert SCHEMA_VERSION == 55
+        # v56（V1.365）：reminder_snoozes（这一次延后到什么时候）。
+        assert SCHEMA_VERSION == 56
 
     def test_columns_exist(self, conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_approvals)")}
@@ -582,4 +583,5 @@ class TestPurge:
         assert store.get(item.credential) is not None      # 过期但还在
         store.purge_expired(older_than_seconds=0)
         assert store.get(item.credential) is None
+
 

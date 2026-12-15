@@ -29,6 +29,7 @@ __all__ = [
     "pleasantry_reply",
     "THANKS_REPLY",
     "ACK_REPLY",
+    "SIGNOFF_REPLY",
     "CLARIFY_OPTIONS",
     "clarify_option_reply",
     "clarify_write_selected",
@@ -100,6 +101,19 @@ THANKS_REPLY = "不客气。"
 #: 老板点了个头，秘书点头回去就行，不追着确认「你要不要我记下来」。
 ACK_REPLY = "好。"
 
+#: 收尾语的回话（V1.367）。**收工也要一句话** —— 实测「行，先这样」被交到
+#: 模型手里，回来是「好，供应商合同那条还挂着，明天十点跟张总碰头、17 号
+#: 预算给数这两件我盯着。有事随时叫我。」老板在收电脑，秘书还在念清单。
+SIGNOFF_REPLY = "好，有事叫我。"
+
+#: 收尾语封闭集（剥掉标点与语气词后**整句**比对）。只认「结束这一轮」的说法，
+#: 带任何对象或时间的句子（「就这样定了吧」「先这样发给张总」）一律放行。
+_SIGNOFFS = frozenset({
+    "先这样", "行先这样", "行，先这样", "就先这样", "那就先这样", "这样吧",
+    "就这样", "行就这样", "先这么着", "先到这儿", "先到这", "没事了",
+    "没别的事", "先这样吧行", "好先这样", "好，先这样", "那先这样",
+})
+
 #: 纯致谢封闭集。**整句比对**，夹带正事一律不算（「谢谢，另外明天提醒我交表」
 #: 去掉标点后还剩一大截，不在集合里 → 放行到理解层）。
 _THANKS = frozenset({
@@ -145,6 +159,10 @@ def pleasantry_reply(text: str) -> str | None:
         return THANKS_REPLY
     if core in _ACKS:
         return ACK_REPLY
+    if core in _SIGNOFFS:
+        # 收尾语排在应答之后：两者都是「一句话回完」，但收尾要留个门（有事叫我），
+        # 而「好」只是点了个头。
+        return SIGNOFF_REPLY
     return None
 
 

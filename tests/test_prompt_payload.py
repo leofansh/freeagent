@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import time
 
 import pytest
@@ -148,9 +149,14 @@ def test_directory_is_url_quoted(sent):
 # ── 真机：服务端到底认不认 ─────────────────────────────────────────────── #
 
 needs_opencode = pytest.mark.skipif(
-    not (pathlib.Path("C:/Users/fanli/AppData/Roaming/npm/opencode.CMD").exists()
-         or pathlib.Path("C:/Program Files/nodejs/opencode.cmd").exists()),
-    reason="本机没装 opencode",
+    not (
+        shutil.which("opencode")
+        and (
+            pathlib.Path("C:/Users/fanli/AppData/Roaming/npm/opencode.CMD").exists()
+            or pathlib.Path("C:/Program Files/nodejs/opencode.cmd").exists()
+        )
+    ),
+    reason="本机没装 opencode（或装了但不在 PATH 上）",
 )
 
 

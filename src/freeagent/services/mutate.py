@@ -305,6 +305,7 @@ def apply_mutation(
     mutation: Mutation,
     lock: Any,
     today: Any = None,
+    at_time: Any = None,
 ) -> Any:
     """真正动那一条。**唯一的写入口**。
 
@@ -324,12 +325,31 @@ def apply_mutation(
     """
     with lock:
         if mutation.action is DONE:
+            rule = _rule_of(task)
+            if rule is not None:
+                # 带周期的一条「做完了」是**这一次**做完了（V1.363）。
+                # 置成 done 会把明天、后天一起结束掉 —— 而用户说的是
+                # 「今天这份看完了」，第二天早上八点还得响。
+                return _advance_a_recurring(tasks, task, rule)
             return tasks.complete(task.id)
         if mutation.action is DROP:
             return tasks.drop(task.id)
         if mutation.action is RESCHEDULE and mutation.when is not None:
             saved = tasks.schedule(task.id, mutation.when)
             reminder = saved.reminder_time
+            # ``at_time`` = 原话里**明说了钟点**的那一次改期（V1.374）：
+            # 「给张总打电话聊合同改到明天四点」。此前只搬日子，「四点」被
+            # 丢掉，回执还写「本来就排在明天，还是那天」—— 用户以为改好了，
+            # 四点不会响。只动**一次性提醒**；带周期的由规则自己算下一次。
+            if (
+                at_time is not None
+                and saved.reminder_rule is None
+                and reminder is not None
+            ):
+                hour, minute = at_time
+                return tasks.set_reminder_time(
+                    task.id, reminder.replace(hour=hour, minute=minute)
+                )
             if (
                 reminder is not None
                 and saved.reminder_rule is None
@@ -349,6 +369,52 @@ def apply_mutation(
                     saved = tasks.set_title(task.id, cleaner)
             return saved
     return task
+
+
+def _rule_of(task: Any) -> Any:
+    """这条事务的周期规则，没有或坏了都返回 ``None``。"""
+    from .recurrence import RecurrenceError, parse_rule
+
+    try:
+        return parse_rule(task.reminder_rule)
+    except RecurrenceError:
+        return None
+
+
+def _advance_a_recurring(tasks: Any, task: Any, rule: Any) -> Any:
+    """「这次做完了」：把指针推到下一次，事务继续活着（V1.363）。
+
+    ``reminder_time`` 一直是**下一次触发的瞬时**，所以「做完这一次」在数据
+    上就是「问规则要下一个」。排期跟着挪到那天，否则一条今天是「昨天」的
+    周期任务会一直挂在「逾期」里。
+
+    指针为空（规则在但没人推过）或规则算不出来时，退回 ``complete()``：
+    那时把它结束掉至少不是错的，而留着一条永远不会响的任务才是。
+    """
+    from .recurrence import RecurrenceError
+
+    moment = task.reminder_time
+    if moment is None:
+        return tasks.complete(task.id)
+    try:
+        nxt = rule.next_after(moment)
+    except RecurrenceError:
+        return tasks.complete(task.id)
+    # 先记账再推进（V1.364）。顺序有意：留痕是**这一次**的证据，
+    # 它必须在指针挪走之前写下原定时刻，否则下一条记录只能写「刚刚」。
+    #
+    # 留痕失败**不许**阻断推进 —— 账本少一行是遗憾，提醒停一天是事故
+    # （与 V1.245「发卡钩子抛异常不许把消息带崩」同一条：账是账，事是事）。
+    note = getattr(tasks, "note_occurrence_done", None)
+    if callable(note):
+        try:
+            note(task.id, moment)
+        except Exception:      # noqa: BLE001 —— 见上
+            pass
+    saved = tasks.set_reminder_time(task.id, nxt)
+    if saved.scheduled_for != nxt.date():
+        saved = tasks.schedule(task.id, nxt.date())
+    return saved
 
 
 #: 标题开头的相对日子：``明天上午十点跟张总对预算`` 里那两个字。

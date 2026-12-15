@@ -138,6 +138,138 @@ class TestTimeRules:
         assert got.task.intent == "先理一版"
 
 
+class TestARecurringSentence:
+    """「每天 / 每周X + 提醒我」要落成**重复**提醒（V1.358）。
+
+    此前 ``set_reminder_rule()`` 一个调用者都没有 —— 规则、存储、推进逻辑
+    都写好了，只有用户的话进不去。于是「每天早上八点提醒我看日报」被记成
+    一次性提醒：明天响过就再也不会响，而用户以为自己在办一件长期的事。
+    """
+
+    def _capture(self, app: App, text: str):
+        role = app.roles.list_roles()[0]
+        return capture_task(
+            text,
+            kind=TaskKind.REMINDER,
+            resolve_roles=lambda: [role.id],
+            tasks=app.tasks,
+            clock=app.clock,
+            llm=app.llm,
+            lock=app.lock,
+        )
+
+    def test_daily_lands_a_rule_and_the_next_slot(self, tmp_path: Path) -> None:
+        # 10:00 说「每天八点」：今天八点已经过了，下一次必须是明天八点。
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            got = self._capture(app, "每天早上八点提醒我看日报")
+            assert got.recurring == "每天 08:00"
+            assert got.task.reminder_rule, "规则没落库，等于还是只会响一次"
+            assert got.reminder == datetime(2026, 9, 27, 8, 0), (
+                "落成「今天八点」就是一个永远不会响的时刻"
+            )
+            assert got.scheduled == date(2026, 9, 27), "没说哪天：排期跟着下一次走"
+        finally:
+            app.close()
+
+    def test_daily_before_the_hour_keeps_today(self, tmp_path: Path) -> None:
+        clock = FrozenClock(datetime(2026, 9, 26, 6, 30))
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            got = self._capture(app, "每天早上八点提醒我看日报")
+            assert got.reminder == datetime(2026, 9, 26, 8, 0)
+            assert got.scheduled == date(2026, 9, 26)
+        finally:
+            app.close()
+
+    def test_weekly_keeps_the_weekday(self, tmp_path: Path) -> None:
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))  # 周六
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            got = self._capture(app, "每周三下午三点提醒我跟产品对需求")
+            assert got.recurring == "每周三 15:00"
+            assert got.reminder == datetime(2026, 9, 30, 15, 0)
+        finally:
+            app.close()
+
+    def test_workdays_land_as_five_weekdays(self, tmp_path: Path) -> None:
+        """「工作日」= weekly + 周一到周五（V1.362）。
+
+        周六早上说这句话，下一次是**周一**九点 —— 不是周日，也不是今天。
+        """
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))  # 周六
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            got = self._capture(app, "工作日早上九点提醒我看日报")
+            assert got.recurring == "工作日 09:00", got.recurring
+            assert got.reminder == datetime(2026, 9, 28, 9, 0)
+        finally:
+            app.close()
+
+    def test_the_title_is_the_thing_not_the_clock(self, tmp_path: Path) -> None:
+        """「每天早上八点提醒我看日报」的标题是「看日报」（V1.358）。
+
+        不剥的话每一屏都读着像念稿子：日期与周期已经在「提醒」那一格说过了。
+        """
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            got = self._capture(app, "每天早上八点提醒我看周报")
+            assert got.task.title == "看周报", got.task.title
+            got2 = self._capture(app, "每周三下午三点提醒我跟产品对需求")
+            assert got2.task.title == "跟产品对需求", got2.task.title
+        finally:
+            app.close()
+
+    def test_a_one_shot_reminder_has_no_rule(self, tmp_path: Path) -> None:
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            got = self._capture(app, "明天下午三点提醒我开会")
+            assert got.recurring is None
+            assert got.task.reminder_rule is None
+        finally:
+            app.close()
+
+    def test_the_receipt_says_daily_not_once(self, tmp_path: Path) -> None:
+        """回执必须说「每天 08:00」，不能说成一次性的「08:00 提醒你」。"""
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            reply = app.chat.respond("每天早上八点提醒我写周报")
+            assert reply.kind.name == "RECORDED", reply.text
+            assert "每天 08:00" in reply.text, reply.text
+        finally:
+            app.close()
+
+    def test_the_narrow_gate_behind_the_router(self, tmp_path: Path) -> None:
+        """路由把「每天提醒我喝水」判成查提醒时，这道闸要把它掰回记事。
+
+        实测那句被裁决成 ``view=reminders``，回答是「接下来没有到点的提醒」：
+        用户交代了一件事，收到的却是一句「没有」。
+        """
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            assert app.chat._is_recurring_capture("每天晚上九点提醒我复盘")
+            assert not app.chat._is_recurring_capture("每天几点提醒我")
+            assert not app.chat._is_recurring_capture("我每天都在写周报")
+        finally:
+            app.close()
+
+    def test_a_reminder_query_is_not_recorded(self, tmp_path: Path) -> None:
+        """「每天几点提醒我？」是在问，不是交代 —— 不许落成一条事务。"""
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))
+        app = _build(tmp_path / "a.db", clock)
+        try:
+            before = len(app.tasks.list_all())
+            reply = app.chat.respond("每天几点提醒我")
+            assert len(app.tasks.list_all()) == before, reply.text
+        finally:
+            app.close()
+
+
 class TestTheSmallHelpers:
     @pytest.mark.parametrize(
         ("text", "expected"),

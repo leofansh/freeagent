@@ -55,6 +55,7 @@ from .storage.repos import (
     LearningItemRepo,
     LeaseRepo,
     ReminderSendsRepo,
+    ReminderSnoozeRepo,
     PromiseRepo,
     RecordRepo,
     RoleRepo,
@@ -392,6 +393,9 @@ def build_app(
     # 同一条占坑语义的另一半。跨进程去重必须原子占坑 —— V1.233 真机
     # 事故（同一天总览连推四条）的根因就是先查后写，这一类到此铲完。
     reminder_sends_repo = ReminderSendsRepo(conn)
+    #: 「这一次延后到什么时候」（V1.365）。与去重令牌表分开：那张回答
+    #: 「送没送过」，这张回答「他要晚点再看」。
+    reminder_snooze_repo = ReminderSnoozeRepo(conn)
     care_repo = CareRepo(conn)
     decision_repo = DecisionLogRepo(conn)
     #: 工作台每一轮（21.4 / V1.115）。它**只在这里建一次**：服务层拿它
@@ -432,6 +436,9 @@ def build_app(
         # 「被改动」台账（V1.305）：改到期时间 / 跟进时间时记一笔。
         # **只记人改** —— 系统侧的调用必须显式传 ``by_system=True``。
         corrections=correction_ledger,
+        # 延后（V1.365）：「这一次十分钟后再叫我」。与提醒引擎共用同一张表
+        # —— 写入在对话层、读取在引擎，两个方向一个真源。
+        snoozes=reminder_snooze_repo,
     )
     artifact_service = ArtifactService(
         artifact_repo, task_repo, record_repo, the_clock
@@ -480,6 +487,7 @@ def build_app(
     reminder_engine = ReminderEngine(
         task_repo, record_repo, the_clock, quiet_hours=quiet_hours,
         sends=reminder_sends_repo,
+        snoozes=reminder_snooze_repo,
     )
     # 角色知识只需要连接与角色仓储（要校验 role_id 存在），不碰任务仓储 ——
     # 知识是**角色的**，不是事务的。
@@ -541,6 +549,9 @@ def build_app(
         # CapabilityRouter.__init__ 的注释）。默认 False 会让能力通道
         # 永远闭嘴，而它恰恰是今天这批投诉的解药。
         capability_router=CapabilityRouter(the_llm, enabled=True),
+        # 「我该先做哪件」（V1.376）：顺序来自参谋层（承诺逾期 > 等候超时 >
+        # 今天排期），不在这里另排一遍 —— 那是第三套口径。
+        advisor=advisor_service,
     )
     vision = (
         vision if vision is not None else build_vision_provider(the_config)
