@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from freeagent.app import build_app  # noqa: E402
 from freeagent.domain import TaskKind, WaitingKind, WaitingOn  # noqa: E402
+from freeagent.paths import state_dir  # noqa: E402
 from freeagent.services.clock import FrozenClock  # noqa: E402
 
 #: 真实飞书会话里连着说的那一段（2026-12-14 11:34–11:38），
@@ -63,8 +64,14 @@ def _copy_model_config(here: Path) -> None:
     不带这一步，临时库没有 key，``build_app`` 会退回**规则 provider** ——
     于是探针量的是规则层，而用户问的一直是**模型主导的那条路**。
     这个坑第一次跑就踩了：输出与规则版一字不差，差点当成「模型路由没生效」。
+
+    V1.140 改名后真配置在 ``~/.steward``，旧目录 ``~/.freeagent`` 常常不存在。
+    这里必须复用 :func:`freeagent.paths.state_dir` 那套解析（含 ``STEWARD_HOME``、
+    旧环境变量与「旧目录里有库就沿用」），不能自己拼一个 ``Path.home()`` ——
+    评测脚本自己算错目录时，症状是退出码 2「没有模型配置」，看起来像没配模型，
+    实际上量的是规则层，而规则层的分数会被当成提示词评测结果抄进文档。
     """
-    home = Path.home() / ".freeagent"
+    home = state_dir(None)
     for name in ("llm.env", "config.json"):
         src = home / name
         if src.exists():
