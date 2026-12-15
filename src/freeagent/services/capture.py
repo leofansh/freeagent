@@ -148,6 +148,52 @@ class Capture:
     #: 重复提醒的人话说法（「每天 08:00」「每周三 09:00」），没有就是 ``None``。
     #: 回执要用它替掉「一次性的 8 点提醒」—— 这两句说反了，用户会以为只说了一次。
     recurring: str | None = None
+    #: 这句话落下来的其实是一条**已经在册上的**事（V1.383）。
+    duplicate: bool = False
+
+
+def _norm_title(title: str) -> str:
+    """比「说的是不是同一件事」时用的标题形状（V1.383）。
+
+    老板把同一句话连说两遍，第二遍常多一个字：尾巴上的语气词、多一个
+    句号、中间多一个空格。这三样都不改变说的是哪件事 —— 但不该因此就
+    认成另一条，屏上会变成两行一模一样的话，而他要动手去删。
+    """
+    stripped = "".join(
+        ch for ch in title if not ch.isspace() and ch not in "。，、；！？：·…—-—"
+    )
+    return stripped.rstrip("啊呀吧呢哦嘛哈啦咯呗")
+
+
+def _same_open_task(
+    tasks: Any,
+    title: str,
+    scheduled: date | None,
+    reminder: datetime | None,
+) -> Task | None:
+    """未结束的事里有没有**同一件**（同日 + 同题）（V1.383）。
+
+    判据收得窄，错认的代价比漏认高得多（漏一次只是多一条，认错一次会
+    让用户觉得「我说的它没听见」）：
+
+    * 只比**未结束**的 —— 上周做完的那条同名事，今天再提就该是新的一条；
+    * 日期必须同（都说不出日子时也算同）；
+    * 标题去掉空白、标点、尾语气词之后**完全相等**，不做模糊匹配。
+    """
+    want = _norm_title(title)
+    if not want:
+        return None
+    for task in tasks.list_open():
+        if getattr(task, "scheduled_for", None) != scheduled:
+            continue
+        if _norm_title(task.title or "") != want:
+            continue
+        # 一条带提醒、一条不带：仍是同一件事，用户只是这次说漏了钟点。
+        earlier = getattr(task, "reminder_time", None)
+        if reminder is not None and earlier is not None and earlier != reminder:
+            continue
+        return task
+    return None
 
 
 def capture_task(
@@ -161,6 +207,7 @@ def capture_task(
     lock: Any,
     title: str | None = None,
     default_day: date | None = None,
+    dedupe: bool = True,
 ) -> Capture:
     """把一句话落成一条事务。**所有入口都从这里进。**
 
@@ -180,6 +227,12 @@ def capture_task(
     - 只说了日期 → ``scheduled_for``，进今天视图；
     - 说了「每天 / 每周X」→ 落成**重复规则**，``reminder_time`` 由规则
       算下一次（V1.358）。
+
+    ## ``dedupe`` 只拦「口语里重复说」（V1.383）
+
+    去重防的是老板重说一遍（没听清、怕漏、手滑）。**显式命令不算**：
+    ``/new 跑腿 | 买牛奶`` 说两遍就是要建两条 —— 那是他指着要新建，
+    被合并掉等于「我说的它没做」。所以命令层传 ``dedupe=False``。
     """
     from ..cli.parse import (
         parse_date_expr,
@@ -297,6 +350,21 @@ def capture_task(
 
     # ── 锁内：角色解析 + 建事务的三条语句 ─────────────────────────────
     with lock:
+        # **同一件事说两遍不该变成两条**（V1.383）。放在锁内是因为
+        # 「查重 → 建」必须是一个原子动作：两条消息同时到（手滑重复发）
+        # 时，锁外查重会双双查空、双双建出 —— 症状正好是这个 bug 本身。
+        same = None
+        if dedupe:
+            same = _same_open_task(tasks, resolved_title, scheduled, reminder)
+        if same is not None:
+            return Capture(
+                task=same,
+                scheduled=getattr(same, "scheduled_for", None),
+                due=getattr(same, "due_time", None),
+                reminder=getattr(same, "reminder_time", None),
+                waiting_on=getattr(same, "waiting_on", None),
+                duplicate=True,
+            )
         role_ids = list(resolve_roles())
         task = tasks.create(
             resolved_title,

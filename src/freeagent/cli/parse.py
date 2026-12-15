@@ -282,11 +282,23 @@ def is_recurring_change(text: str) -> bool:
 
 
 def parse_time_expr(text: str, day: date) -> datetime | None:
-    """从文本里抽出一个时刻（日期部分由 ``day`` 给出）。"""
-    meridiem = _MERIDIEM_RE.search(text)
+    """从文本里抽出一个时刻（日期部分由 ``day`` 给出）。
+
+    上下午词只对**紧邻它**的那个钟点生效（V1.381）。原先二者各搜各的
+    （取全句第一个上下午词 + 全句第一个钟点），一句话里出现两个时间
+    就会错配 —— 实测「明天十点我有别的安排，把张总那个挪到下午四点」
+    被解析成 **22:00**：句首的「十点」拿到了后文「下午」的 +12。改期
+    于是把张总那件挪到了晚上十点，回执还理直气壮地说「10:00 改到
+    22:00 了」。人说的是下午四点。
+    """
     clock = _CLOCK_RE.search(text)
     if clock is None:
         return None
+    # 往前看 8 个字找上下午词，取最近的一个；同一子句里正常就 1–3 个字
+    # （「明天下午三点」「早上八点半」「晚上 8 点」）。
+    window = text[max(0, clock.start() - 8) : clock.start()]
+    nearby = _MERIDIEM_RE.findall(window)
+    marker = nearby[-1] if nearby else None
     hour = _cn_number(clock.group(1))
     if hour is None:
         return None
@@ -301,8 +313,7 @@ def parse_time_expr(text: str, day: date) -> datetime | None:
             return None
         minute = parsed
 
-    if meridiem is not None:
-        marker = meridiem.group(1)
+    if marker is not None:
         if marker in ("下午", "傍晚", "晚上", "夜里") and hour < 12:
             hour += 12
         elif marker == "中午" and hour < 12:

@@ -39,13 +39,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Sequence
 
 __all__ = [
     "DONE",
     "DROP",
     "RESCHEDULE",
+    "RESUME",
+    "WAIT",
     "Mutation",
     "apply_mutation",
     "delete_target_hint",
@@ -58,6 +60,35 @@ __all__ = [
 DONE = "done"
 DROP = "drop"
 RESCHEDULE = "reschedule"
+#: 「张总那边我等他回复」—— 把一条从「我得做」改成「我在等」（V1.381）。
+WAIT = "wait"
+#: 「张总回话了，那件我接着跟」—— 从等候退回自己手上（V1.382）。
+#:
+#: 等候如果只能进不能出，那条事会永远挂在「等别人」里：对方回了话，
+#: 用户最自然的说法就是这一句。而它此前落到模型手里，被判成 **DONE**
+#: —— 「标完成了：跟张总碰头聊合同」。那件事一个字都没办，只是球回来了。
+RESUME = "resume"
+
+#: 等候类声明（V1.381）。真机原话「张总那边我等他回复」被答成「张总那边
+#: 还有 1 件」—— 那是在念清单，而老板是在**交代状态**：这件事推不动了，
+#: 球在对方手里。秘书要做的就是把那一条挪进「等别人」，而不是复述它。
+#: 判据收「等 + 具体的等法」和「在等」这两族；单一个「等」字太松
+#: （「等一下」「等等我」都不是），所以不收。
+_WAIT_RE = re.compile(
+    r"(?:在等|我等他|我等你|等他回|等她回|等他们|等对方|等那边|等回信"
+    r"|等回复|等答复|等消息|等回话|等回音|等审批)"
+)
+
+#: 退回自己手上（V1.382）。两种说法，都要带「然后我干什么」：
+#: ① 对方给了回音（回话/回信/回复/答复/回了/批了/同意了）—— 多半后面跟
+#:    「接着/继续」，但也有只说「张总回话了」的；
+#: ② 明说要接回来（「那件我接着跟」「这条我继续做」）。
+#: 刻意**不收**「他同意了」这类光秃秃的三字话：那可能是在记一件新事。
+_RESUME_RE = re.compile(
+    r"(?:回话了|回信了|回复了|答复了|回了|批了|批下来了|同意了|给回音了"
+    r"|回过来了)[^。！？]{0,8}(?:接着|继续|跟|办|办下去|推进|做|处理)"
+    r"|(?:那件|这条|这一条|它)[^。！？]{0,4}(?:接着|继续)(?:跟|办|做|推进)"
+)
 
 #: 「把它标完成」「这件事做完了」—— 完成态的动词都在这里。
 #: 刻意**不收**「完成率」「完成了几件」这种名词/疑问用法，那由疑问道闸挡。
@@ -123,6 +154,8 @@ class Mutation:
     keywords: str = ""
     #: 原话。判「强指代」时要用原句里的那两个字（「这条」/「它」）。
     source: str = ""
+    #: 在等谁（只有 ``WAIT`` 用）。抽不出来就是「对方」，不编名字。
+    waiting: str = ""
 
     @property
     def needs_when(self) -> bool:
@@ -167,6 +200,50 @@ def _strip_words(text: str, *patterns: re.Pattern[str]) -> str:
     return " ".join(w.lstrip(_LEADING_FILLER) for w in kept)
 
 
+#: 「等谁」的三种说法：等 X 回…、X 那边、等 X 审批。
+#: 「我等他回复」里的「他」是**代词**，指不回具体人 —— 那一格宁可写
+#: 「对方」，也别在屏上写个「在等他」。前一句里通常已点了名（「张总那边」），
+#: 所以先从整句里找人名，找不到才认代词。
+_WAIT_WHO_AFTER_RE = re.compile(
+    r"等\s*([\u4e00-\u9fff]{2,4}?)\s*(?:回复|回话|答复|消息|回信|回音|审批|批)"
+)
+_WAIT_WHO_TOPIC_RE = re.compile(r"([\u4e00-\u9fff]{2,4}?)(?:那边|那头)")
+#: 「改成在等张总」「在等李总」——「等 X」收尾，后面没有「回复」两个字。
+_WAIT_WHO_TAIL_RE = re.compile(r"等\s*([\u4e00-\u9fff]{2,4})\s*$")
+#: 「张总回话了」「李总批下来了」—— 退回来的那一句里谁给的回音。
+_WAIT_WHO_REPLY_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,4}?)(?:回话了|回信了|回复了|答复了|回了|批了|给回音了)"
+)
+_WAIT_PRONOUNS = frozenset({"他", "她", "他们", "对方", "人", "谁", "回复", "答复"})
+#: 「等 X」收尾时容易误把动词当人名，这几个词不算。
+_WAIT_NOT_A_NAME = frozenset(
+    {"回复", "答复", "回话", "消息", "回信", "回音", "审批", "对方", "他", "她"}
+)
+
+
+def _wait_who(raw: str) -> str:
+    """这句话在等谁 / 谁给的回音。抽不出具体的人就返回空串，绝不写「他」。"""
+    for pattern in (
+        _WAIT_WHO_AFTER_RE,
+        _WAIT_WHO_TOPIC_RE,
+        _WAIT_WHO_REPLY_RE,
+        _WAIT_WHO_TAIL_RE,
+    ):
+        match = pattern.search(raw)
+        if match:
+            name = match.group(1).strip()
+            if not name or name in _WAIT_PRONOUNS:
+                continue
+            # 「等他回复」会被末尾那条抓成「他回复」—— 只要尾巴是等法本身，
+            # 这一格就没抽到人，继续试下一个正则（最后宁可是「对方」）。
+            if any(name.endswith(tail) for tail in _WAIT_NOT_A_NAME):
+                continue
+            if name in _WAIT_NOT_A_NAME:
+                continue
+            return name
+    return ""
+
+
 def plan_mutation(text: str, today: date) -> Mutation | None:
     """这句话是不是「改已有的一条」？是就返回计划，不是返回 ``None``。
 
@@ -202,6 +279,38 @@ def plan_mutation(text: str, today: date) -> Mutation | None:
             keywords=_strip_words(raw, _DONE_RE), source=raw,
         )
     # 放在改期之后：「这条先放放，改到下周」这种句子，改期是更具体的那一半。
+    # 「我在等张总回复」是与放下**互斥**的另一种去向（V1.381）：放下是
+    # 「这件事我不做了」，等待是「这件事还要做，只是现在卡在别人手上」。
+    # 两者都从「我得动」里拿走，但「等别人」那半张屏还在提醒他去跟。
+    if _WAIT_RE.search(raw):
+        who = _wait_who(raw)
+        # 挑目标用的关键词**只放人名**（V1.381）：`_strip_words` 会把
+        # 「张总那边我等他回复」剥成「张总那边 回复」，而标题里写的是
+        # 「明天上午十点跟张总碰头聊合同和报价」—— 两段都不沾，于是挑不出
+        # 那一条，最后落到「没找到你说的那一条」。两个字的人名就够定位了。
+        keywords = who if who else _strip_words(raw, _WAIT_RE)
+        return Mutation(
+            WAIT,
+            ordinal=ordinal,
+            deictic=deictic,
+            keywords=keywords,
+            source=raw,
+            waiting=who or "对方",
+        )
+    # 退回自己手上（V1.382）：必须排在完成之前 —— 「张总回话了，那件我接着跟」
+    # 里一个「完成」的字都没有，可它此前被模型判成 DONE，回执写着
+    # 「标完成了」。那件事一个字没办，只是球回来了。
+    if _RESUME_RE.search(raw):
+        who = _wait_who(raw)
+        back = who if who else _strip_words(raw, _RESUME_RE)
+        return Mutation(
+            RESUME,
+            ordinal=ordinal,
+            deictic=deictic or any(w in raw for w in ("那件", "这条", "它")),
+            keywords=back,
+            source=raw,
+            waiting=who,
+        )
     if _DROP_RE.search(raw):
         return Mutation(
             DROP, ordinal=ordinal, deictic=deictic,
@@ -334,6 +443,27 @@ def apply_mutation(
             return tasks.complete(task.id)
         if mutation.action is DROP:
             return tasks.drop(task.id)
+        if mutation.action is WAIT:
+            # 等候类必须带 waiting_on（``set_kind`` 会校验）。写成「对方」
+            # 也不编名字 —— 屏上写错一个人比写「对方」更糟。
+            from ..domain.enums import WaitingKind
+            from ..domain.models import WaitingOn
+
+            clock = getattr(tasks, "_clock", None)
+            since = clock.now() if clock is not None else datetime.now()
+            return tasks.set_kind(
+                task.id,
+                "wait",
+                waiting_on=WaitingOn(
+                    kind=WaitingKind.PERSON,
+                    who_or_what=mutation.waiting or "对方",
+                    since=since,
+                ),
+            )
+        if mutation.action is RESUME:
+            # 退回「我得做」。`set_kind` 里那条「BLOCKED 回 INBOX」正好
+            # 是这里要的 —— 不必自己算状态。
+            return tasks.set_kind(task.id, "action")
         if mutation.action is RESCHEDULE and mutation.when is not None:
             saved = tasks.schedule(task.id, mutation.when)
             reminder = saved.reminder_time

@@ -161,7 +161,10 @@ def test_chat_log_commit_does_not_commit_a_half_written_task(svc):
 
     def make(round_: int, i: int) -> None:
         try:
-            service.handle(f"c{round_}_{i}", WHO, f"工作的第{i}件事要做")
+            # 标题要能认出是**哪一轮的哪一条**：V1.383 起同一句话记第二遍
+            # 不会新建（去重是对的），而这条压测要的是「18 次写入一次不丢」。
+            # 用同一句会让 18 次挤成 6 条，断言就从「没丢」变成「去重了没」。
+            service.handle(f"c{round_}_{i}", WHO, f"工作的第{round_}_{i}件事要做")
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 

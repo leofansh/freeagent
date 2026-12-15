@@ -59,6 +59,35 @@ def _scheduled_phrase(day: date, today: date) -> str:
     return f"排到{words}" if words in ("今天", "明天", "昨天") else f"排到 {words}"
 
 
+def already_had_line(
+    *,
+    title: str,
+    today: date,
+    scheduled: date | None = None,
+    reminder: datetime | None = None,
+    waiting_on: Any = None,
+) -> str:
+    """「这条已经在册上了」怎么说（V1.383）。**两个入口共用这一份。**
+
+    老板把同一句话重说一遍，多半是**不确定记没记上** —— 一句「已经记下
+    了」正好回答那个不确定。但不能只说这一句：得把**哪天、几点**摆出来，
+    他才判断得出是不是同一件（同名不同日是新事，本来就不该去重）。
+
+    也**不许**装成刚记下的：那会让他以为多了一条，去屏上找时找不到。
+    """
+    when = ""
+    if reminder is not None:
+        when = f"{speak_day(reminder.date(), today)} {reminder:%H:%M}"
+    elif scheduled is not None:
+        when = speak_day(scheduled, today)
+    tail = f"（{when}）" if when else ""
+    if waiting_on is not None:
+        who = getattr(waiting_on, "who_or_what", "")
+        if who:
+            return f"「{title}」已经在册上了{tail}，在等{who}。不用再记一遍。"
+    return f"「{title}」已经在册上了{tail}，不用再记一遍。"
+
+
 def receipt_line(
     *,
     title: str,

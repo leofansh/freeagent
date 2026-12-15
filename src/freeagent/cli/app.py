@@ -40,7 +40,7 @@ from ..help_text import render_help
 from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
 from ..services.capture import capture_task
-from ..services.receipt import receipt_line
+from ..services.receipt import already_had_line, receipt_line
 from ..services.focus import Focus, FocusState, focus_of
 # 屏尾与晨报那几行收在服务层（V1.326/V1.327）：Web 今日页要用同一份实现，
 # 长在这里就只有终端看得见。``promise_due_line`` / ``waiting_due_line`` 仍
@@ -620,6 +620,18 @@ class Repl:
         #: 那等于把「删除」做成一个需要选序号的新命令 —— 撤一条错记不该这么重。
         #: 用户一说别的，这里就被新的覆盖；表达撤意的句子也只认它。
         self._last_capture: tuple[str, str] | None = None
+        #: 上一句回的是「这条已经在册上了」（V1.383），存的是那条的标题。
+        #:
+        #: 为什么需要它单独一格：``_last_capture`` 空着时，``_undo_recent_capture``
+        #: 会去库里找「最近十分钟那一条」—— 而这次**库里恰好只有一条**（就是
+        #: 早就记下的那条），于是「记错了」把它删了，还回一句「已经删了」。
+        #: 用户重说一遍只为确认记上，接着一句「记错了」把真事删了 —— 实测复现。
+        #:
+        #: **刻意不随每条消息清空**（与 ``_last_choices`` 那组不同）：它描述的
+        #: 是「上一句没新建」，而用户要看的是**上一条回执**，中间隔着这句话
+        #: 自己。清空的正主是「真的新建了一条」（见 ``_create``）与用掉一次
+        #: （见 ``_undo_last_capture``）。
+        self._already_said: str = ""
         #: 盘上的待答状态**读过了吗**（V1.246 / §〇.10.10）。
         #:
         #: 只在第一次 `handle` 时读，且**只在内存为空时覆盖** —— 一个常驻的
@@ -1624,7 +1636,9 @@ class Repl:
         return roles[0].name if roles else ""
 
     # -- 自然语言建事务 ----------------------------------------------------- #
-    def _create(self, text: str, kind: str, role_names: list[str]) -> None:
+    def _create(
+        self, text: str, kind: str, role_names: list[str], *, dedupe: bool = True
+    ) -> None:
         """把这句话落成一条事务，然后**按终端/飞书的说法**念出来。
 
         落库那一段全在 :func:`~freeagent.services.capture.capture_task`
@@ -1649,6 +1663,7 @@ class Repl:
             clock=self.app.clock,
             llm=self.app.llm,
             lock=self.app.lock,
+            dedupe=dedupe,
         )
         task = captured.task
         scheduled = captured.scheduled
@@ -1662,6 +1677,24 @@ class Repl:
         # ``/contact`` 是在推送通道里教人打命令（V1.235 早就判过不行）。
         push = self._is_push_channel()
         self._say()
+        if captured.duplicate:
+            # 同一件事说了两遍（V1.383）：不新建，也不装成刚记下。
+            self._say(
+                already_had_line(
+                    title=task.title or "",
+                    today=self.app.clock.today(),
+                    scheduled=scheduled,
+                    reminder=reminder,
+                    waiting_on=captured.waiting_on,
+                )
+            )
+            # **不设 `_last_capture`**：它指向「刚才那条」，而这条不是刚才
+            # 新建的 —— 设了，「记错了」会把那条老的删掉。**而且要先清空**：
+            # 它可能还指着上一条真正新建的（V1.383 实测：先记一句、再说一遍
+            # 同一句，那句「记错了」删掉的是第一条 —— 回执还说「已经删了」）。
+            self._last_capture = None
+            self._already_said = task.title or ""
+            return
         if push:
             self._say(
                 receipt_line(
@@ -1702,6 +1735,8 @@ class Repl:
                 self._say(f"  提到 {contact.name}，可挂关系账（/contact {contact.name}）")
             self._say(f"  id={task.id}")
         self._last_capture = (task.id, task.title)
+        # 真的新建了一条 —— 「刚才没新建」这句话该退场了（V1.383）。
+        self._already_said = ""
         self._say()
         # 情境建议按钮（V1.235）：远程通道**不再教命令** —— 那行
         # ``/draft xxx 出个骨架`` 在飞书里就是要用户手打的指令，与
@@ -1727,6 +1762,17 @@ class Repl:
         条目会被拒。这里不绕它 —— 绕过等于把「能不能删」的业务规则拆成两份。
         """
         if self._last_capture is None:
+            # 上一句我们说「这条已经在册上了」= 这一句**没有新建任何东西**
+            # （V1.383）。此时绝不能落到「最近十分钟那条」的兜底：那条是
+            # 早就记下的真事，删了之后回执还说「已经删了」，用户以为那件
+            # 事本来就没记上 —— 两句话都说错，而且没有一句报错。
+            if self._already_said:
+                title, self._already_said = self._already_said, ""
+                self._say(
+                    f"刚才那句没新建东西 —— 「{title}」是先前就记下的那条，"
+                    "我没动它。真要删，去今天那一屏里挑。"
+                )
+                return True
             return self._undo_recent_capture()
         task_id, title = self._last_capture
         return self._drop_capture(
@@ -4176,7 +4222,7 @@ class Repl:
         if not desc:
             self._say("描述不能为空：/new <角色> | <描述>")
             return
-        self._create(desc, "action", [role_name])
+        self._create(desc, "action", [role_name], dedupe=False)
 
     def _create_delegation(
         self, raw_project: str, role_name: str, requirement: str
