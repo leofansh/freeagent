@@ -4802,6 +4802,33 @@ class ChatService:
                 generated_at=view.day.isoformat(),
             )
         items = tuple(self._item(s) for s in view.items)
+        # 「先干哪件」在**有钟点**的日子里不许排在钟点前面（V1.429）。
+        # 真机：「明天下午三点跟张总对预算，四点给财务发材料」→ 明天这一屏
+        # 念成「先给财务发材料，再跟张总对预算」—— 排序信号压过了他的
+        # 日程，而他看到的是「秘书把我四点的活排到三点前面」。
+        # 全是钟点时才按时间排：有一件没钟点（「明天把材料发出去」）就退回
+        # 原来的信号顺序，因为那件没有可比的时间。
+        clocked_all = all(
+            (
+                getattr(getattr(s, "task", s), "due_time", None)
+                or getattr(getattr(s, "task", s), "reminder_time", None)
+            )
+            is not None
+            for s in view.items
+        )
+        if clocked_all and len(items) > 1:
+            order = sorted(
+                range(len(view.items)),
+                key=lambda i: (
+                    getattr(getattr(view.items[i], "task", view.items[i]), "due_time", None)
+                    or getattr(getattr(view.items[i], "task", view.items[i]), "reminder_time")
+                ),
+            )
+            items = tuple(items[i] for i in order)
+            view_items = tuple(view.items[i] for i in order)
+        else:
+            view_items = tuple(view.items)
+        by_clock = clocked_all and len(items) > 1
         # V1.335：这一屏原来长这样 ——
         #   ``2026-12-14 有 1 件事，按信号排：``
         #   ``1. 明天下午三点给张总回电话（23 分）—— 排在今天``
@@ -4828,7 +4855,8 @@ class ChatService:
             ]
             head = (
                 f"{self._day_words(view.day)}有 {len(items)} 件，"
-                "按我觉得该先动的顺序：\n" + "\n".join(lines)
+                + ("按时间排：\n" if by_clock else "按我觉得该先动的顺序：\n")
+                + "\n".join(lines)
             )
             facts = (
                 ("今天", self._day_words(view.day)),
