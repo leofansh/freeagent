@@ -3078,6 +3078,51 @@ class ChatService:
         """
         return speak_day(when, self._clock.today())
 
+    def _clash_buckets(self, tasks) -> list[tuple[str, list[str]]]:
+        """同刻压着两件以上的格子（V1.397）。只认**有钟点**的。"""
+        buckets: dict[str, list[str]] = {}
+        for task in tasks:
+            when = task.due_time or task.reminder_time
+            if when is None:
+                continue
+            buckets.setdefault(f"{when:%H:%M}", []).append(task.title)
+        return [(slot, titles) for slot, titles in sorted(buckets.items()) if len(titles) > 1]
+
+    def _clash_line(self, tasks) -> str:
+        """同一天里撞在同一刻的，顺口说一句（V1.397 真机）。
+
+        探针里「明天上午有什么」答的是「明天有 2 件：09:00 项目评审会、
+        10:00 跟张总对预算」—— 事实没错，可 10:00 那一格**压着两件**，
+        回复一个字没提。秘书会顺口说「十点那会儿你撞上了」，列表机不会：
+        它只负责把库里的行摆出来，撞不撞是用户自己的事。
+
+        只认**有钟点**的（只排了日子的那种，撞不上）；同刻两件以上才说。
+        """
+        clashes = self._clash_buckets(tasks)
+        if not clashes:
+            return ""
+        return "；".join(
+            f"{slot} 那会儿撞了 {len(titles)} 件：{'、'.join(titles)}"
+            for slot, titles in clashes
+        ) + "。"
+
+    def _clash_facts(self, tasks) -> tuple[tuple[str, str], ...]:
+        """撞车进事实表，措辞那层才不会把它说丢（V1.397）。
+
+        只加在正文里不够：``_maybe_voice`` 拿事实表当唯一原料，表里没有
+        「同刻还有」，模型就没有理由提这件事 —— 而它提不提，用户看到的差别
+        就是「秘书」和「清单」。SPEAK_SYSTEM 第 13 条正是读这一格。
+        """
+        clashes = self._clash_buckets(tasks)
+        if not clashes:
+            return ()
+        return (
+            (
+                "同刻还有",
+                "；".join(f"{slot} 还有{'、'.join(titles)}" for slot, titles in clashes),
+            ),
+        )
+
     def _answer_on_day(self, day: date) -> ChatReply:
         """按**某一天**列清单（V1.393）。
 
@@ -3121,6 +3166,9 @@ class ChatService:
                 f"{(t.due_time or t.reminder_time):%H:%M} {t.title}" for t in ordered
             ] + [t.title for t in loose]
             head = f"{want}有 {len(items)} 件：" + "、".join(parts) + "。"
+        clash = self._clash_line(items)
+        if clash:
+            head += clash
         return ChatReply(
             ChatReplyKind.ANSWER,
             head,
@@ -3130,7 +3178,8 @@ class ChatService:
                 ("哪天", want),
                 ("几件事", f"{len(items)} 件"),
                 ("这一件" if len(items) == 1 else "第一件", items[0].title),
-            ),
+            )
+            + self._clash_facts(items),
         )
 
     def _answer_today(self) -> ChatReply:
@@ -4536,6 +4585,9 @@ class ChatService:
         if hits and not part:
             last_hour = max(hour for hour, _ in timed)
             body += f"\n{last_hour:02d}:00 以后没有排进来的事。"
+        clash = self._clash_line(hits)
+        if clash:
+            body += "\n" + clash
         if untimed:
             tail = "那天还有只排了日子、没给钟点的：" + "、".join(
                 f"「{t.title}」" for t in untimed
