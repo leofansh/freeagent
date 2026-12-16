@@ -2063,6 +2063,13 @@ class ChatService:
             )
             clock = None
         elif move == "reschedule":
+            # 规则层认出「都挪到明天」是一批时以规则为准（V1.418）：模型
+            # 只会挑一条改（真机就这样，回执只报了一件，另一件留在原地），
+            # 而用户说的是「今天没做完的**都**」。与 V1.410 那条 UNREMIND
+            # 覆盖同一个形状：规则认得出、模型认不全时，规则说了算。
+            rule = plan_mutation(text, self._clock.today())
+            if rule is not None and rule.action == RESCHEDULE and rule.bulk:
+                return self._move_all(rule, text)
             if plan.when is None:
                 # 只说了钟点也算说了时间（V1.391）：「把设计那个改到十点半」
                 # 指的是这条本来就排着的那天改成 10:30。此前一律回「改到
@@ -6491,6 +6498,10 @@ class ChatService:
             return self._finish_all(
                 plan, context_ids, explicit=self._bulk_is_explicit(text)
             )
+        if plan.action == RESCHEDULE and plan.bulk:
+            # 「今天没做完的都挪到明天」（V1.418）：收工语末尾问的那句
+            # 「要不要今晚先排一下」，到这里才有能回答的一句话。
+            return self._move_all(plan, text)
         open_tasks = self._tasks.list_open()
         target, candidates = pick_target(
             plan, context_ids=tuple(context_ids), open_tasks=open_tasks
@@ -6667,6 +6678,62 @@ class ChatService:
         from ..services.mutate import _BULK_EXPLICIT_RE
 
         return bool(_BULK_EXPLICIT_RE.search(text or ""))
+
+    def _move_all(self, plan: Mutation, text: str) -> ChatReply:
+        """「今天没做完的都挪到明天」—— 一批的改期（V1.418）。
+
+        只挪**今天及以前**还没结束的那些：他说的是「今天没做完的」，明天以后
+        的事本来就不该动。日期没给的（「都往后挪」）不猜，问一句。
+        """
+        from .receipt import speak_day
+
+        today = self._clock.today()
+        if plan.when is None:
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "都挪到哪天？说个日子就行（明天 / 下周一）。",
+                suggestions=("都挪到明天",),
+            )
+        if plan.when < today:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"{speak_day(plan.when, today)}已经过了，不能挪到那天。",
+                suggestions=("都挪到明天",),
+            )
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        targets = [
+            t
+            for t in self._tasks.list_open()
+            if t.scheduled_for is not None and t.scheduled_for <= today
+        ]
+        if not targets:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"今天没有没做完的事 —— 不用挪。{speak_day(plan.when, today)}照旧。",
+                suggestions=("明天该做什么",),
+            )
+        moved: list[Task] = []
+        for task in targets:
+            moved.append(
+                apply_mutation(
+                    self._tasks,
+                    task,
+                    Mutation(RESCHEDULE, when=plan.when, source=plan.source),
+                    lock,
+                    today,
+                )
+            )
+        words = speak_day(plan.when, today)
+        titles = "、".join(f"「{t.title}」" for t in moved[:3])
+        if len(moved) > 3:
+            titles += f" 等 {len(moved)} 件"
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            f"今天没做完的 {len(moved)} 件都挪到{words}了：{titles}。",
+            items=tuple(self._detail_item(t) for t in moved[:8]),
+            suggestions=(f"{words}该做什么", "今天该做什么"),
+            facts=(("挪到", words), ("挪了几件", str(len(moved)))),
+        )
 
     def _finish_all(
         self, plan: Mutation, context_ids: Sequence[str], *, explicit: bool = False

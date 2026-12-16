@@ -147,6 +147,16 @@ _DELETE_WORDS = ("删掉", "删除", "清空", "清除", "移除", "全删", "�
 #: 剥关键字用（「删掉这条事务」→ 只剩虚词被清空）。
 _DELETE_RE = re.compile("|".join(_DELETE_WORDS))
 
+#: 一批改期（V1.418）：「今天没做完的都挪到明天」「剩下的都推到下周一」。
+#: 收工语末尾会问「手上这几件要不要今晚先排一下」，而此前**没有任何一句话
+#: 能回答它** —— 「都挪到明天」落到逐条改期，`pick_target` 挑一条，剩下的
+#: 留在原地，而回执只报了一条，看着像全挪了。
+_BULK_RESCHEDULE_RE = re.compile(
+    r"(?:都|全部|全都|统统|一律)(?:挪|改|推|顺延|放|排)"
+    r"|(?:没做完的|剩下的|今天没弄完的|今天没做完的|今天没办的)(?:也)?(?:都|全部)?"
+    r"(?:挪|改|推|顺延|放到|排到)"
+)
+
 #: 改期。日期由 `parse_date_expr` 抽 —— 与记事的解析**同一份**。
 _RESCHEDULE_RE = re.compile(
     r"(改到|改在|推迟到|推到|挪到|延到|顺延到|改期到|放到|排到|推迟|延后)"
@@ -319,6 +329,21 @@ def plan_mutation(text: str, today: date) -> Mutation | None:
 
     deictic = any(word in raw for word in _DEICTIC)
 
+    if _BULK_RESCHEDULE_RE.search(raw) and _RESCHEDULE_RE.search(raw):
+        # 「都挪到明天」是一批（V1.418）：与「都做完了」一样**不带目标**，
+        # 动哪几条由上层按「今天还没结束的那些」决定。放在逐条改期之前 ——
+        # 「都挪到明天」逐条看就是「挪到明天」，只会挪一条。
+        from ..cli.parse import parse_date_expr as _parse_day
+
+        return Mutation(
+            RESCHEDULE,
+            when=_parse_day(raw, today),
+            ordinal=ordinal,
+            deictic=deictic,
+            keywords=_strip_words(raw, _BULK_RESCHEDULE_RE),
+            source=raw,
+            bulk=True,
+        )
     if _RESCHEDULE_RE.search(raw):
         from ..cli.parse import parse_date_expr
 
