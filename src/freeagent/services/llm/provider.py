@@ -124,6 +124,24 @@ _TASK_VERB_PREFIXES = (
     "洗", "修好", "搞定", "落实", "跟", "查", "搜", "下载", "安装", "配置",
 )
 
+#: 「没做 / 没弄 / 没办」这类**否认**动作的说法（V1.385）。
+#:
+#: 它们不是命令，是**问进度**的说法。但上面那张动词表是按**子串**比对的
+#: （「把今天的会议纪要整理一下」里「整理」在中间，必须挡住），于是
+#: 「剩下几件没做」里的「做」把整句判成了「叫我干活」，这句既不走视图、
+#: 又不够像命令，最后掉进「我没把握，你是要记一件事还是要看点什么」——
+#: 而库里明明有三件。同类的还有「还有几个没弄完」「几条没开始」。
+_NEGATED_DONE = (
+    "没做", "没弄", "没办", "没干", "没开始", "没动", "没来得及",
+    "还没做", "还没弄", "还没办", "还没干", "还没开始",
+)
+
+#: 计数疑问（「几件 / 几个 / 多少件」）。只有它同时出现时，才允许剥掉
+#: :data:`_NEGATED_DONE` 再做动词判断 —— 把剥离收进这个联合条件里，是因为
+#: 「还没做的先别管」也含否认片段，但那是一句**含糊指令**，不该被当成查询
+#: 端出一屏清单（答非所问掩盖没听懂）。
+_COUNT_ASKS = ("几件", "几个", "几条", "几次", "几天", "多少")
+
 #: 以这些动词开头，是在**要求改动已有事务**。工具目前做不到（只能新建），
 #: 所以必须明确拒绝 —— 否则「把周报改到下周三」会变成一条垃圾事务。
 _MUTATE_PREFIXES = (
@@ -362,6 +380,13 @@ def query_shaped(text: str) -> bool:
     """
     if _looks_like_mutation(text):
         return False
+    if any(n in text for n in _NEGATED_DONE) and any(c in text for c in _COUNT_ASKS):
+        # 「剩下几件没做」：剥掉「没做」再判 —— 剩下的「剩下几件」里没有动作。
+        # 不剥就永远判成 False（「做」是动词表里的子串），这句就没救了。
+        cleaned = text
+        for frag in _NEGATED_DONE:
+            cleaned = cleaned.replace(frag, "")
+        return not any(verb in cleaned for verb in _TASK_VERB_PREFIXES)
     return not any(verb in text for verb in _TASK_VERB_PREFIXES)
 
 
