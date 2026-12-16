@@ -382,6 +382,15 @@ _NUDGE_RE = re.compile(
     r"(?:催|追|问)(?:一下|一催|问)?\s*([\u4e00-\u9fff]{2,4}?)(?:那边|他们|一下)?\s*"
     r"(?:吧|呀|啊)?\s*$"
 )
+#: 「还没回音 / 还没消息」—— 跟进时刻到了，他答的是「对方还没动」（V1.442）。
+#:
+#: 与 :data:`_HEARD_RE` 是**一对反面**：一个说「回音到了」，一个说「还没到」。
+#: 两句都绝对不能落成一条新事务 —— 前者会把等候收掉，后者会把「再问一次」
+#: 记成一件新事，而真正夹在中间的那条等候永远停在过期状态、天天来问。
+_STILL_WAITING_RE = re.compile(
+    r"(?:还|仍然|一直)?(?:没|未)(?:有)?(?:回|回复|回话|答复|消息|音信|动静|下文)"
+    r"|还(?:在)?等(?:着)?(?:他|她|对方|他们)?"
+)
 #: 剥掉日子与「前/截止」这类壳之后，一句话还剩几个实在的字（V1.439）。
 #: 用来分开「他周五前给」（复述回音，只有一个动词）与「他周五前把合同
 #: 寄过来」（一件新的事，得记）。
@@ -2736,6 +2745,12 @@ class ChatService:
         nudge = self._nudge(text)
         if nudge is not None:
             return nudge
+        # 「财务还没回话」= 把问他的点往后挪，不是新记一条（V1.442）。
+        # 排在模型之前：模型会把这句话记成一条叫「财务还没回」的待办，而
+        # 真正在等的那条继续停在「跟进日已过」上 —— 明天再问、后天再问。
+        still = self._still_waiting(text)
+        if still is not None:
+            return still
         # 「下周三我在上海出差」= 那天不在，不是一条待办（V1.421）。
         # 同样排在模型之前：模型会把它记成一条叫「在上海出差」的事务，
         # 而老板的意思是「那天别给我排事」。
@@ -6947,6 +6962,75 @@ class ChatService:
                 f"要我现在定个点提醒你催{target}吗？",
                 items=(self._detail_item(hit),),
                 suggestions=(f"半小时后提醒我催{target}", f"今天下午三点提醒我催{target}"),
+                task_id=hit.id,
+            ),
+            "wait",
+        )
+
+    def _still_waiting(self, text: str) -> ChatReply | None:
+        """「还没回话 / 还在等」—— 把问他的那个点往后挪，不新建（V1.442）。
+
+        跟进时刻到了，我问他一句，他答「财务还没回」。此前这句话会走记事：
+        库里多出一条叫「财务还没回」的待办，而**真正在等的那条**继续停在
+        「跟进日已过」上 —— 于是明天再问一遍，后天再问一遍，每次他都得
+        回一句，每次库里多一条。这不是秘书，这是闹钟。
+
+        他给的是**状态**，不是一件新事。所以：把跟进时刻顺延两天，说清挪到
+        哪天；不新建一条，也不把那条等候收掉（收掉的判据是回音真到了，
+        归 :meth:`_hear_back`）。
+        """
+        from ..services.mutate import _QUESTION_WORDS
+
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        if any(word in raw for word in _QUESTION_WORDS):
+            # 「财务回话了吗」是问句，答案在库里，归 _answer_mention 那条路。
+            return None
+        if _STILL_WAITING_RE.search(raw) is None:
+            return None
+        waits = [t for t in self._tasks.list_open() if t.kind is TaskKind.WAIT]
+        if not waits:
+            return None
+        hit = None
+        named = [
+            t
+            for t in waits
+            if (t.waiting_on is not None and t.waiting_on.who_or_what in raw)
+            or _shares_enough(t.title, raw)
+        ]
+        if len(named) == 1:
+            hit = named[0]
+        elif not named and len(waits) == 1:
+            hit = waits[0]
+        if hit is None:
+            return None
+        from .capture import _default_follow_up
+
+        now = self._clock.now()
+        # 顺延必须**真的往后**：默认值是从「现在」算两天，而原定那个点可能
+        # 恰好就是两天后（他刚记下、跟进时刻还没到就来答一句）—— 那样回执
+        # 写着「挪到 X」而库里的值一动没动，是最难被发现的那种假话。
+        current = hit.waiting_on.follow_up_at if hit.waiting_on is not None else None
+        base = current if current is not None and current > now else now
+        when = _default_follow_up(base)
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        with lock:
+            self._tasks.set_followup(hit.id, when, via="chat", by_system=True)
+        who = hit.waiting_on.who_or_what if hit.waiting_on is not None else "对方"
+        # 「他们」「对方」这类代词不当名字用：「催一下他们」是句病话。
+        named = who not in _NOT_A_PERSON
+        ask = f"想早点催{who}，说一句「催一下{who}」也行。" if named else "想早点催，说一句「帮我催一下」也行。"
+        return self._tag(
+            ChatReply(
+                ChatReplyKind.ANSWER,
+                f"「{hit.title}」还挂着 —— 我把问你的点挪到 "
+                f"{when.month} 月 {when.day} 日 {when:%H:%M}。" + ask,
+                items=(self._detail_item(hit),),
+                suggestions=(
+                    f"帮我催一下{who}" if named else "帮我催一下",
+                    f"{hit.title}办完了",
+                ),
                 task_id=hit.id,
             ),
             "wait",
