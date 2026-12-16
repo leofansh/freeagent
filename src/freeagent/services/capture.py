@@ -44,6 +44,11 @@ _DEADLINE_WORDS = ("前", "截止", "为止")
 #: 也是数据库里最不容易跟「下午三点」那种精确时刻混淆的值。
 _DEADLINE_CLOCK = clock_time(23, 59)
 
+#: 「提醒我周五问一下」没说钟点时补的那个时刻（V1.427）：早上九点。
+#: 此前这种句子落成**没有提醒**的待办，回执还老老实实写「没设提醒」——
+#: 诚实，但他说的是「提醒我」，一句「没设」等于没听懂。
+_DEFAULT_REMINDER_CLOCK = clock_time(9, 0)
+
 
 def deadline_moment(day: date) -> datetime:
     """「哪天之前得完」落到 ``due_time`` 的那个时刻（V1.412）。
@@ -633,6 +638,14 @@ def capture_task(
             half_reminder = half_day_clock(text, reminder=True)
             if half_reminder is not None:
                 reminder = datetime.combine(scheduled, half_reminder)
+    if task_kind is TaskKind.REMINDER and reminder is None and scheduled is not None:
+            # 「提醒我周五问一下李总」（V1.427）：只说了哪一天、没说几点。
+            # 补早上九点，**而且回执要念出来** —— 猜一个时刻可以，悄悄猜
+            # 不行。已经过去的那一天（「提醒我今天」）不补：那时补出来的
+            # 是个永远不会响的时刻，回执会替它说谎。
+            guess = datetime.combine(scheduled, _DEFAULT_REMINDER_CLOCK)
+            if guess > clock.now():
+                reminder = guess
     if parsed_time is None and rule is None and reminder is None:
         # 「十分钟后提醒我看日报」（V1.369）。这类句子没有钟点，这里过去
         # 认不出来，于是它落成一条**没有时间的待办**：回执说「还没排日子」，
