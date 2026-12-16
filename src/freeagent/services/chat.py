@@ -1426,7 +1426,11 @@ def _reschedule_line(before: Task, after: Task, today: date) -> str:
         if new_due is not None and (
             old_due is None or old_due.time() != new_due.time()
         ):
-            line = f"「{after.title}」{gap_for(old_words)}{old_words}不动"
+            # 原来几点也要说（V1.431）：只说「改成 16:00 前办完」，他读不出
+            # 这一句动没动过、动的是哪一格，而改期回执的全部价值就是让他
+            # 一次核对完。
+            was = f"（原来是 {old_due:%H:%M}）" if old_due is not None else ""
+            line = f"「{after.title}」{gap_for(old_words)}{old_words}不动{was}"
             return f"{line}，改成 {new_due:%H:%M} 前办完。"
         return f"「{after.title}」本来就排在{gap_for(old_words)}{old_words}，还是那天。"
     return (
@@ -1718,7 +1722,17 @@ class ChatService:
         # 原料优先给**表**（V1.347）：一句话要它自己反解出哪个字是日期，
         # 一张表则是「什么时候 = 明天上午十点」，照抄就行。
         source = reply.facts if reply.facts else reply.text
-        no_change = any(label == "还是" for label, _ in reply.facts)
+        # 「日子没变」与「什么都没变」是两件事（V1.431）。改期回执在**同一天
+        # 只挪钟点**时，事实里既有「还是 明天」也有「时间原本 15:00 / 改成
+        # 16:00」；只看第一格的话，模型说「时间从 15:00 改到 16:00」会被判成
+        # 「没变化却说挪了」，连说两遍都过不了、退回模板 —— 自检把正确的话
+        # 判成错话，用户看到的是模板腔（真机日志就是这样）。
+        moved_clock = any(
+            label in ("时间原本", "改成", "截止改成") for label, _ in reply.facts
+        )
+        no_change = (not moved_clock) and any(
+            label == "还是" for label, _ in reply.facts
+        )
         source_text = (
             "\n".join(v for _, v in reply.facts) if reply.facts else reply.text
         )
@@ -2270,6 +2284,23 @@ class ChatService:
                 ("这一件", after.title),
                 ("还是", new_words),
             ]
+            # **日子没变不等于什么都没变**（V1.431）。真机：「把跟张总对预算
+            # 改到四点」→ 库里的提醒从 15:00 真挪到了 16:00，回执却说「还是
+            # 明天，到点提醒你」—— 事实表里只写着「提醒 16:00」，模型没有
+            # 「原来是几点」这一格，于是它只能说「还是」，听起来像没动过。
+            # 老板据此以为四点不会响，而它会响 —— 这是改期回执最难发现的那种
+            # 错（照句子的意思去做核对，核的是另一个结论）。
+            old_at, new_at = before.reminder_time, after.reminder_time
+            if old_at is not None and new_at is not None and old_at.time() != new_at.time():
+                facts.extend(
+                    [
+                        ("时间原本", f"{old_at:%H:%M}"),
+                        ("改成", f"{new_at:%H:%M}"),
+                    ]
+                )
+            old_due, new_due = before.due_time, after.due_time
+            if new_due is not None and (old_due is None or old_due.time() != new_due.time()):
+                facts.append(("截止改成", f"{new_due:%H:%M}"))
         else:
             facts = [
                 ("这一件", after.title),
@@ -6915,9 +6946,13 @@ class ChatService:
         if (
             hour < 12
             and not any(w in scope for w in _any_period)
-            and task.reminder_time is not None
-            and task.reminder_time.hour >= 12
+            and (task.reminder_time or task.due_time) is not None
+            and (task.reminder_time or task.due_time).hour >= 12
         ):
+            # **半天挂在「它原来那个钟点」上，不挂在「有没有设提醒」上**
+            # （V1.431）：真机「把跟张总对预算改到四点」，那条的 15:00 是
+            # ``due_time``、提醒一格空着，于是这一格不成立 → 落成 **04:00
+            # 前办完**，回执照念「04:00」—— 看着像秘书把下午的会挪到了凌晨。
             hour += 12
         return (hour, minute)
 
