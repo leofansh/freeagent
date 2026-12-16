@@ -47,11 +47,17 @@ class TestBulkShift:
             app.close()
 
     def test_没排日子但今天到点也算(self, tmp_path: Path) -> None:
-        # 真机：这类事落在 scheduled_for=None + due_time=今天 15:00。
+        # 老库里这类事可以停在 scheduled_for=None + due_time=今天 15:00
+        # （V1.446 起新记的会补上排期，但老数据还在），批量推后必须认它。
         app = _build(tmp_path / "b.db")
         try:
             created = app.chat.respond("下午三点和张总开个会")
-            assert app.tasks.get(created.task_id).scheduled_for is None
+            tid = created.task_id
+            with app.conn:
+                app.conn.execute(
+                    "UPDATE tasks SET scheduled_for = NULL WHERE id = ?", (tid,)
+                )
+            assert app.tasks.get(tid).scheduled_for is None
             app.chat.respond("把今天的会都往后推半小时")
             assert _today_times(app)["下午三点和张总开个会"] == "15:30"
         finally:

@@ -782,6 +782,19 @@ def capture_task(
             resolved_title = bare
     if scheduled is None and task_kind is TaskKind.REMINDER and reminder is not None:
         scheduled = reminder.date()
+    if scheduled is None and reminder is not None:
+        scheduled = reminder.date()
+    if scheduled is None and due is not None and due.date() <= today:
+        # 只说了钟点、钟点落在今天（V1.446）：「下午三点见客户」此前落成
+        # ``scheduled_for=None`` + ``due_time=今天 15:00``，回执写着「还没排
+        # 日子，今天不用惦记它，15:00 前截止」—— 前半句和后半句自相矛盾；
+        # 更糟的是它**不进今天那一屏**，于是「我接下来该干什么」答「今天没有
+        # 排进来的事务」，紧接着又补一句「还有「下午三点见客户」今天就要交，
+        # 它没排在清单里」。同一屏自己打自己的脸。
+        #
+        # 判据只看「钟点落在今天或更早」：交期在将来、日子没说的话，仍按
+        # 「没排日子」处理（「周五前给他」那种是交期，不是排期）。
+        scheduled = due.date() if due.date() < today else today
 
     # ── 锁内：角色解析 + 建事务的三条语句 ─────────────────────────────
     with lock:
