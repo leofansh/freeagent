@@ -1209,6 +1209,21 @@ _TIDY_RE = re.compile(
     r"(?:捋|理|对|过|盘|排)(?:一|1)?(?:遍|下)"
 )
 
+#: 「我下午要见客户，准备点什么」（V1.463）：问的是**那件事之前该带什么/该
+#: 定什么**。此前落澄清卡（「你是要记一件事，还是想看点什么」），等于把一句
+#: 秘书该答的话交回给老板自己。
+_PREPARE_RE = re.compile(
+    r"(?:准备|带|备)(?:点|些|一下)?(?:什么|啥|哪些)|要准备什么|准备些什么"
+)
+
+#: 主语切干净：开头的「我/今天/下午/要/去」与句尾标点都摘掉，剩下的才是
+#: 那件事的名字（「我下午要见客户」→「见客户」→「客户」）。
+_PREPARE_LEAD_RE = re.compile(
+    r"^(?:我|我们)?(?:今天|明天|后天|大后天|上午|下午|中午|晚上|这周|下周)?"
+    r"(?:要|得|还)?(?:去|来)?"
+)
+_PREPARE_VERB_RE = re.compile(r"^(?:见|看|参加|开|拜访|约|陪)")
+
 _VAGUE_NOUN_RE = re.compile(r"(?:刚才说的|刚才那个|那个|这个)([\u4e00-\u9fff]{1,5})")
 
 
@@ -2906,6 +2921,10 @@ class ChatService:
         tidy = self._answer_tidy(stripped)
         if tidy is not None:
             return tidy
+        # 「我下午要见客户，准备点什么」（V1.463）：问的是那件事之前该带什么。
+        prepare = self._answer_prepare(stripped)
+        if prepare is not None:
+            return prepare
         # 「你帮我盯着点」（V1.396 真机）：模型会答「好，我盯着……有变动我提醒
         # 您」—— 那是**承诺一件本仓不会做的事**（没有后台巡检、没有变更订阅）。
         # 秘书的信用就毁在这种顺口的承诺上，而且用户不会回来核对，他会等。
@@ -7904,6 +7923,65 @@ class ChatService:
                 suggestions=("今天该做什么", "下周有什么安排"),
             ),
             "free",
+        )
+
+    def _answer_prepare(self, text: str) -> ChatReply | None:
+        """「我下午要见客户，准备点什么」—— 答那一件事的已知底子（V1.463）。
+
+        秘书被问这句，能答三样：这件事排在什么时候、跟它沾着的还有哪几件、
+        哪一步我做不了（拟材料、核单子）。此前这句落澄清卡 —— 他没在问「该
+        记录还是该查」，他在问「我该带什么」。
+        """
+        if _PREPARE_RE.search(text) is None:
+            return None
+        body = _PREPARE_RE.sub(" ", text).split("，")[0].split(",")[0]
+        body = re.sub(r"[。！!？?…\s]+", "", body)
+        words = _PREPARE_LEAD_RE.sub("", body)
+        words = _PREPARE_VERB_RE.sub("", words).strip()
+        if len(words) < 2:
+            return None
+        today = self._clock.today()
+        task = self._resolve_task(words) or self._resolve_task(body)
+        opened = self._repo.list_open()
+        related = [
+            t
+            for t in opened
+            if t is not None
+            and (task is None or t.id != task.id)
+            and _shares_enough(words, t.title)
+        ]
+        if task is None and not related:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"我这儿没有跟「{words}」对得上的事 —— 要是还没记，说一句我就排上。\n"
+                "该带什么我替你写不了（我不会拟材料、核单子）；"
+                "把它记成一条、到点喊你，这两件我能做。",
+                suggestions=("记一件事", "今天该做什么"),
+            )
+        lines: list[str] = []
+        if task is not None:
+            bits = [task.state.label]
+            if task.scheduled_for is not None:
+                bits.append(f"排在{speak_day(task.scheduled_for, today)}")
+            if task.due_time is not None:
+                bits.append(f"{task.due_time:%H:%M} 前截止")
+            lines.append(f"「{task.title}」—— {'，'.join(bits)}。")
+        if related:
+            names = "、".join(f"「{t.title}」" for t in related[:4])
+            more = f" 等 {len(related)} 件" if len(related) > 4 else ""
+            lines.append(f"跟它沾着的还有：{names}{more}。")
+        lines.append(
+            "该带什么我替你写不了（我不会拟材料、核单子）；"
+            "要我把「带什么」记成一条、到点喊你，说一句就行。"
+        )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            "\n".join(lines),
+            items=tuple(
+                self._detail_item(t) for t in ([task] if task else []) + related[:5]
+            ),
+            suggestions=("记一件事", "今天该做什么"),
+            task_id=task.id if task is not None else None,
         )
 
     def _answer_tidy(self, text: str) -> ChatReply | None:
