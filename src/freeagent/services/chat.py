@@ -8348,11 +8348,29 @@ class ChatService:
         return mutation is not None and mutation.action == "reschedule"
 
     def _cannot_identify(self, text: str) -> ChatReply:
+        """认不出「说的是哪一条」时怎么答（V1.464）。
+
+        真机那句「没找到你说的是哪一条。现在也没排进来的事务。」在自己脑袋上
+        打了一枪：库里明明有两条，只是**今天**没排着 —— 用户读到的意思成了
+        「你什么都没有」。三种情形分开说：一件都没记过 / 今天没排着（念手上
+        还没结束的）/ 今天排着（照旧念今天那一屏）。
+        """
         view = self._today.view()
-        if not view.items:
+        opened = self._repo.list_open()
+        if not opened:
             return ChatReply(
-                ChatReplyKind.ANSWER, "没找到你说的是哪一条。现在也没排进来的事务。",
-                suggestions=("今天该做什么",),
+                ChatReplyKind.ANSWER,
+                "我这儿还一件都没记 —— 要办什么说一句，我记上。",
+                suggestions=("记一件事", "今天该做什么"),
+            )
+        if not view.items:
+            shown = opened[:6]
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "你说的是哪一条？今天没排着事，手上还没结束的是：\n"
+                + "\n".join(f"· {t.title}" for t in shown),
+                items=tuple(self._detail_item(t) for t in shown),
+                suggestions=tuple(t.title for t in shown[:3]),
             )
         return ChatReply(
             ChatReplyKind.ANSWER,
