@@ -452,6 +452,15 @@ _ALL_WORDS = (
 #: 但没回答问题。
 _MENTION_RE = re.compile(r"^(.{2,10}?)(那边|的事|这个事|那件事)")
 
+#: 「有哪些事拖太久了」「有没有该催的人」（V1.452）。
+#:
+#: 两句都是**看库的老账**，模型看不见：前者数「记下来几天了」，后者数「等
+#: 了几天」。真机里都落到澄清卡（「我没把握 —— 你是要记一件事，还是想看
+#: 点什么？」）—— 一个秘书被问「有什么拖着」，答「你想记什么」，等于承认
+#: 自己不看账。
+_STUCK_RE = re.compile(r"(?:拖太久|拖很久|拖到现在|压了|压着|挂太久|挂了好几天|一直没动|迟迟没动)")
+_CHASE_LIST_RE = re.compile(r"(?:该催|要催|催谁|谁该催|有没有.*催|有谁.*催)")
+
 #: 「王总那边催得紧，先办他那件」（V1.450）。
 #:
 #: 这句里没有「记」，却也不是新的一件事 —— 它在说「那件该往前提」。此前
@@ -2711,6 +2720,14 @@ class ChatService:
         done_tasks = self._answer_done_tasks(stripped)
         if done_tasks is not None:
             return done_tasks
+        # 「有哪些事拖太久了」「有没有该催的人」（V1.452）：两句都是看库的
+        # 老账（挂了几天 / 等了几天），模型看不见，只能反问「你要记什么」。
+        stuck = self._answer_stuck(stripped)
+        if stuck is not None:
+            return stuck
+        chase_list = self._answer_chase_list(stripped)
+        if chase_list is not None:
+            return chase_list
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -6372,6 +6389,95 @@ class ChatService:
             ChatReplyKind.ANSWER,
             f"{label}标完了 {len(done)} 件：\n" + "\n".join(lines) + more,
             suggestions=("今天该做什么", "还有几件没做完"),
+        )
+
+    def _answer_stuck(self, text: str) -> ChatReply | None:
+        """「有哪些事拖太久了」—— 数「记下来几天了」（V1.452）。
+
+        「挂了多久」用的是**被记下来**的那天，不是排期那天：排期只说明打算
+        哪天做，不说明这件事已经等了多久（与 ``_stale_line`` 同一口径）。
+        门槛 3 天：两天以内还在正常节奏里，天天念就是催命。
+        """
+        if _STUCK_RE.search(text) is None:
+            return None
+        today = self._clock.today()
+        aged = []
+        for task in self._repo.list_open():
+            created = getattr(task, "created_at", None)
+            if created is None:
+                continue
+            span = (today - created.date()).days
+            if span >= 3:
+                aged.append((span, task))
+        if not aged:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "没有拖着的 —— 手上这几件都还没压到第三天。",
+                suggestions=("今天该做什么", "还有几件没做完"),
+            )
+        aged.sort(key=lambda pair: pair[0], reverse=True)
+        lines = [f"· {t.title}（挂了 {n} 天）" for n, t in aged[:5]]
+        more = "" if len(aged) <= 5 else f"\n另有 {len(aged) - 5} 件也过了三天。"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"拖着的有 {len(aged)} 件：\n" + "\n".join(lines) + more,
+            items=tuple(self._detail_item(t) for _, t in aged[:5]),
+            suggestions=("今天该做什么", "我该先做哪件"),
+        )
+
+    def _answer_chase_list(self, text: str) -> ChatReply | None:
+        """「有没有该催的人」—— 数「等了几天」（V1.452）。
+
+        判据是**跟进日到了没有**（``follow_up_at <= now``），不是「等得久不
+        久」：跟进日就是当时说好的「到时候我问你一句」，到了没问才是失职。
+        一件都没到也要说清「在等几件、还没到催的时候」—— 答「没有」而不给
+        口径，用户没法判断你是不看账还是真没有。
+        """
+        if _CHASE_LIST_RE.search(text) is None:
+            return None
+        now = self._clock.now()
+        waits = [t for t in self._repo.list_open() if t.kind is TaskKind.WAIT]
+        if not waits:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "现在没有在等谁回话的事 —— 该催的人一个也没有。",
+                suggestions=("今天该做什么", "有什么提醒"),
+            )
+        due = [
+            t
+            for t in waits
+            if t.waiting_on is not None and t.waiting_on.follow_up_at is not None
+            and t.waiting_on.follow_up_at <= now
+        ]
+        if not due:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"现在在等 {len(waits)} 件，都还没到该催的时候：\n"
+                + "\n".join(
+                    f"· {t.title}（等{t.waiting_on.who_or_what}"
+                    + (
+                        f"，{t.waiting_on.follow_up_at:%m-%d %H:%M} 再问"
+                        if t.waiting_on is not None
+                        and t.waiting_on.follow_up_at is not None
+                        else ""
+                    )
+                    + "）"
+                    for t in waits[:5]
+                ),
+                items=tuple(self._detail_item(t) for t in waits[:5]),
+                suggestions=("我在等什么", "今天该做什么"),
+            )
+        lines = []
+        for task in due[:5]:
+            since = task.waiting_on.since if task.waiting_on is not None else None
+            days = (now.date() - since.date()).days if since is not None else 0
+            who = task.waiting_on.who_or_what if task.waiting_on is not None else "对方"
+            lines.append(f"· {who}：「{task.title}」（等了 {days} 天）")
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"该催的有 {len(due)} 件：\n" + "\n".join(lines) + "\n催谁就说一句「催一下 X」。",
+            items=tuple(self._detail_item(t) for t in due[:5]),
+            suggestions=("我在等什么", "今天该做什么"),
         )
 
     def _answer_first(self) -> ChatReply | None:
