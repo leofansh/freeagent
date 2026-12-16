@@ -56,6 +56,52 @@ def deadline_moment(day: date) -> datetime:
 #: 读交期日子时，只看截止词**前面**这么多个字（V1.412）。
 _DEADLINE_WINDOW = 10
 
+#: 「上午／下午／晚上」这半句该落在几点（V1.415）。长词在前，先配先得：
+#: 「早上」不能被「上」之类截断，所以整张表按词长优先匹配。
+#: 值取的是**这个半天的结束时刻**（当成交期读），不是开始时刻 ——
+#: 「明天上午给财务」的意思是中午之前给到。
+_HALF_DAY_CLOCKS: tuple[tuple[str, clock_time, clock_time], ...] = (
+    ("凌晨", clock_time(6, 0), clock_time(5, 0)),
+    ("早上", clock_time(12, 0), clock_time(9, 0)),
+    ("早晨", clock_time(12, 0), clock_time(9, 0)),
+    ("上午", clock_time(12, 0), clock_time(9, 0)),
+    ("中午", clock_time(14, 0), clock_time(12, 0)),
+    ("下午", clock_time(18, 0), clock_time(14, 0)),
+    ("傍晚", clock_time(19, 0), clock_time(17, 0)),
+    ("晚上", clock_time(21, 0), clock_time(19, 0)),
+    ("半夜", clock_time(23, 59), clock_time(23, 0)),
+)
+
+
+def half_day_clock(text: str, *, reminder: bool = False) -> clock_time | None:
+    """「上午／下午／晚上」落在哪个时刻（V1.415）。
+
+    此前这类句子**只有日子没有钟点**：「明天上午把材料给财务」落成了一条
+    没有截止的待办，回执说「排到明天」—— 他没说模糊，他说的是上午。
+    当成交期读时取这个半天的**末尾**（上午 = 12:00 前），当成提醒读时取
+    **开头**（上午 = 9:00 叫他）。句子里有精确钟点（「上午十点」）时由上
+    一层先命中，这里不会被用到。
+    """
+    for word, as_due, as_reminder in _HALF_DAY_CLOCKS:
+        if word in text:
+            return as_reminder if reminder else as_due
+    return None
+
+
+#: 原话里「叫他一声」的说法（V1.415）。留作判据，当前只被文档引用。
+_REMIND_WORDS = ("提醒", "叫我", "别忘", "记得提醒", "到时候说一声")
+
+
+def _asks_to_be_reminded(text: str) -> bool:
+    """原话是不是真的在要一次提醒（V1.415）。
+
+    **当前没有调用者**：V1.415 试过用它把「模型判成提醒、原话却没有提醒
+    词」的句子拉回交期那一格，被「后天下午三点把材料发给财务，周五前必须
+    给到」那两条老契约挡住 —— 那句话读作三点叫他、周五前得完。留着这条
+    判据是为了下一次动那一格时不必重写，改用它之前先读那段注释。
+    """
+    return any(w in text for w in _REMIND_WORDS)
+
 
 def _deadline_day(text: str, today: date) -> date | None:
     """交期是**哪天**：只在紧邻截止词的那一小段里找日子。
@@ -530,6 +576,11 @@ def capture_task(
         if task_kind is TaskKind.REMINDER or rule is not None:
             # 带重复的一句话必定是提醒（「每天八点提醒我」哪怕模型判成
             # 动作，用户的意思也是到点叫他），所以规则在时按提醒落。
+            #
+            # 曾试过「原话里没有提醒词就不认提醒格」（V1.415 草案），被
+            # 两条老契约测试挡住：「后天下午三点把材料发给财务，周五前必须
+            # 给到」读作三点叫他、周五前得完。同一句话两种读法都通，改动
+            # 面却铺到全部记事路径 —— 撤掉，只留半天那一刀。
             reminder = parsed_time
         else:
             due = parsed_time
@@ -560,6 +611,23 @@ def capture_task(
                     due = datetime.combine(day, _DEADLINE_CLOCK)
                 # 钟点本来就落在交期那天：``due`` 已经停在那天，不必再盖
                 # 一层 23:59 —— 他说的三点就是三点。
+    if parsed_time is None and rule is None and scheduled is not None:
+        # 半天粒度（V1.415）：「明天上午给财务」只有日子没有钟点，此前落成
+        # 一条没有截止的待办，回执说「排到明天」—— 他说的是上午，不是随便
+        # 哪一刻。**两格都填**：交期取半天末尾（上午 = 12:00 前），提醒取
+        # 半天开头（上午 = 09:00 叫他）。真机第一次只填了提醒那一格
+        # （模型把这类句子判成 reminder），回执成了「明天 09:00 提醒你」——
+        # 那回答的是「什么时候叫」，他问的是「什么时候得给完」。
+        half_due = half_day_clock(text)
+        if half_due is not None and (
+            due is None
+            or (due.date() == scheduled and due.time() == _DEADLINE_CLOCK)
+        ):
+            due = datetime.combine(scheduled, half_due)
+        if task_kind is TaskKind.REMINDER and reminder is None:
+            half_reminder = half_day_clock(text, reminder=True)
+            if half_reminder is not None:
+                reminder = datetime.combine(scheduled, half_reminder)
     if parsed_time is None and rule is None and reminder is None:
         # 「十分钟后提醒我看日报」（V1.369）。这类句子没有钟点，这里过去
         # 认不出来，于是它落成一条**没有时间的待办**：回执说「还没排日子」，
