@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, time as clock_time
+from datetime import date, datetime, time as clock_time, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..domain import ORIGIN_SELF, TaskKind, WaitingKind, WaitingOn
@@ -319,6 +319,41 @@ def _fold_place(title: str, spoken: str) -> tuple[str, str]:
     return f"{title}（{place}）", place
 
 
+#: 「提前半小时提醒我」这种**提前量**（V1.435）。
+#:
+#: 真机原话「下周三下午三点评审，提前半小时提醒我」：提醒落在 **15:00**
+#: —— 也就是会已经开始了才叫他。提前量不是「几点开会」，是「几点叫我」，
+#: 差的是半小时。
+#:
+#: 判据要求**单位是时长**（分钟/小时）且带提醒对象，所以「把评审提前到两点」
+#: 那种改期句（没有时长单位）不会命中 —— 那是改时间，不是提前量。
+_LEAD_RE = re.compile(
+    r"[，,]?\s*提前\s*(?:半|\d{1,3}|[〇零一二两三四五六七八九十]{1,3})\s*(?:个)?\s*"
+    r"(?:小时|钟头|分钟|分)\s*(?:提醒一下|提醒我|提醒|叫我|喊我|通知我)?"
+)
+
+
+def _lead_time(text: str) -> tuple[timedelta, str] | None:
+    """这句话里的**提前量**（V1.435）。返回 ``(时长, 剥掉那句之后的原话)``。
+
+    只认「提前 + 时长 + 提醒对象」这一种说法：
+    「提前半小时提醒我」「提前 10 分钟叫我」。认不出返回 ``None``。
+
+    为什么不在标题里留一句话、而是把它剥掉：回执已经会说「14:30 提醒你」，
+    标题里再带一句「提前半小时」就是同一件事说两遍，而**标题是事情**。
+    """
+    from ..cli.parse import parse_delay
+
+    found = _LEAD_RE.search(text or "")
+    if found is None:
+        return None
+    delta = parse_delay(found.group(0))
+    if delta is None:
+        return None
+    rest = (text[: found.start()] + text[found.end():]).strip(" ，,、")
+    return delta, rest
+
+
 def _drop_remind_words(text: str) -> str:
     """摘掉标题里那句「提醒我」（V1.391）。
 
@@ -556,6 +591,13 @@ def capture_task(
 
     today = clock.today()
 
+    # 「提前半小时提醒我」是**提前量**，不是「几点开会」（V1.435）。
+    # 必须在 ``refine_title`` 之前剥：模型的标题就是从这句话改写的，
+    # 剥在后面等于剥给模型看不见 —— 真机标题于是成了「评审提前」。
+    lead = _lead_time(text)
+    if lead is not None:
+        text = lead[1] or text
+
     # 重复句的**时间前缀不进标题**（V1.358）：日期与周期已经在「提醒」
     # 那一格说清楚了，标题里再写一遍就成了「每天八点提醒你喝水」这种念稿子。
     # 必须在 ``refine_title`` 之前剥 —— 模型的标题是从这句话里改写的，
@@ -633,6 +675,14 @@ def capture_task(
             reminder = parsed_time
         else:
             due = parsed_time
+    if lead is not None and reminder is not None:
+        # 「提前半小时提醒我」：提醒落在**会前**，不是会开始的那一刻
+        # （V1.435）。原来 15:00 的会、15:00 才叫他，等于没提前。
+        reminder = reminder - lead[0]
+    elif lead is not None and due is not None:
+        # 这句话的形状是「截止」而不是「提醒」，但一句「提前半小时提醒我」
+        # 就是明说要叫 —— 提前量在，「叫他的时刻」就该落下（截止仍留着）。
+        reminder = due - lead[0]
     if rule is None:
         # 「周五前必须给到他」里的**交期**（V1.403）。此前它只落成排期，
         # 于是「今天该做什么」永远看不到它 —— 到周五才发现还没动，那时

@@ -2078,6 +2078,26 @@ class ChatService:
         # 得到的却是一句反问，这正是「像工具不像秘书」的那种时刻。
         # 记错的代价是**可逆的**（放下就撤），比丢掉一件真事小得多。
         if move == "record":
+            # 模型判成「记一件新事」，可原话是**报某件已经办完**（V1.436）。
+            # 真机：先记「周五前把预算表发财务」，接着说「预算表发出去了」，
+            # 库里于是多出一条「预算表已发出（在等对方回话）」，而原任务
+            # 还挂在清单上、明早九点照响 —— 秘书把已经做完的事又催了一遍，
+            # 而两句话读起来都对。判据用规则层那一份完成族，且**真挑得中**
+            # 才切过去：挑不中就走记事（那是「这句话我确实没对上是哪条」，
+            # 记下来比丢了好）。
+            done = plan_mutation(text, self._clock.today())
+            if (
+                done is not None
+                and done.action == DONE
+                and not done.bulk
+                and pick_target(
+                    done,
+                    context_ids=context_ids,
+                    open_tasks=self._tasks.list_open(),
+                )[0]
+                is not None
+            ):
+                return self.mutate(text, context_ids=context_ids)
             return self._record(text, plan.also)
 
         # 以下是**改已有的一条**。这里才用置信度兜底：改错一条比多问一句贵得多。
@@ -2146,6 +2166,34 @@ class ChatService:
             rule = plan_mutation(text, self._clock.today())
             if rule is not None and rule.action == RESCHEDULE and rule.bulk:
                 return self._move_all(rule, text)
+            if self._names_no_day(text):
+                # **原话一个日子都没点，模型说「今天」也不算**（V1.434）。
+                # 真机「下周三下午三点评审…」→「把评审提前到两点」，模型把
+                # 「提前」读成「挪到今天」，回执于是自相矛盾：「评审原来是
+                # 下周三，改到今天了。下周三 14:00 到点提醒你。」——日子挪了、
+                # 提醒留在原地，两句话各自都对、合起来是假的。
+                #
+                # 判据看**原话**不看模型：``parse_date_expr`` 抽不出日子就是
+                # 没点日子，此时「两点」只能是他原定那天的两点。这与 V1.430
+                # 是同一条纪律的两面（原话点了日子，模型的粗表说了不算；
+                # 原话没点日子，模型的猜测同样不算）。
+                hour_minute = self._clock_in_text(text, task.scheduled_for, task)
+                if hour_minute is None:
+                    return ChatReply(
+                        ChatReplyKind.CLARIFY,
+                        f"「{task.title}」改到哪天？说个日子就行（比如「下周三」）。",
+                        items=(self._detail_item(task),),
+                        suggestions=("改到明天", "改到下周一"),
+                    )
+                after = move_only_the_clock(
+                    self._tasks, task, hour_minute, self._clock.today()
+                )
+                return ChatReply(
+                    ChatReplyKind.RECORDED,
+                    _reschedule_line(task, after, self._clock.today()),
+                    items=(self._detail_item(after),),
+                    task_id=after.id,
+                )
             if plan.when is None:
                 # 只说了钟点也算说了时间（V1.391）：「把设计那个改到十点半」
                 # 指的是这条本来就排着的那天改成 10:30。此前一律回「改到
@@ -6980,6 +7028,20 @@ class ChatService:
             # 前办完**，回执照念「04:00」—— 看着像秘书把下午的会挪到了凌晨。
             hour += 12
         return (hour, minute)
+
+    def _names_no_day(self, text: str) -> bool:
+        """这句话里**一个日子都没点**吗（V1.434）。
+
+        改期时用它把「只挪钟点」与「连着日子一起挪」分开：原话没有日子，
+        「到两点」只能是他原定那天的两点；原话点了日子，才允许动那一天。
+
+        判据直接问 :func:`~freeagent.cli.parse.parse_date_expr`，**不另维护
+        一份词表** —— 两处各有一份，迟早一处认、一处不认，而这种分叉不报错
+        （表现是「同一句话在两个入口改到不同天」）。
+        """
+        from ..cli.parse import parse_date_expr
+
+        return parse_date_expr(text, self._clock.today()) is None
 
     def mutate(self, text: str, *, context_ids: Sequence[str] = ()) -> ChatReply:
         """「把它标完成」这类话：**直接做**，不再答「我还不会」（V1.339）。
