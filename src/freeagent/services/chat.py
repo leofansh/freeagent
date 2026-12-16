@@ -465,6 +465,27 @@ _WAIT_REFRAME_RE = re.compile(
     r"把|改成|改到|标成|标记|设为|设成|放下|放着|搁下|挂起|暂停|先放"
 )
 
+#: 「合同那事现在什么情况」「报价单到哪一步了」（V1.458）。问的是**那一格**，
+#: 不是要记一件新事 —— 此前一句落库、一句答「没找到…现在也没排进来的事务」。
+_CASE_ASK_RE = re.compile(
+    r"什么情况|什么进展|怎么个情况|怎么样了|怎么样|到什么程度|到哪一步|"
+    r"进展(?:如何|怎么样|呢)|如何了"
+)
+
+#: 从问句里切掉「问」的那半截，剩下的就是主语。
+_CASE_SUBJECT_RE = re.compile(
+    r"(?:现在|目前|最近)?(?:什么情况|什么进展|怎么个情况|怎么样了|怎么样|"
+    r"到什么程度|到哪一步(?:了)?|进展(?:如何|怎么样|呢)|如何了)"
+)
+
+#: 主语是**时间范围**时不是「那件事怎么样了」（「这周怎么样了」是周回顾）。
+_CASE_STOP_SUBJECTS = frozenset(
+    {"这周", "本周", "上周", "下周", "今天", "明天", "这个月", "本月", "最近", "这"}
+)
+
+#: 主语是**纯指代**时不接：该问「你说的是哪一条」，而不是断言「没有对得上的」。
+_CASE_POINTER_RE = re.compile(r"^(?:那个|这个|那|这|它|他们|对方)")
+
 #: 「这周还剩什么事没做完」（V1.457）。真机把它答成「本周没有已结束的事务」
 #: —— 「剩」与「做了」是两个相反的格子，答反了不报错。
 _REMAIN_RE = re.compile(
@@ -825,6 +846,11 @@ def _span_words(start: date, end: date, today: date) -> str:
     # 月日那一头要留空格：「到 1 月 31 日」，挤成「到1 月」像手滑。
     gap = " " if tail[:1].isdigit() else ""
     return f"{head}到{gap}{tail}"
+
+
+_CASE_TALK_TYPES = frozenset(
+    {RecordType.NOTE, RecordType.STATUS_CHANGE, RecordType.SCHEDULE_CHANGE}
+)
 
 
 def _timeline_phrase(record: Any) -> str:
@@ -2826,6 +2852,11 @@ class ChatService:
         remain = self._answer_remaining(stripped)
         if remain is not None:
             return remain
+        # 「合同那事现在什么情况」（V1.458）：问的是那一格 —— 此前一句落库、
+        # 一句答「没找到…现在也没排进来的事务」。
+        case_ask = self._answer_case_ask(stripped)
+        if case_ask is not None:
+            return case_ask
         chase_list = self._answer_chase_list(stripped)
         if chase_list is not None:
             return chase_list
@@ -6805,6 +6836,78 @@ class ChatService:
         if "今天" in text:
             return today, today, "今天"
         return today, today + timedelta(days=6), "未来七天"
+
+    def _answer_case_ask(self, text: str) -> ChatReply | None:
+        """「合同那事现在什么情况」「报价单到哪一步了」（V1.458）。
+
+        真机里这两句一句被**记成待办**、一句答「没找到你说的是哪一条。现在
+        也没排进来的事务」—— 后一句还自相矛盾：库里明明两条都在。秘书被问
+        「那事怎么样了」，答的应该是**那一格**：状态、日子、最近一条进展。
+        """
+        if _CASE_ASK_RE.search(text) is None:
+            return None
+        # 「…的进展怎么样」「我最近状态怎么样」走既有那条（它印草稿与完成
+        # 标准，形状更全），这里只接**它答不上来的**几种说法：那事/这事 +
+        # 什么情况 / 怎么样了 / 到哪一步。
+        if "进展" in text or "状态" in text:
+            return None
+        subject = _CASE_SUBJECT_RE.sub("", text)
+        subject = re.sub(r"[。.!！…？?]+$", "", subject.strip())
+        words = re.sub(
+            r"(?:那事|那件事|这事|这件事|这个事|那件|这件|目前|现在|最近|已经|的)+",
+            " ",
+            subject,
+        ).strip()
+        # 「合同谈得怎么样了」：主语后面常挂一个「谈得/聊得/办得」，
+        # 它是问句的壳，不是那件事的名字 —— 留着就认不出是哪一条。
+        words = re.sub(r"(?:谈|聊|说|办|做|弄|推|走)得$", "", words).strip()
+        # 两类主语**不接**：①时间是范围词（「这周怎么样」是周回顾）；②纯指代
+        # （「那个项目进展怎么样」）—— 后者该问「你说的是哪一条」，而不是
+        # 断言「我这儿没有对得上的事」：他指的可能是三条里的任意一条。
+        if not words or words in _CASE_STOP_SUBJECTS:
+            return None
+        if _CASE_POINTER_RE.match(words) is not None:
+            return None
+        task = self._resolve_task(words)
+        if task is None:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"我这儿没有跟「{words}」对得上的事 —— 要是另一件没记下来的，"
+                "说一句我就记上。",
+                suggestions=("今天该做什么", "这周我得盯哪几件事"),
+            )
+        bits: list[str] = [task.state.label]
+        today = self._clock.today()
+        if task.scheduled_for is not None:
+            bits.append(f"排在{speak_day(task.scheduled_for, today)}")
+        if task.waiting_on is not None:
+            bits.append(f"在等{task.waiting_on.who_or_what}")
+        if task.due_time is not None:
+            bits.append(f"{task.due_time:%m-%d %H:%M} 截止")
+        latest = ""
+        try:
+            records = self._tasks.records_of(task.id)
+        except Exception as exc:  # noqa: BLE001 —— 读不动就说读不动
+            log.warning("【情况】记录读不出来（%s）：%s", task.id, exc, exc_info=True)
+            records = []
+        if records:
+            # 只用**能念成人话**的那几条（`_timeline_phrase`）：建单那条
+            # 记录的内容是入库键（「[动作] （意图待澄清）」），念出来等于
+            # 把库里的机器话贴到脸上。
+            for record in reversed(records):
+                if record.type not in _CASE_TALK_TYPES:
+                    continue
+                said = _timeline_phrase(record)
+                if said:
+                    when = speak_day(record.ts.date(), today)
+                    latest = f"\n最近一条（{when}）：{said}"
+                    break
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"「{task.title}」—— {'，'.join(bits)}。" + latest,
+            items=(self._detail_item(task),),
+            suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
 
     def _answer_stuck(self, text: str) -> ChatReply | None:
         """「有哪些事拖太久了」—— 数「记下来几天了」（V1.452）。
