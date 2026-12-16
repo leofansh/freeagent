@@ -452,6 +452,25 @@ _ALL_WORDS = (
 #: 但没回答问题。
 _MENTION_RE = re.compile(r"^(.{2,10}?)(那边|的事|这个事|那件事)")
 
+#: 「我下周哪天不在」「下周什么时候出差」（V1.456）。问的是**日子**，答案
+#: 在 `away_days` 里 —— 此前落进澄清卡，等于把库里那一格当成不存在。
+_AWAY_ASK_RE = re.compile(
+    r"(?:哪天|哪几天|什么时候|哪天要)(?:我)?(?:不在|出差|在外面|在外地)"
+    r"|(?:我)?(?:下周|这周|本周).{0,4}(?:哪天|哪几天)(?:我)?不在"
+)
+
+#: 「出差这几天有什么事要我跟进」（V1.456）：窗口是**出差那几天**，
+#: 不是「未来七天」—— 他问的是那趟差。
+_TRIP_ASK_RE = re.compile(
+    r"(?:出差|在外地?|在外面).{0,6}(?:这|那)几天.{0,8}(?:有|要|跟进|安排|盯)"
+)
+
+#: 「帮我把下周的行程列一下」（V1.456）。要的是**看**，不是记一条待办。
+_ITINERARY_RE = re.compile(
+    r"(?:行程|日程).{0,8}(?:列|理|排|看|说|过|啥|什么|怎么安排)"
+    r"|(?:列|理|看|说|排).{0,4}(?:行程|日程)"
+)
+
 #: 「这件事什么时候到期」「几号截止」（V1.454）。同 V1.451 一类：问的是
 #: 库里那一格的日期，模型看不见，只能反问「你要记什么」。
 _DUE_WHEN_RE = re.compile(
@@ -2764,6 +2783,17 @@ class ChatService:
         due_when = self._answer_due_when(stripped, context_ids)
         if due_when is not None:
             return due_when
+        # 「我下周哪天不在」「帮我把下周的行程列一下」（V1.456）：两句问的
+        # 都是库里已有的日子，此前一句落澄清、一句被记成待办。
+        away_when = self._answer_away_when(stripped)
+        if away_when is not None:
+            return away_when
+        itinerary = self._answer_itinerary(stripped)
+        if itinerary is not None:
+            return itinerary
+        trip = self._answer_trip(stripped)
+        if trip is not None:
+            return trip
         chase_list = self._answer_chase_list(stripped)
         if chase_list is not None:
             return chase_list
@@ -6523,6 +6553,155 @@ class ChatService:
             items=(self._detail_item(target),),
             suggestions=("今天该做什么", "还有几件没做完"),
         )
+
+    def _answer_away_when(self, text: str) -> ChatReply | None:
+        """「我下周哪天不在」「下周什么时候出差」—— 读 ``away_days``，不猜（V1.456）。
+
+        真机里这句落进澄清卡（问「你是想记一件事，还是想看点什么」）：
+        答案就在那张表里，而话题里没有任何一条能被「反向追问」捞出来。
+        窗口默认**未来七天**并写进回执（猜了哪段窗口必须说出来）。
+        """
+        if _AWAY_ASK_RE.search(text) is None:
+            return None
+        today = self._clock.today()
+        start, end, label = self._day_window(text)
+        aways = [a for a in self._away_between(start, end) if a.day <= end]
+        if not aways:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{label}（{_span_words(start, end, today)}）没有哪天不在，照常排事。",
+                suggestions=("这周我得盯哪几件事", "有哪些事拖太久了"),
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{label}你不在的是：{self._away_phrase(aways, today)}"
+            f"（{len(aways)} 天）。那几天我不给你排事。",
+            suggestions=("这周我得盯哪几件事", "今天该做什么"),
+        )
+
+    def _answer_itinerary(self, text: str) -> ChatReply | None:
+        """「帮我把下周的行程列一下」—— 列出来，不是记一条待办（V1.456）。
+
+        真机里它被记成一条叫「把下周的行程列一下」的待办，回执还写着
+        「今天不用惦记它」—— 他要的是**看**，落库等于把问题变成负担。
+        """
+        if _ITINERARY_RE.search(text) is None:
+            return None
+        today = self._clock.today()
+        start, end, label = self._day_window(text)
+        try:
+            scheduled = [
+                t
+                for t in self._repo.list_open()
+                if t.scheduled_for is not None and start <= t.scheduled_for <= end
+            ]
+        except Exception as exc:  # noqa: BLE001 —— 读不动就说读不动
+            log.warning("【行程】排期读不出来：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"{label}的行程我没读出来：{type(exc).__name__}。",
+            )
+        scheduled.sort(key=lambda t: (t.scheduled_for, t.due_time or datetime.max))
+        aways = [a for a in self._away_between(start, end) if a.day <= end]
+        lines: list[str] = []
+        if aways:
+            # 连着三天出差要念成一段（`_away_phrase`），不能一天一行 ——
+            # 一天一行听上去像三趟差（与 V1.424 同一条）。
+            lines.append(f"· {self._away_phrase(aways, today)}，不排事")
+        for task in scheduled:
+            when = f"{task.due_time:%H:%M} " if task.due_time is not None else ""
+            lines.append(f"· {task.scheduled_for:%m-%d}　{when}{task.title}")
+        span_words = _span_words(start, end, today)
+        head = span_words if label in span_words else f"{label}（{span_words}）"
+        if not lines:
+            body = f"{head}是空的 —— 还没排事，也没记出差。"
+        elif len(lines) == 1:
+            body = f"{head}只有一件：\n{lines[0]}"
+        else:
+            body = f"{head}一共 {len(lines)} 件：\n" + "\n".join(lines)
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            body,
+            suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
+
+    def _answer_trip(self, text: str) -> ChatReply | None:
+        """「出差这几天有什么事要我跟进」—— 窗口**按出差那几天算**（V1.456）。
+
+        真机落进澄清卡。它其实是一个很自然的秘书问法：「我出差那几天，
+        有什么得盯着」。窗口取库里记着的**最近一段不在**，说清楚是哪几天。
+        """
+        if _TRIP_ASK_RE.search(text) is None:
+            return None
+        today = self._clock.today()
+        aways = [a for a in self._away_between(today, today + timedelta(days=60))]
+        if not aways:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "我这儿没记着你要出差 —— 哪天不在跟我说一句，我好替你挡排期。",
+                suggestions=("这周我得盯哪几件事", "今天该做什么"),
+            )
+        start, end = aways[0].day, aways[0].day
+        for item in aways[1:]:
+            if item.day == end + timedelta(days=1) and item.note == aways[0].note:
+                end = item.day
+                continue
+            break
+        span_words = _span_words(start, end, today)
+        try:
+            due = [
+                t
+                for t in self._repo.list_open()
+                if t.scheduled_for is not None and start <= t.scheduled_for <= end
+            ]
+        except Exception as exc:  # noqa: BLE001 —— 读不动就说读不动
+            log.warning("【出差】那几天的排期读不出来：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"{span_words}的排期我没读出来：{type(exc).__name__}。",
+            )
+        due.sort(key=lambda t: (t.scheduled_for, t.due_time or datetime.max))
+        if not due:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{span_words}你在「{aways[0].note}」，那几天一件都没排 —— 干净。",
+                suggestions=("这周我得盯哪几件事", "今天该做什么"),
+            )
+        lines = [
+            f"· {t.scheduled_for:%m-%d}　"
+            + (f"{t.due_time:%H:%M} " if t.due_time is not None else "")
+            + t.title
+            for t in due[:6]
+        ]
+        more = f"\n另有 {len(due) - 6} 件。" if len(due) > 6 else ""
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{span_words}你在「{aways[0].note}」，那几天排着 {len(due)} 件：\n"
+            + "\n".join(lines)
+            + more,
+            items=tuple(self._detail_item(t) for t in due[:6]),
+            suggestions=("这周我得盯哪几件事", "有哪些事拖太久了"),
+        )
+
+    def _day_window(self, text: str):
+        """这句话问的是哪一段日子（V1.456）。默认**未来七天**并带上标签。"""
+        today = self._clock.today()
+        if re.search(r"下个月|下月", text):
+            first = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+            nxt = (first + timedelta(days=32)).replace(day=1)
+            return first, nxt - timedelta(days=1), "下个月"
+        if re.search(r"下周|下个星期|下礼拜", text):
+            monday = today + timedelta(days=7 - today.weekday())
+            return monday, monday + timedelta(days=6), "下周"
+        if re.search(r"这周|本周|这个星期|这礼拜", text):
+            monday = today - timedelta(days=today.weekday())
+            return monday, monday + timedelta(days=6), "这周"
+        if "明天" in text:
+            tomorrow = today + timedelta(days=1)
+            return tomorrow, tomorrow, "明天"
+        if "今天" in text:
+            return today, today, "今天"
+        return today, today + timedelta(days=6), "未来七天"
 
     def _answer_stuck(self, text: str) -> ChatReply | None:
         """「有哪些事拖太久了」—— 数「记下来几天了」（V1.452）。
