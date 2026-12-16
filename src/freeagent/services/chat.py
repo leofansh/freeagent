@@ -452,6 +452,21 @@ _ALL_WORDS = (
 #: 但没回答问题。
 _MENTION_RE = re.compile(r"^(.{2,10}?)(那边|的事|这个事|那件事)")
 
+#: 「王总那边催得紧，先办他那件」（V1.450）。
+#:
+#: 这句里没有「记」，却也不是新的一件事 —— 它在说「那件该往前提」。此前
+#: 它落到「放到哪条脉络？」，等于问一个刚交代过正事的人「这是什么事」。
+#: 判据要**同时**有「催/急/紧」的口气和「先办他那件」的指向，缺一条就
+#: 交回别的路由：单有「催得紧」可能只是抱怨，单有「先办」可能是在记事。
+_CHASE_RE = re.compile(
+    r"(?:催得紧|催得急|催着|着急|急得很|要得急).{0,6}?"
+    r"(?:先|优先)(?:办|做|弄|处理|推)(?:他|她|对方|那边)?(?:那|这)件"
+)
+
+#: 从「王总那边催得紧」里取人（V1.450）。**带「那边」才算点名** ——
+#: 裸「催得紧」后面紧跟的字常常是口气词，取出来是空名或错名。
+_CHASE_WHO_RE = re.compile(r"([\u4e00-\u9fff]{2,4}?)那边")
+
 #: 「明天上午有空吗」这类问空档的说法（V1.373）。判的是「哪天 + 空不空」，
 #: 而不是「有什么」—— 后者的答案是清单，前者的答案是「有没有」。
 _FREE_MARKS = ("有空", "有安排", "有没有安排", "忙不忙", "排满", "有没有事", "闲着", "得空")
@@ -2656,6 +2671,13 @@ class ChatService:
                 )
                 if guess is None:
                     return self._record(stripped, kind=TaskKind.WAIT)
+        # 「王总那边催得紧，先办他那件」（V1.450）：这句在说「那一件往前提」，
+        # 不是新记一件 —— 此前落到「放到哪条脉络？」。**排在按人问之前**：
+        # 那一闸认「X 那边…」就答清单，答得不错但漏掉了「先办」这一半。
+        # 本闸只接「催得紧 + 先办他那件」这种双条件句，其余照旧走清单。
+        chase = self._answer_chase_his(stripped)
+        if chase is not None:
+            return chase
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -6147,6 +6169,54 @@ class ChatService:
             ChatReplyKind.ANSWER,
             f"跟「{who}」有关的原话，最近有这几句：\n" + "\n".join(lines),
             suggestions=("今天该做什么", f"{who}那边有什么要跟的"),
+        )
+
+    def _answer_chase_his(self, text: str) -> ChatReply | None:
+        """「王总那边催得紧，先办他那件」—— 要的是**把那一件提上来**（V1.450）。
+
+        此前这句落到「放到哪条脉络？」：一个刚交代过正事的人，被问「这是
+        什么事」。它的答案不在模型手里 —— 王总名下挂着哪几件只有库知道。
+
+        答两件事：**那一件是什么、什么时候**；以及一条可执行的话（挪到今天
+        或先催一回）。**不做静默改库**：老板没说要改期，替他把日子挪了，
+        明天那一屏就会少一条他不知道去哪了的活。
+        """
+        if _CHASE_RE.search(text) is None:
+            return None
+        found = _CHASE_WHO_RE.search(text)
+        if found is None:
+            return None
+        who = found.group(1).strip()
+        if not who or who in _NOT_A_PERSON:
+            return None
+        mine = [
+            t
+            for t in self._repo.list_open()
+            if _shares_enough(who, t.title)
+            or (t.waiting_on is not None and who in t.waiting_on.who_or_what)
+        ]
+        if not mine:
+            return None
+        from .receipt import speak_day
+
+        today = self._clock.today()
+        rows = []
+        for task in mine[:3]:
+            when = ""
+            if task.scheduled_for is not None:
+                when = f"{speak_day(task.scheduled_for, today)}，"
+            elif task.due_time is not None:
+                when = f"{speak_day(task.due_time.date(), today)} {task.due_time:%H:%M} 到期，"
+            rows.append(f"· {task.title}（{when}{task.state.label}）")
+        if len(rows) == 1:
+            ask = f"要挪到今天、还是先催{who}一回？一句话就行。"
+        else:
+            ask = f"说先动哪一件，我替你挪到今天；要催{who}也直接说一声。"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{who}那边挂着 {len(mine)} 件：\n" + "\n".join(rows) + f"\n{ask}",
+            items=tuple(self._detail_item(t) for t in mine[:3]),
+            suggestions=(f"催一下{who}", "今天该做什么"),
         )
 
     def _answer_first(self) -> ChatReply | None:
