@@ -1199,6 +1199,16 @@ _DO_IT_VERBS = (
 )
 
 
+#: 「把报价单和时间捋一遍」（V1.462）：没有「帮我」四个字的请求框，却也是在
+#: 让我**动手整理** —— 此前被安安静静记成一条待办，回执还写「今天不用惦记
+#: 它」。判据要窄：动词必须是「捋/理/对/过/盘/排 + 一遍/一下」，且对象里
+#: 有「和/、/跟」（两样东西才叫「捋一遍」）——「把周报理一下」仍照旧记事，
+#: 那句话更像「记一条：整理周报」。
+_TIDY_RE = re.compile(
+    r"把(?P<obj>[^，,。；;！!？?]{2,24}?)(?:都|一起|挨个)?"
+    r"(?:捋|理|对|过|盘|排)(?:一|1)?(?:遍|下)"
+)
+
 _VAGUE_NOUN_RE = re.compile(r"(?:刚才说的|刚才那个|那个|这个)([\u4e00-\u9fff]{1,5})")
 
 
@@ -2892,6 +2902,10 @@ class ChatService:
         do_it = self._answer_do_it(stripped)
         if do_it is not None:
             return do_it
+        # 「把报价单和时间捋一遍」（V1.462）：没有「帮我」也在让我动手理。
+        tidy = self._answer_tidy(stripped)
+        if tidy is not None:
+            return tidy
         # 「你帮我盯着点」（V1.396 真机）：模型会答「好，我盯着……有变动我提醒
         # 您」—— 那是**承诺一件本仓不会做的事**（没有后台巡检、没有变更订阅）。
         # 秘书的信用就毁在这种顺口的承诺上，而且用户不会回来核对，他会等。
@@ -7890,6 +7904,29 @@ class ChatService:
                 suggestions=("今天该做什么", "下周有什么安排"),
             ),
             "free",
+        )
+
+    def _answer_tidy(self, text: str) -> ChatReply | None:
+        """「把报价单和时间捋一遍」—— 让我**动手理**，这我做不了（V1.462）。
+
+        真机把这句记成了一条待办，回执是「已记下：把报价单和时间捋一遍 ——
+        工作，还没排日子，今天不用惦记它」。挂在他名下的是一句**对我说的话**，
+        而他以为我已经去理了 —— 与 V1.455「帮我把行程理一下」同一类。
+        """
+        match = _TIDY_RE.search(text)
+        if match is None:
+            return None
+        obj = (match.group("obj") or "").strip()
+        if not any(sep in obj for sep in ("和", "、", "跟", "与")):
+            return None
+        if any(w in text for w in ("记", "提醒", "到时候")):
+            return None
+        return ChatReply(
+            ChatReplyKind.CANNOT,
+            f"「把{obj}捋一遍」这件事我做不了 —— 我不会替你核数、对单子、"
+            "整理材料；我只能记事、到点提醒你。\n"
+            "要的话我记一条，到时候喊你一次。",
+            suggestions=("记一件事", "今天该做什么"),
         )
 
     def _answer_do_it(self, text: str) -> ChatReply | None:
