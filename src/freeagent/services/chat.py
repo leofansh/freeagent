@@ -402,6 +402,16 @@ _LET_GO_RE = re.compile(
     r"(?:就)?(?:不用|不必|不需要|不再|不|别)(?:再)?(?:等|跟)(?:着)?"
     r"[\u4e00-\u9fff]{0,6}?(?:了|吧|啦|哦)$"
 )
+#: 「把今天的会都往后推半小时」—— 一天里的一批一起挪（V1.445）。
+#:
+#: 「都 / 全部 / 全都」必须紧挨着推后动词（「都是我在做」不是改动），而且
+#: 还得配一个能解析的时长 —— 三样缺一既不动手（「都推到下周」没量，归改期
+#: 那条路）。
+_BULK_SHIFT_RE = re.compile(
+    r"(?:都|全部|全都|统统)[^。！？，,]{0,8}?"
+    r"(?:往后推|往后挪|往后顺延|推后|推迟|延后|往后|推(?![进给卸开翻销动]))"
+    r"|(?:往后推|往后挪|往后顺延|推后|推迟|延后)(?:一下)?[^。！？，,]{0,3}(?:都|全部)"
+)
 #: 剥掉日子与「前/截止」这类壳之后，一句话还剩几个实在的字（V1.439）。
 #: 用来分开「他周五前给」（复述回音，只有一个动词）与「他周五前把合同
 #: 寄过来」（一件新的事，得记）。
@@ -2871,6 +2881,13 @@ class ChatService:
         if is_fired_question(stripped):
             return self._answer_fired(stripped)
 
+        # 「把今天的会都往后推半小时」（V1.445）：不涉及「哪一件」，说的是
+        # 这一天排着的一批。**必须排在改动闸之前** —— plan_mutation 对这句话
+        # 返回 None（它没有强指代），于是它会一路滑到「这句我拿不准要改哪一件」
+        # 或者更糟：被当成在看「今天」那一屏，回一句「今天没有排进来的事务」。
+        shifted = self._shift_day(stripped)
+        if shifted is not None:
+            return shifted
         # 改已有的一条（V1.339）：**规则先于模型，也先于暂缓表态闸**。
         #
         # 这里认的是封闭集（完成 / 放下 / 改期），而模型对这类句子常常返回
@@ -7551,6 +7568,111 @@ class ChatService:
 
         return parse_date_expr(text, self._clock.today()) is None
 
+    def _shift_day(self, text: str) -> ChatReply | None:
+        """「把今天的会都往后推半小时」—— 一天里的一批，一起挪（V1.445）。
+
+        真机：这句此前得到「这句我拿不准要改哪一件 —— 直接说一句「把它标完成」
+        …」。而它其实不涉及「哪一件」：**说的是这一批**。秘书听到这种话不会
+        反问，他会把今天排着的那几件一个一个往后挪，然后报给你挪了几件。
+
+        三条刻意的判据：
+        ① 只认「都 / 全部 / 全都」**加上**推后动词，**再**加上可解析的时长 ——
+           三样缺一既不动手（「都推到下周」那种没量的，交给改期那条路）；
+        ② 只挪**有钟点**的（``reminder_time`` 或非 23:59 的 ``due_time``）：
+           只排了日子、没有钟点的事，往后推半小时在库里的结果是「一动没动」，
+           回执却会说挪了 —— 这种一件件报出来，比默默漏掉强；
+        ③ 带周期规则的不动（它自己算下一次）。
+
+        名词过滤只做一层：句子里出现「会」就只挑标题带「会 / 碰头 / 谈 / 汇报」
+        的，否则挑这一天排着的全部 —— 别把「张总的事」也一起推走。
+        """
+        raw = (text or "").strip()
+        if not raw or _BULK_SHIFT_RE.search(raw) is None:
+            return None
+        from ..cli.parse import parse_delay
+        from ..services.mutate import _QUESTION_WORDS
+
+        if any(word in raw for word in _QUESTION_WORDS):
+            return None
+        delta = parse_delay(raw)
+        if delta is None:
+            return None
+        today = self._clock.today()
+        day = today
+        for word, offset in (("后天", 2), ("明天", 1), ("今天", 0), ("今日", 0)):
+            if word in raw:
+                day = today + timedelta(days=offset)
+                break
+        # 这一天排着的：**日子那一格可以是空的**（真机里「下午三点和张总开个会」
+# 落成 `scheduled_for=None` + `due_time=今天 15:00`），只看 `scheduled_for`
+# 会得到「今天没有排着要挪的事」，而屏上明明摆着两件今天到点的。
+        day_tasks = [
+            t
+            for t in self._tasks.list_open()
+            if t.scheduled_for == day
+            or (t.due_time is not None and t.due_time.date() == day)
+            or (t.reminder_time is not None and t.reminder_time.date() == day)
+        ]
+        if "会" in raw:
+            day_tasks = [
+                t for t in day_tasks
+                if any(word in t.title for word in ("会", "碰头", "谈", "汇报"))
+            ]
+        if not day_tasks:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{'今天' if day == today else f'{day.month} 月 {day.day} 日'}"
+                "没有排着要挪的事。要不要我先替你排几件？",
+                suggestions=("今天该做什么",),
+            )
+        moved: list[tuple[str, str, str]] = []
+        skipped: list[str] = []
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        with lock:
+            for task in day_tasks:
+                if task.reminder_rule is not None:
+                    skipped.append(task.title)
+                    continue
+                if task.reminder_time is not None:
+                    before = task.reminder_time
+                    self._tasks.set_reminder_time(task.id, before + delta)
+                    moved.append((task.title, f"{before:%H:%M}", f"{before + delta:%H:%M}"))
+                    continue
+                due = task.due_time
+                if due is not None and not (due.hour == 23 and due.minute == 59):
+                    self._tasks.set_due_time(task.id, due + delta)
+                    moved.append((task.title, f"{due:%H:%M}", f"{due + delta:%H:%M}"))
+                    continue
+                skipped.append(task.title)
+        if not moved:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"那一天排着的 {len(skipped)} 件都没有具体钟点（"
+                + "、".join(f"「{t}」" for t in skipped[:3])
+                + "），往后推时间也没处落。要挪日子就说「把这几件都挪到明天」。",
+                suggestions=("今天该做什么",),
+            )
+        head = (
+            f"{'今天' if day == today else f'{day.month} 月 {day.day} 日'}"
+            f" {len(moved)} 件都往后挪了："
+        )
+        body = "；".join(f"「{title}」{before} → {after}" for title, before, after in moved)
+        tail = (
+            f"另有 {len(skipped)} 件没有具体钟点，没动。"
+            if skipped
+            else ""
+        )
+        return self._tag(
+            ChatReply(
+                ChatReplyKind.ANSWER,
+                head + body + "。" + tail,
+                items=tuple(
+                    self._detail_item(self._tasks.get(t.id)) for t in day_tasks[:3]
+                ),
+            ),
+            "moved",
+        )
+
     def mutate(self, text: str, *, context_ids: Sequence[str] = ()) -> ChatReply:
         """「把它标完成」这类话：**直接做**，不再答「我还不会」（V1.339）。
 
@@ -7560,6 +7682,11 @@ class ChatService:
         """
         plan = plan_mutation(text, self._clock.today())
         if plan is None:
+            # 「把今天的会都往后推半小时」不属于「哪一件」（V1.445）：它说的是
+            # 这一天排着的一批。放在 plan 之前 —— 这句话根本不该产出计划。
+            shifted = self._shift_day(text)
+            if shifted is not None:
+                return shifted
             # 认不出是哪种改动：如实说，且**别教命令**（推送通道没有命令行）。
             return self._cannot_mutate(text)
         if plan.action == DONE and plan.bulk:
