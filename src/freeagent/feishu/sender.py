@@ -149,12 +149,14 @@ def urllib_transport(
         # 仍然**绝不带 token**：token 只在请求头里，不在响应体里。
         try:
             raw_error = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001 - 读不到错误体也要报 HTTP 码
+        except Exception as read_exc:  # noqa: BLE001 - 读不到错误体也要报 HTTP 码
+            log.warning("【urllib_transport】读错误体失败（%s）：%s", type(read_exc).__name__, read_exc)
             raw_error = ""
         detail = ""
         try:
             parsed = json.loads(raw_error)
-        except ValueError:
+        except ValueError as parse_exc:
+            log.warning("【urllib_transport】错误体不是 JSON（%s）：%s", type(parse_exc).__name__, parse_exc)
             parsed = None
         if isinstance(parsed, dict) and parsed.get("code") is not None:
             detail = f" code={parsed.get('code')} msg={parsed.get('msg')}"
@@ -184,12 +186,14 @@ def _urllib_download(
         # param，端点用错了）扔进了响应体，排查只能靠盲试别的端点。
         try:
             raw_error = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001 - 读不到错误体也要报 HTTP 码
+        except Exception as read_exc:  # noqa: BLE001 - 读不到错误体也要报 HTTP 码
+            log.warning("【_urllib_download】读错误体失败（%s）：%s", type(read_exc).__name__, read_exc)
             raw_error = ""
         detail = ""
         try:
             parsed = json.loads(raw_error)
-        except ValueError:
+        except ValueError as parse_exc:
+            log.warning("【_urllib_download】错误体不是 JSON（%s）：%s", type(parse_exc).__name__, parse_exc)
             parsed = None
         if isinstance(parsed, dict) and parsed.get("code") is not None:
             detail = f" code={parsed.get('code')} msg={parsed.get('msg')}"
@@ -2399,7 +2403,8 @@ def _decode_twice(raw: object) -> dict[str, Any]:
             break
         try:
             value = json.loads(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            log.warning("【_decode_twice】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             break
     return value if isinstance(value, dict) else {}
 

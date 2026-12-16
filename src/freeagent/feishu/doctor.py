@@ -31,6 +31,9 @@ from .config import (
     load_config,
     state_home,
 )
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "Check",
@@ -81,9 +84,11 @@ def check_sdk() -> Check:
 
         try:
             text = f"已安装（{version('lark-oapi')}）"
-        except PackageNotFoundError:
+        except PackageNotFoundError as exc:
+            log.warning("【check_sdk】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             text = "已安装（版本查不到）"
-    except Exception:
+    except Exception as exc:
+        log.warning("【check_sdk】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         text = "已安装（版本查不到）"
     return Check("飞书 SDK", True, text)
 
@@ -282,6 +287,7 @@ def run_checks(db_path=None, env=None, live: bool = False, home=None) -> list[Ch
         cfg.check_ready()
     except ConfigError as exc:
         # 逐项照实列，而不是只丢一句「配置有问题」
+        log.warning("【run_checks】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         checks += check_config(cfg)
         checks.append(Check("配置整体", False, str(exc), fatal=True))
     else:

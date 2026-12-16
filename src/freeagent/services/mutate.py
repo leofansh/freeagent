@@ -37,10 +37,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
 from typing import Any, Sequence
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "DONE",
@@ -415,6 +418,12 @@ def pick_target(
             task = by_id.get(task_id)
             if task is not None:
                 return task, ()
+        # 上一屏是空的（换通道、刚重启、句子本身没带屏），而**手里只有一条
+        # 未结束**（V1.393）：这一条就是「那件事」，不必再问一句「是哪一件」
+        # —— 用户没有第二件可指，反问只是把确定的事变成一次往返。
+        # 反过来，两条以上时这一问是必要的（猜错就是把别人的事改了）。
+        if len(open_tasks) == 1:
+            return open_tasks[0], ()
         return None, tuple(hits) if hits else tuple(open_tasks)
     if not words:
         # 既没指代也没说是什么（光一句「完成了」）：**不猜**。用户可能是在
@@ -564,6 +573,7 @@ def _rule_of(task: Any) -> Any:
     try:
         return parse_rule(task.reminder_rule)
     except RecurrenceError:
+        log.warning("库里这条的周期规则读不出来（task=%s）", task.id)
         return None
 
 
@@ -585,6 +595,7 @@ def _advance_a_recurring(tasks: Any, task: Any, rule: Any) -> Any:
     try:
         nxt = rule.next_after(moment)
     except RecurrenceError:
+        log.warning("库里这条的周期规则读不出来（task=%s）", task.id)
         return tasks.complete(task.id)
     # 先记账再推进（V1.364）。顺序有意：留痕是**这一次**的证据，
     # 它必须在指针挪走之前写下原定时刻，否则下一条记录只能写「刚刚」。
@@ -596,7 +607,9 @@ def _advance_a_recurring(tasks: Any, task: Any, rule: Any) -> Any:
         try:
             note(task.id, moment)
         except Exception:      # noqa: BLE001 —— 见上
-            pass
+            # 「不阻断」不等于「不留痕」（V1.394）：账本少一行要查得出来，
+            # 否则「这周做了几次」少算一次而没人知道为什么。
+            log.warning("这一轮做完的痕迹没记上（task=%s）", task.id, exc_info=True)
     saved = tasks.set_reminder_time(task.id, nxt)
     if saved.scheduled_for != nxt.date():
         saved = tasks.schedule(task.id, nxt.date())

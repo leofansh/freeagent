@@ -44,6 +44,9 @@ from ..storage.repos import (
 )
 from .clock import Clock
 from .today import TodayService
+import logging
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .memory import MemoryService
@@ -71,7 +74,8 @@ def _local_day(value: str | datetime | None) -> date | None:
         return None
     try:
         return datetime.fromisoformat(value).date()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        log.warning("【_local_day】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
 
 

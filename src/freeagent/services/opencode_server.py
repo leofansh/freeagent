@@ -319,12 +319,14 @@ def _prune_child_logs(log_dir: pathlib.Path, *, keep: int = 20) -> None:
         # ResourceWarning（ScandirIterator），pytest 把 unraisable 当错误。
         files = sorted(list(log_dir.glob("oc-*.log")),
                        key=lambda p: p.stat().st_mtime)
-    except OSError:
+    except OSError as exc:
+        log.warning("【_prune_child_logs】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return
     for old in files[:-keep]:
         try:
             old.unlink()
-        except OSError:
+        except OSError as exc:
+            log.warning("【_prune_child_logs】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
 
@@ -392,7 +394,8 @@ def _model_credential_env_names() -> frozenset[str]:
     }
     try:
         from .llm.providers import all_key_env_vars
-    except Exception:                               # noqa: BLE001 - 缺了也能跑
+    except Exception as exc:                               # noqa: BLE001 - 缺了也能跑
+        log.warning("【_model_credential_env_names】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         pass
     else:
         names.update(all_key_env_vars())
@@ -550,8 +553,9 @@ def parse_sse_event(line: str) -> tuple[str, Any] | None:
         return None
     try:
         obj = json.loads(line[5:].strip())
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
         # 半包 / 非法 JSON：丢弃这一行，**不要**炸掉整个流。
+        log.warning("【parse_sse_event】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     if not isinstance(obj, dict):
         return None
@@ -823,6 +827,7 @@ class OpenCodeServer:
             try:
                 code, _ = self.call("/agent", timeout=10.0)
             except Exception as exc:  # noqa: BLE001 - 探针自己不该抛出去
+                log.warning("【_probe_ok】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._last_probe_error = f"{type(exc).__name__}: {exc}"
             else:
                 if code == 200:
@@ -956,7 +961,8 @@ class OpenCodeServer:
                     path.unlink(missing_ok=True)
                 else:
                     path.write_bytes(self._overlay_backup)
-            except OSError:
+            except OSError as exc:
+                log.warning("【_restore_overlay】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 pass
         self._overlay_backup = None
 
@@ -1040,7 +1046,8 @@ class OpenCodeServer:
             handle = self._log_path.open("w", encoding="utf-8", errors="replace")
             stream = handle
             _prune_child_logs(log_dir)
-        except OSError:
+        except OSError as exc:
+            log.warning("【_popen】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             if handle is not None:
                 handle.close()
                 handle = None
@@ -1069,8 +1076,12 @@ class OpenCodeServer:
         handle = getattr(self, "_log_file", None)
         self._log_file = None
         if handle is not None:
-            with contextlib.suppress(Exception):
+            try:
                 handle.close()
+            except Exception as exc:      # noqa: BLE001 —— 关不掉也要说
+                log.warning(
+                    "【_close_log】日志句柄关不掉（%s）：%s", type(exc).__name__, exc
+                )
 
     def child_log(self, *, max_chars: int = 4000) -> str:
         """最近一次子进程的 stdout+stderr 尾巴。**诊断用**。
@@ -1119,13 +1130,21 @@ class OpenCodeServer:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             else:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
+                try:
                     os.killpg(os.getpgid(proc.pid), 9)
-            with contextlib.suppress(subprocess.TimeoutExpired):
+                except (ProcessLookupError, PermissionError) as exc:
+                    log.warning(
+                        "【stop】收不掉进程组（%s）：%s", type(exc).__name__, exc
+                    )
+            try:
                 proc.wait(timeout=10)
+            except subprocess.TimeoutExpired as exc:
+                log.warning("【stop】等它退出超时（%s）：%s", type(exc).__name__, exc)
             if proc.poll() is None:  # pragma: no cover - 兜底
-                with contextlib.suppress(OSError):
+                try:
                     proc.kill()
+                except OSError as exc:
+                    log.warning("【stop】kill 不掉（%s）：%s", type(exc).__name__, exc)
         self._close_log()
         self._cleanup_home()
 
@@ -1267,6 +1286,7 @@ class OpenCodeServer:
                 try:
                     responses[path] = self._must(path)
                 except ServerError as exc:
+                    log.warning("【_catalog】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                     error = exc
                     break
             result: Any = None
@@ -1277,6 +1297,7 @@ class OpenCodeServer:
                     # 归一化说「形状不是预期的」。这与「连不上」不同，但对调用方
                     # 都是「拿不到可用目录」——统一成 ServerError（fail-closed），
                     # 别把 UnverifiedExecutorError 漏给上层（它只描述适配器状态）。
+                    log.warning("【_catalog】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                     error = exc
             if error is None and (
                 not _empty_catalog(result) or time.monotonic() >= deadline
@@ -1540,8 +1561,11 @@ class OpenCodeServer:
         V1 是 ``POST /session/{id}/abort``，V2 换成 ``POST /api/session/{id}/interrupt``
         ——端点名都不同，所以路径由适配器给。
         """
-        with contextlib.suppress(ServerError):
+        try:
             self._must(_current_api().abort_path(session_id), "POST", {})
+        except ServerError as exc:
+            # 「停一下」失败也是事实：不说的话前台显示已停、引擎还在跑。
+            log.warning("【abort】中止请求失败（%s）：%s", type(exc).__name__, exc)
 
     def events(self, *, directory: str | None = None,
                timeout: float = 600.0) -> Iterator[tuple[str, Any]]:

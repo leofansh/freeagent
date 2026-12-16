@@ -258,7 +258,8 @@ def _event_seconds(create_time: str) -> "float | None":
         return None
     try:
         return float(create_time) / 1000.0
-    except ValueError:
+    except ValueError as exc:
+        log.warning("【_event_seconds】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
 
 
@@ -436,7 +437,8 @@ class FeishuBridge:
     def _get_nowait(self) -> IncomingMessage | None:
         try:
             return self._queue.get_nowait()
-        except queue.Empty:
+        except queue.Empty as exc:
+            log.warning("【_get_nowait】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
 
     # -- 工作线程 ----------------------------------------------------------- #
@@ -444,7 +446,8 @@ class FeishuBridge:
         while not self._stop.is_set():
             try:
                 item = self._queue.get(timeout=1.0)
-            except queue.Empty:
+            except queue.Empty as exc:
+                log.warning("【_run_worker】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 continue
             if item is None:
                 break
@@ -2595,7 +2598,8 @@ def _card_action(data: Any = None) -> dict[str, Any]:
                 continue
             try:
                 v = getattr(obj, name)
-            except Exception:
+            except Exception as exc:
+                log.warning("【_card_action】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 continue
             if callable(v):
                 continue
@@ -3572,7 +3576,8 @@ def _run_oc_select(value: dict[str, Any], *, who: str) -> dict[str, Any]:
     picked = "" if picked is None else str(picked)
     try:
         page = int(value.get("page") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        log.warning("【_run_oc_select】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         page = 0
     nav = bool(value.get("nav"))
 
@@ -4229,9 +4234,10 @@ class _ConnectionWatcher(logging.Handler):
     def _report(self, *, connected: bool, state: str) -> None:
         try:
             self._reporter.update(state=state, connected=connected)
-        except Exception:            # noqa: BLE001
+        except Exception as exc:            # noqa: BLE001
             # 这是第三方事件循环里的日志回调。这里抛出去只会让 logging 往
             # stderr 刷一串 "--- Logging error ---"，把真正的日志淹掉。
+            log.warning("【_report】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
 
@@ -4282,7 +4288,8 @@ def _run_connection(
             reporter.update(
                 state="down", connected=False, last_error=f"连接失败：{exc}"
             )
-        except Exception:                   # noqa: BLE001
+        except Exception as exc:                   # noqa: BLE001
+            log.warning("【_run_connection】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
         raise
     finally:
@@ -4340,6 +4347,7 @@ def _log_handlers(args: argparse.Namespace) -> list[logging.Handler]:
         handlers.append(logging.FileHandler(path, encoding="utf-8"))
     except OSError as exc:
         # 此时 logging 还没配好，print/stderr 是唯一能说话的地方。
+        log.warning("【_log_handlers】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         print(f"⚠ 日志文件开不了（{path}：{exc}），日志只走 stderr", file=sys.stderr)
     return handlers
 
@@ -4386,7 +4394,8 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGBREAK"):
         try:
             signal.signal(signal.SIGBREAK, _interrupt_on_break)
-        except (ValueError, OSError):
+        except (ValueError, OSError) as exc:
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
     try:

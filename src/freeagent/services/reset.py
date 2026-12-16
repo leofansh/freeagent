@@ -45,6 +45,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+log = logging.getLogger(__name__)
+
 __all__ = [
     "RESET_PHRASE",
     "ResetRefused",
@@ -172,7 +174,8 @@ def _running_services_proc() -> list[str]:
             raw = entry.read_bytes().replace(b"\x00", b" ").decode(
                 "utf-8", "replace"
             )
-        except OSError:
+        except OSError as exc:
+            log.warning("【_running_services_proc】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
         rows.append(raw)
     return _services_from(rows)
@@ -271,15 +274,19 @@ def daily_backup(db_path: Path, *, today: datetime.date | None = None) -> Path |
         # ⚠️ 炸掉的**空壳文件必须清走**：留下来会被「当日已有备份」的
         # 判定当成已备——当天从此不再尝试，谁也说不清哪天真的没备。
         log.warning("每日备份失败（不阻断主流程）：%s", exc)
-        with contextlib.suppress(OSError):
+        try:
             dest.unlink(missing_ok=True)
+        except OSError as exc:      # 空壳清不走要说 —— 否则明天以为自己没备
+            log.warning("炸掉的空壳文件清不走（%s）：%s", type(exc).__name__, exc)
         return None
     # 滚动删除：只留最近 _DAILY_KEEP 份，旧的清掉。按文件名里的
     # 时间戳排序 —— 文件名就是这个用途起的。
     dailies = sorted(db_path.parent.glob(f"{db_path.name}.{DAILY_TAG}-*"))
     for stale in dailies[:-_DAILY_KEEP]:
-        with contextlib.suppress(OSError):
+        try:
             stale.unlink()
+        except OSError as exc:
+            log.warning("旧备份删不掉（%s）：%s", stale.name, type(exc).__name__)
     return dest
 
 
@@ -296,7 +303,8 @@ def last_daily_backup(db_path: Path) -> datetime.datetime | None:
     stamp = "-".join(raw)
     try:
         return datetime.datetime.strptime(stamp, "%Y%m%d-%H%M%S")
-    except ValueError:
+    except ValueError as exc:
+        log.warning("【last_daily_backup】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
 
 
@@ -318,8 +326,10 @@ def wipe_transaction_data(db_path: Path) -> dict[str, int]:
         conn.execute("VACUUM")
         return counts
     except Exception:
-        with contextlib.suppress(Exception):
+        try:
             conn.execute("ROLLBACK")
+        except Exception as exc:      # noqa: BLE001 —— 回滚也失败，但原异常更要紧
+            log.warning("回滚失败（%s）：%s", type(exc).__name__, exc)
         raise
     finally:
         conn.close()

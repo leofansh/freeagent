@@ -457,17 +457,25 @@ class TestTheClosedSetIsVerbsNotNouns:
         )
         assert plan is not None and plan.move == "due" and plan.needs_target
 
-    def test_an_unknown_scope_falls_back_to_today_not_to_a_crash(self):
+    def test_an_unknown_scope_is_handed_back_not_patched_to_today(self):
+        """**契约在 V1.394 被有意改写**：不认识的 scope 不再静默当今天。
+
+        原先这里断言 ``plan.scope == "today"``。那条兜底正是真机「问明天
+        答今天」的根 —— 模型想说的那一格不在闭集里，它就落到最接近的
+        今天，**回执读起来完全正常**。现在交回上层（``None``），让它走
+        规则链、再不行问一句人话。
+        """
         from freeagent.services.dialogue import parse_plan
 
         plan = parse_plan({"move": "show", "scope": "下周的", "confidence": 0.8}, open_tasks=[])
-        assert plan is not None and plan.scope == "today"
+        assert plan is None
 
-    def test_a_bare_show_without_scope_is_today(self):
+    def test_a_bare_show_without_scope_is_handed_back_too(self):
+        """只说了「看点什么」、没说是哪一段 —— 同样不替它挑一格（V1.394）。"""
         from freeagent.services.dialogue import parse_plan
 
         plan = parse_plan({"move": "show", "confidence": 0.8}, open_tasks=[])
-        assert plan is not None and plan.move == "today"
+        assert plan is None
 
     def test_the_old_view_names_still_parse(self):
         """提示词换了，模型的旧习惯与老调用方不会一夜消失。"""

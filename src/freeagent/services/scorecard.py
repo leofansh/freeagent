@@ -27,6 +27,9 @@ from typing import Any
 
 from ..domain import TaskState
 from .corrections import CORRECTION_DAYS, FIELD_EDIT, MEMORY_EDIT
+import logging
+
+log = logging.getLogger(__name__)
 
 #: 分母低于这个数就**只报件数、不报比率**（V1.313）。
 #:
@@ -223,14 +226,16 @@ class ScorecardService:
             targets = self._nudge.targets()
             wait = sum(1 for t in targets if t.direction == "wait")
             promise = sum(1 for t in targets if t.direction == "promise")
-        except Exception:            # noqa: BLE001 —— 自评不许因为一项坏掉就整屏空
+        except Exception as exc:            # noqa: BLE001 —— 自评不许因为一项坏掉就整屏空
+            log.warning("【snapshot】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             gaps.append("逾期件数")
 
         due_today = None
         try:
             # 刻意 **不调** ``today.view()``：它会顺延（写库）。自评只读。
             due_today = len(self._today.scheduled_for(self._clock.today()))
-        except Exception:            # noqa: BLE001
+        except Exception as exc:            # noqa: BLE001
+            log.warning("【snapshot】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             gaps.append("今天到期")
 
         total = review_open = None
@@ -247,19 +252,22 @@ class ScorecardService:
                 # 说「整理干净了」。整项按「判不了」处理，不报数。
                 review_open = None
                 gaps.append("待整理")
-        except Exception:            # noqa: BLE001
+        except Exception as exc:            # noqa: BLE001
+            log.warning("【snapshot】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             gaps.append("记忆与待整理")
 
         captured = None
         try:
             captured = self._pending.count()
-        except Exception:            # noqa: BLE001
+        except Exception as exc:            # noqa: BLE001
+            log.warning("【snapshot】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             gaps.append("待归属")
 
         approvals = None
         try:
             approvals = len(self._approvals.pending_for_web())
-        except Exception:            # noqa: BLE001
+        except Exception as exc:            # noqa: BLE001
+            log.warning("【snapshot】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             gaps.append("待你点头")
 
         closed = late = dropped = None
@@ -267,7 +275,8 @@ class ScorecardService:
             if self._task_repo is None:
                 raise LookupError("这一台装配没带事务仓")
             closed, late, dropped = self._closure_counts()
-        except Exception:            # noqa: BLE001
+        except Exception as exc:            # noqa: BLE001
+            log.warning("【snapshot】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             gaps.append("近来办成件数")
 
         edited = deleted = None
@@ -275,7 +284,8 @@ class ScorecardService:
             if self._corrections is None:
                 raise LookupError("这一台装配没带改动台账")
             edited, deleted = self._corrections.counts()
-        except Exception:            # noqa: BLE001
+        except Exception as exc:            # noqa: BLE001
+            log.warning("【snapshot】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             gaps.append("改过几次")
 
         return Scorecard(

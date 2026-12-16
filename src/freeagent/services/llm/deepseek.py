@@ -45,6 +45,9 @@ from .rules import (
     _WS_RE,
     strip_title_edges,
 )
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "DeepSeekConfig",
@@ -135,7 +138,8 @@ def urllib_transport(
         detail = ""
         try:
             detail = exc.read().decode("utf-8", "replace")[:_MAX_ERROR_BODY]
-        except OSError:  # 读错误体失败不该掩盖原始错误
+        except OSError as read_exc:  # 读错误体失败不该掩盖原始错误
+            log.warning("【urllib_transport】读错误体失败（%s）：%s", type(read_exc).__name__, read_exc)
             detail = ""
         raise LLMError(
             f"HTTP {exc.code} {exc.reason}" + (f"：{detail}" if detail else ""),
@@ -444,7 +448,8 @@ class DeepSeekProvider(LLMProvider):
             return IntentGuess(kind=IntentKind.UNKNOWN, source="model")
         try:
             confidence = float(payload.get("confidence", 0.6))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            log.warning("【classify_intent】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             confidence = 0.6
         confidence = max(0.0, min(1.0, confidence))
         return IntentGuess(
@@ -705,7 +710,8 @@ def _validate_classification(payload: object, known: Sequence[str]) -> Classific
                 continue  # 模型自创角色名 -> 直接丢弃
             try:
                 confidence = float(item.get("confidence", 0.0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                log.warning("【_validate_classification】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 continue
             confidence = min(1.0, max(0.0, confidence))
             if confidence >= ROLE_KEEP_MIN:

@@ -32,6 +32,9 @@ from dataclasses import dataclass
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "IncomingMessage",
@@ -476,8 +479,9 @@ def describe_sdk_shape(event: Any, depth: int = _SHAPE_DEPTH) -> str:
         for name in names:
             try:
                 child = getattr(obj, name, None)
-            except Exception:
+            except Exception as exc:
                 # 属性可能是会抛异常的 property —— 跳过，不能因为它连带崩掉
+                log.warning("【describe_sdk_shape】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 continue
             if child is None or isinstance(child, _PRIMITIVES):
                 continue
@@ -629,7 +633,8 @@ def _extract_attachment(
         return None
     try:
         inner = json.loads(raw_content)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        log.warning("【_extract_attachment】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     if not isinstance(inner, dict):
         return None

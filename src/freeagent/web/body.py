@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import json
 from typing import Any
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["read_json", "discard_body", "MAX_BODY", "MAX_IMAGE_BODY"]
 
@@ -83,7 +86,8 @@ def discard_body(rfile, headers) -> None:
     """
     try:
         length = int(headers.get("Content-Length") or 0)
-    except ValueError:
+    except ValueError as exc:
+        log.warning("【discard_body】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return          # 长度不可解析就无从得知该丢多少，只能直接关
     if length > 0:
         _drain(rfile, length)

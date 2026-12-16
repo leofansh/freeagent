@@ -19,6 +19,9 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["ReplyResult", "deliver", "DEFAULT_ATTEMPTS", "DEFAULT_DELAY"]
 
@@ -63,6 +66,7 @@ def deliver(
             send()
             return ReplyResult(True)
         except Exception as exc:  # noqa: BLE001 - 形状不统一，见上
+            log.warning("【deliver】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             last = f"{type(exc).__name__}: {exc}"
             if i + 1 < attempts:
                 sleep(delay)

@@ -30,6 +30,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
 from .config import state_home
+import logging
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # 只为类型标注，运行期不导入 —— 少一条依赖边
     from .sender import FeishuSender
@@ -125,6 +128,7 @@ def load_cached_identity(
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
+        log.warning("【load_cached_identity】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         _quarantine(path)
         return None
     if not raw.strip():
@@ -135,7 +139,8 @@ def load_cached_identity(
         return None
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        log.warning("【load_cached_identity】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         _quarantine(path)
         return None
     if not isinstance(payload, dict):
@@ -149,7 +154,8 @@ def load_cached_identity(
         return None                      # 过期不是损坏，静静重探即可
     try:
         return parse_bot_identity(payload)
-    except IdentityError:
+    except IdentityError as exc:
+        log.warning("【load_cached_identity】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         _quarantine(path)
         return None
 
@@ -189,7 +195,8 @@ def save_identity(
 def _quarantine(path: Path) -> None:
     try:
         path.replace(path.with_suffix(".json.corrupt"))
-    except OSError:
+    except OSError as exc:
+        log.warning("【_quarantine】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         pass                            # 挪不动就算了，不能因为它起不来
 
 

@@ -399,6 +399,7 @@ class EngineHost:
                          if callable(call) else
                          EngineUsage(reason="引擎适配器没有用量读取接口"))
             except Exception as exc:  # noqa: BLE001 - 附加信息不拖垮主视图
+                log.warning("【usage】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 usage = EngineUsage(reason=f"读用量失败：{exc}")
             self._usage_cache = (now, session, usage)
             return _usage_dict(usage)
@@ -430,6 +431,7 @@ class EngineHost:
                           EngineLedger("unreadable",
                                        reason="引擎适配器没有消息读取接口"))
             except Exception as exc:  # noqa: BLE001 - 附加信息不拖垮主视图
+                log.warning("【ledger】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 ledger = EngineLedger("unreadable", reason=f"查账失败：{exc}")
             self._ledger_cache = (now, session, ledger)
             return _ledger_dict(ledger)

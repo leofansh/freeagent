@@ -36,6 +36,9 @@ from datetime import datetime
 from typing import Any, Sequence
 
 from .clock import Clock
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "LOG_EVENTS",
@@ -164,7 +167,8 @@ def record_retrieval(
         try:
             conn.execute("ROLLBACK TO retrieval_log_write")
             conn.execute("RELEASE retrieval_log_write")
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            log.warning("【record_retrieval】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
         return False
     return True

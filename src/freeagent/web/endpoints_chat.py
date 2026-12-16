@@ -23,6 +23,9 @@ from ..services.context import assemble_context
 from ..services.repl_state import recall_items, recall_named, remember_items
 from .commands import WEB_CHAT_ID, command_payload, is_planning, wants_repl
 from . import serialize_api
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["chat"]
 
@@ -89,7 +92,8 @@ def _remember_turn(app: App, said: str, reply) -> None:
         try:
             with app.lock:
                 log.exchange(CHANNEL_WEB, WEB_CHAT_ID, said, reply.text)
-        except Exception:  # noqa: BLE001 - 见 docstring
+        except Exception as exc:  # noqa: BLE001 - 见 docstring
+            log.warning("【_remember_turn】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
     remember_items(
         app, CHANNEL_WEB, WEB_CHAT_ID, [item.task_id for item in reply.items]

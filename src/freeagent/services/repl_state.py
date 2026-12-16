@@ -39,6 +39,9 @@ from __future__ import annotations
 import datetime
 import json
 import sqlite3
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "REPL_STATE_TTL_SECONDS",
@@ -168,14 +171,16 @@ class ReplStateStore:
             return None
         try:
             updated = datetime.datetime.fromisoformat(row["updated_at"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            log.warning("【load】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
         now = now or datetime.datetime.now()
         if (now - updated).total_seconds() > REPL_STATE_TTL_SECONDS:
             return None
         try:
             last, named = _unpack(row["last_items"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            log.warning("【load】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
         return ReplState(
             row["session_key"],
@@ -295,5 +300,6 @@ def remember_items(
         with app.lock:
             conv = log.open(channel, external_key)
             ReplStateStore(app.conn).touch_items(conv.id, tuple(items))
-    except Exception:  # noqa: BLE001 - 见 docstring
+    except Exception as exc:  # noqa: BLE001 - 见 docstring
+        log.warning("【remember_items】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return

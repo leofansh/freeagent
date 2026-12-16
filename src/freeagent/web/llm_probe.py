@@ -25,6 +25,9 @@ from typing import Any, Mapping
 
 from ..domain import FreeAgentError, LLMError
 from ..services.llm.providers import DiscoveryError, discover_models
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "list_models",
@@ -112,7 +115,8 @@ def test_connection(config, overrides: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(raw, (str, bytes)):
         try:
             body = json.loads(raw)
-        except ValueError:
+        except ValueError as exc:
+            log.warning("【test_connection】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             body = {}
         if isinstance(body, dict) and not isinstance(body.get("choices"), list):
             return {

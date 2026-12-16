@@ -41,3 +41,4 @@
 已经建好的：
 
 - [`same-clock-clash/`](./same-clock-clash/) —— 同一个钟点上记第二件事，回执说不说一句（V1.392）
+- [`silent-errors/`](./silent-errors/) —— 静默吞错：一把 ast 尺子 + 一条只许降的基线（V1.394）

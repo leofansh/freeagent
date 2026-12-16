@@ -33,6 +33,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .config import state_home
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "SeenEventStore",
@@ -146,6 +149,7 @@ class SeenEventStore:
         try:
             raw = self.path.read_text(encoding="utf-8")
         except OSError as exc:
+            log.warning("【_load】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self.last_error = f"{self.path.name} 读不了（{exc.strerror}），以空表启动"
             return
         if not raw.strip():
@@ -155,7 +159,8 @@ class SeenEventStore:
             return
         try:
             payload = json.loads(raw)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            log.warning("【_load】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._quarantine()
             return
         if not isinstance(payload, dict):
@@ -188,6 +193,7 @@ class SeenEventStore:
             self.path.replace(self.path.with_suffix(".json.corrupt"))
             self.last_error = f"{self.path.name} 格式不对，已改名留现场并以空表启动"
         except OSError as exc:
+            log.warning("【_quarantine】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self.last_error = f"{self.path.name} 读不了（{exc.strerror}），以空表启动"
 
     def _flush(self) -> None:
@@ -207,4 +213,5 @@ class SeenEventStore:
         except OSError as exc:
             # 写不下去不抛：去重退化成「只在本进程内有效」，正是改造前的
             # 行为，可以接受。下一条消息还会再试。
+            log.warning("【_flush】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self.last_error = f"写不了 {self.path.name}（{exc.strerror}），本次去重只在本进程有效"

@@ -37,6 +37,9 @@ from .session import (
     inject_token,
     token_matches,
 )
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "create_server", "WebRequestHandler",
@@ -169,10 +172,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send(self._error("没有这个接口", HTTPStatus.NOT_FOUND))
         except FreeAgentError as exc:
+            log.warning("【_get】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._send(self._error(str(exc), HTTPStatus.BAD_REQUEST))
         except Exception as exc:  # noqa: BLE001 - 兜底，别让服务整个挂掉
             # 必须带上异常信息：只回类型名的话，线上出一个 NameError
             # 只能看到「服务端出错：NameError」，完全无从查起。
+            log.warning("【_get】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._send(self._error(f"服务端出错：{exc!r}", 500))
 
     def _post(self) -> None:
@@ -197,10 +202,13 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             status, payload = found
             self._send(self._json(payload, status))
         except FreeAgentError as exc:
+            log.warning("【_post】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._send(self._error(str(exc), HTTPStatus.BAD_REQUEST))
         except ValueError as exc:
+            log.warning("【_post】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._send(self._error(str(exc), HTTPStatus.BAD_REQUEST))
         except Exception as exc:  # noqa: BLE001
+            log.warning("【_post】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._send(self._error(f"服务端出错：{exc!r}", 500))
 
     def _read_json(

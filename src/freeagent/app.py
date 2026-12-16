@@ -225,7 +225,8 @@ class App:
         if engine is not None:
             try:
                 engine.close()
-            except Exception:  # noqa: BLE001 - 收口失败不该挡住关库
+            except Exception as exc:  # noqa: BLE001 - 收口失败不该挡住关库
+                log.warning("【close】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 pass
             self.engine = None
             self.agent_turns = None
@@ -317,7 +318,8 @@ def _capability_view(config: Config | None) -> CapabilityView:
             names = tuple(
                 by_norm.get(_norm_path(p), "") or p for p in projects
             )
-        except Exception:
+        except Exception as exc:
+            log.warning("【_capability_view】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             names = ()
 
     return CapabilityView(

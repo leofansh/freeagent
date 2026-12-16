@@ -46,6 +46,9 @@ from ..storage.repos import (
 )
 from .clock import Clock
 from .recurrence import RecurrenceError, parse_rule
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "ReminderEngine",
@@ -334,8 +337,9 @@ class ReminderEngine:
                     continue
                 try:
                     task = self._tasks.get(task_id)
-                except NotFoundError:
+                except NotFoundError as exc:
                     # 事务没了，延后行也跟着级联没了；这里只是防御一次竞态。
+                    log.warning("【due】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                     continue
                 entry = ReminderEntry(
                     task_id=task_id,
@@ -417,11 +421,13 @@ class ReminderEngine:
         """把带规则的事务推到下一次触发。无规则 / 规则坏 / 事务已消失都安静跳过。"""
         try:
             task = self._tasks.get(task_id)
-        except NotFoundError:
+        except NotFoundError as exc:
+            log.warning("【_advance_recurring】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return
         try:
             rule = parse_rule(task.reminder_rule)
         except RecurrenceError as exc:
+            log.warning("【_advance_recurring】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self.last_rule_error = f"事务 {task_id} 的重复规则坏了：{exc}"
             return
         if rule is None:
@@ -432,6 +438,7 @@ class ReminderEngine:
             # 找不到下一个可触发时刻：规则配错了。已经把这条记成送达是
             # **对的**（它确实到了），所以不撤销，只是不再排下一次 ——
             # 否则它会每轮都冒出来。
+            log.warning("【_advance_recurring】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self.last_rule_error = f"事务 {task_id} 的重复规则算不出下一次：{exc}"
             return
         self._tasks.update(dataclasses.replace(task, reminder_time=nxt), now)

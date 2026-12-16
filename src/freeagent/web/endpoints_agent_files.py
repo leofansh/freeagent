@@ -31,6 +31,9 @@ from typing import Any
 from ..app import App
 from ..domain import FreeAgentError
 from . import endpoints_agent_workspace as workspace
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["agent_files"]
 
@@ -131,8 +134,9 @@ def agent_files(app: App, q: dict[str, list[str]]) -> dict[str, Any]:
                 try:
                     size = None if is_dir else int(
                         entry.stat(follow_symlinks=False).st_size)
-                except OSError:
+                except OSError as exc:
                     # 单个文件读不到属性，只说这一项的大小读不到 —— 不假装是 0。
+                    log.warning("【agent_files】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                     size = None
                 entries.append({
                     "name": entry.name,

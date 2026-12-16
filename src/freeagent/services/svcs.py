@@ -34,6 +34,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "SERVICES",
@@ -169,7 +172,8 @@ def _scan_proc() -> dict[str, list[tuple[int, str]]]:
             pid = int(entry.parent.name)
             raw = entry.read_bytes().replace(b"\x00", b" ").decode(
                 "utf-8", "replace").strip()
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            log.warning("【_scan_proc】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
         if raw:
             rows.append(f"{pid}\t{raw}")
@@ -184,7 +188,8 @@ def _group(text: str) -> dict[str, list[tuple[int, str]]]:
         head, _, cmdline = line.partition("\t")
         try:
             pid = int(head.strip())
-        except ValueError:
+        except ValueError as exc:
+            log.warning("【_group】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
         for spec in SERVICES:
             if spec.mark in cmdline:
@@ -231,9 +236,11 @@ def _kill(pid: int) -> None:
         return
     os.kill(pid, signal.SIGTERM)
     time.sleep(1.0)
-    with contextlib.suppress(OSError):
+    try:
         os.kill(pid, 0)          # 还活着才补 KILL
         os.kill(pid, signal.SIGKILL)
+    except OSError as exc:
+        log.warning("【kill】补刀失败（%s）：%s", type(exc).__name__, exc)
 
 
 def stop(key: str) -> ServiceState:

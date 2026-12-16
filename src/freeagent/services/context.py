@@ -391,7 +391,8 @@ def resolve_items(
             continue
         try:
             task = tasks.get(item_id)
-        except Exception:  # noqa: BLE001 - 读不到就跳过，不为指代缺一条整段上下文
+        except Exception as exc:  # noqa: BLE001 - 读不到就跳过，不为指代缺一条整段上下文
+            log.warning("【resolve_items】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
         title = _clip(getattr(task, "title", ""), TURN_CHARS)
         if not title:
@@ -495,7 +496,8 @@ def memory_text(
                 query=query, role_ids=ids, exclude_ids=taken, consumer=consumer
             )
             extra = getattr(more, "text", "") or ""
-        except Exception:  # noqa: BLE001 - 第二层失败只少一段「想起」，不拖垮上下文
+        except Exception as exc:  # noqa: BLE001 - 第二层失败只少一段「想起」，不拖垮上下文
+            log.warning("【memory_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             extra = ""
     parts = [p for p in (core, extra) if p]
     return "\n".join(parts)

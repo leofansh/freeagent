@@ -84,6 +84,9 @@ from ..storage.repos import RoleRepo
 from .clock import Clock
 from .online_leg import OnlineLeg
 from .retrieval_log import record_retrieval
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "KnowledgeKind",
@@ -341,6 +344,7 @@ class KnowledgeService:
         except sqlite3.OperationalError as exc:
             # 典型触发：库是从 v7 升上来但知识域没建成（不该发生，schema 会建），
             # 或 FTS5 不可用（某些 Python 构建没编译）。
+            log.warning("【retrieve】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             result = RetrievalResult(
                 degraded=True,
                 degraded_reason=f"检索不可用（{exc}）",

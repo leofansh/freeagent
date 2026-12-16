@@ -82,6 +82,9 @@ from .knowledge import (
 )
 from .online_leg import OnlineLeg, online_search
 from .retrieval_log import record_retrieval, usage_totals
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "MemoryKind",
@@ -793,6 +796,7 @@ class MemoryService:
                 query, None if scope is None else (scope,), limit
             )
         except sqlite3.OperationalError as exc:
+            log.warning("【retrieve】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             result = RetrievalResult(
                 degraded=True,
                 degraded_reason=f"检索不可用（{exc}）",

@@ -43,6 +43,9 @@ import json
 import os
 from pathlib import Path
 from typing import Literal, Mapping
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "CredentialProbe",
@@ -114,7 +117,8 @@ def _read_providers(path: Path) -> tuple[str, ...] | None:
     """
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        log.warning("【_read_providers】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     if not isinstance(raw, dict):
         return None

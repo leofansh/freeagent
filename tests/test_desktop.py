@@ -193,6 +193,7 @@ class TestZeroDependency:
         "__future__", "argparse", "ast", "importlib", "io", "json", "os", "shutil",
         "subprocess", "sys", "threading", "time", "types", "urllib", "webbrowser",
         "zipfile", "pathlib", "collections", "dataclasses", "datetime", "contextlib", "re",
+        "logging",
     }
 
     def test_desktop_imports_are_stdlib_or_local(self):

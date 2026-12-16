@@ -32,6 +32,9 @@ from __future__ import annotations
 import datetime
 import json
 import sqlite3
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["PlanSession", "PlanStore", "PLAN_TTL_SECONDS"]
 
@@ -102,15 +105,17 @@ class PlanStore:
             return None
         try:
             updated = datetime.datetime.fromisoformat(row["updated_at"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
             # 时间戳坏掉 = 这条记录不可信，当它不存在。
+            log.warning("【load】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
         now = now or datetime.datetime.now()
         if (now - updated).total_seconds() > PLAN_TTL_SECONDS:
             return None
         try:
             raw = json.loads(row["lines"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            log.warning("【load】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
         if not isinstance(raw, list):
             return None

@@ -24,6 +24,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from ..domain import CareArea, NotFoundError, ValidationError, new_id
+import logging
+
+log = logging.getLogger(__name__)
 
 _WEEKLY = "weekly"
 _MONTHLY = "monthly"
@@ -98,14 +101,16 @@ class CareService:
         if kind == _WEEKLY:
             try:
                 n = int(value)
-            except ValueError:
+            except ValueError as exc:
+                log.warning("【_validate_cadence】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 n = 0
             if 1 <= n <= 7:
                 return
         elif kind == _MONTHLY:
             try:
                 n = int(value)
-            except ValueError:
+            except ValueError as exc:
+                log.warning("【_validate_cadence】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 n = 0
             if 1 <= n <= 31:
                 return
@@ -144,7 +149,8 @@ class CareService:
         while day > 28:
             try:
                 return date(year, month, day)
-            except ValueError:
+            except ValueError as exc:
+                log.warning("【_month_day_date】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 day -= 1
         return date(year, month, day)
 

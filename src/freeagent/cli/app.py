@@ -698,7 +698,8 @@ class Repl:
         while True:
             try:
                 line = input("> ").strip()
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt) as exc:
+                log.warning("【run】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say()
                 break
             if not line:
@@ -954,7 +955,8 @@ class Repl:
             # `ChannelService._note` 完全相同，别改回锁外。
             with self.app.lock:
                 self._plan_store().save(key, self._mode, tuple(self._plan))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【_persist_plan】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
     def _drop_plan_state(self) -> None:
@@ -971,7 +973,8 @@ class Repl:
         try:
             with self.app.lock:  # 同上：drop 也要 commit
                 self._plan_store().drop(key)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【_drop_plan_state】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
     def restore_plan(self) -> bool:
@@ -2148,6 +2151,7 @@ class Repl:
             try:
                 self.app.pending.dismiss(item.id)
             except FreeAgentError as exc:
+                log.warning("【_cmd_pending】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say(f"忽略失败：{exc}")
                 return
             self._say(
@@ -2167,6 +2171,7 @@ class Repl:
             try:
                 task = self.app.pending.clarify(item.id, title=title)
             except FreeAgentError as exc:
+                log.warning("【_cmd_pending】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say(f"澄清失败：{exc}")
                 return
             self._say(
@@ -2196,6 +2201,7 @@ class Repl:
         try:
             items = self.app.pending.capture_batch(source="cli", text=text)
         except FreeAgentError as exc:
+            log.warning("【_cmd_capture】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"入队失败：{exc}")
             return
         self._say(f"已入待处理队列 {len(items)} 条 → /pending 查看并澄清。")
@@ -2217,6 +2223,7 @@ class Repl:
         try:
             item = self.app.pending.capture_text(source="mail", text=body, name=title)
         except FreeAgentError as exc:
+            log.warning("【_cmd_mail】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"入队失败：{exc}")
             return
         self._say(f"已收进待处理队列 1 条（{item.name}）→ /pending 澄清。")
@@ -2227,7 +2234,8 @@ class Repl:
         while True:
             try:
                 line = input("").strip()
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt) as exc:
+                log.warning("【_collect_multiline】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 break
             if not line:
                 break
@@ -2278,6 +2286,7 @@ class Repl:
             try:
                 call(promise.id)
             except FreeAgentError as exc:
+                log.warning("【_cmd_promise】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say(f"记不上：{exc}")
                 return
             self._say(
@@ -2301,11 +2310,13 @@ class Repl:
             try:
                 when = self._parse_moment(args[2])
             except FreeAgentError as exc:
+                log.warning("【_cmd_promise】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say(f"日期看不懂：{exc}")
                 return
             try:
                 self.app.promise.postpone(items[index - 1].id, when)
             except FreeAgentError as exc:
+                log.warning("【_cmd_promise】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say(f"延期不上去：{exc}")
                 return
             self._say(
@@ -2333,6 +2344,7 @@ class Repl:
         try:
             task_id = self._resolve_id(args[0])
         except FreeAgentError as exc:
+            log.warning("【_promise_record】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"记不上承诺：{exc}")
             return
         statement = args[1]
@@ -2348,6 +2360,7 @@ class Repl:
                 try:
                     promised_for = self._parse_moment(raw)
                 except FreeAgentError as exc:
+                    log.warning("【_promise_record】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                     self._say(f"期限看不懂：{exc}")
                     return
             else:
@@ -2365,6 +2378,7 @@ class Repl:
                 task_id=task_id,
             )
         except FreeAgentError as exc:
+            log.warning("【_promise_record】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"记不上承诺：{exc}")
             return
         who = self._contact_names().get(promise.contact_id or "")
@@ -2413,6 +2427,7 @@ class Repl:
         try:
             contact = self.app.promise.contact(name, note=note)
         except FreeAgentError as exc:
+            log.warning("【_cmd_contact】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"记不下关系：{exc}")
             return
         self._say(
@@ -2562,6 +2577,7 @@ class Repl:
                     title, question, cadence, quiet_when=quiet_when
                 )
             except FreeAgentError as exc:
+                log.warning("【_cmd_standing】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say(f"没记上：{exc}")
                 return
             self._say(
@@ -3117,6 +3133,7 @@ class Repl:
         try:
             entries = CatalogTools(client, principal).entries()
         except (OpenMosError, ValidationError) as exc:
+            log.warning("【_cmd_openmos】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"连不上业务系统：{exc}")
             status = getattr(exc, "status", None)
             if status in (401, 403):
@@ -3191,10 +3208,12 @@ class Repl:
         except ConflictError as exc:
             # 不静默搬 —— 自动合并会把两个人混成一个，而混错之后查询照常
             # 返回、答案是别人的，没有任何症状（模块文档「为什么不自动合并」）。
+            log.warning("【_cmd_link】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"绑不了：{exc}")
             self._say("  确认是同一个人的话，先看 /link 里现在挂在谁名下，再决定合不合。")
             return
         except (ValidationError, NotFoundError, FreeAgentError) as exc:
+            log.warning("【_cmd_link】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"没绑成：{exc}")
             if isinstance(exc, ValidationError) and "kind:value" in str(exc):
                 self._say("  两张脸都要带通道前缀：feishu:ou_xxx / mos:49 / phone:138xxxx")
@@ -3240,13 +3259,16 @@ class Repl:
                 linked_by="cli:/name",
             )
         except ConflictError as exc:
+            log.warning("【_cmd_name】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"改不了：{exc}")
             return
         except NotFoundError as exc:
+            log.warning("【_cmd_name】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"找不到：{exc}")
             self._say("  这张脸还没登记进身份表，先 /link 绑进来；这里不替你建人。")
             return
         except (ValidationError, FreeAgentError) as exc:
+            log.warning("【_cmd_name】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"没改成：{exc}")
             if isinstance(exc, ValidationError) and "kind:value" in str(exc):
                 self._say("  脸要带通道前缀：feishu:ou_xxx / mos:49 / phone:138xxxx")
@@ -3502,6 +3524,7 @@ class Repl:
                 db_path_of(self.app.conn), confirmed=True
             )
         except ResetRefused as exc:
+            log.warning("【_cmd_reset_data】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(f"没有执行：{exc}")
             return
         self._say(
@@ -3628,12 +3651,14 @@ class Repl:
                 return
             try:
                 index = int(args[1])
-            except ValueError:
+            except ValueError as exc:
+                log.warning("【_cmd_care】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._usage("/care")
                 return
             try:
                 area = self.app.care.done(index)
-            except NotFoundError:
+            except NotFoundError as exc:
+                log.warning("【_cmd_care】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 self._say(
                     f"没有第 {index} 条关注面（当前共 {self.app.care.count()} 条）"
                 )
@@ -3652,6 +3677,7 @@ class Repl:
         try:
             area = self.app.care.add(role.id, text, cadence)
         except (ValidationError, NotFoundError) as exc:
+            log.warning("【_cmd_care】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             self._say(str(exc))
             return
         self._say(
@@ -4215,7 +4241,8 @@ class Repl:
                     last_items=tuple(self._last_items),
                     named_items=tuple(self._named_items),
                 )
-        except Exception:  # noqa: BLE001 - 存不上退化成「本进程内有效」
+        except Exception as exc:  # noqa: BLE001 - 存不上退化成「本进程内有效」
+            log.warning("【_persist_state】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
     def _cmd_new(self, args: list[str]) -> None:
@@ -4626,7 +4653,8 @@ class Repl:
 
         try:
             current_db = db_path_of(self.app.conn)
-        except Exception:  # noqa: BLE001 - 拿不到就当未知，不编一个路径出来
+        except Exception as exc:  # noqa: BLE001 - 拿不到就当未知，不编一个路径出来
+            log.warning("【_cmd_subject】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             current_db = None
         home = current_db.parent if current_db is not None else None
         name = subject.current()
@@ -4637,7 +4665,8 @@ class Repl:
         if home is not None:
             try:
                 known = subject.list_subjects(home)
-            except OSError:
+            except OSError as exc:
+                log.warning("【_cmd_subject】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 known = ()
         others = [k for k in known if k != name]
         if others:
@@ -5451,7 +5480,8 @@ def _force_utf8_streams() -> None:
             continue
         try:
             reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):  # pragma: no cover - 极少数不可重配的流
+        except (OSError, ValueError) as exc:  # pragma: no cover - 极少数不可重配的流
+            log.warning("【_force_utf8_streams】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
 
@@ -5484,7 +5514,8 @@ def _feishu_bridge_running(port: int = FEISHU_LOCK_PORT) -> bool:
     finally:
         try:
             sock.close()
-        except OSError:
+        except OSError as exc:
+            log.warning("【_feishu_bridge_running】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
     return False
 
@@ -5606,6 +5637,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         daily_backup(db_path_of(repl.app.conn))
     except Exception as exc:  # noqa: BLE001 - 备份失败绝不挡住主流程
+        log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         print(f"⚠ 今日备份没能执行（{exc}）；功能不受影响，明天会再试。")
     try:
         repl.run()

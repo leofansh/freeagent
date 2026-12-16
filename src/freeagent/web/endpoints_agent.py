@@ -25,8 +25,8 @@ from . import endpoints_reveal
 from . import endpoints_agent_sessions as sessions
 from .endpoints_feishu import state_home_for
 
-__all__ = ["agent_state", "agent_turn_get", "agent_turns_list", "agent_decide",
-           "agent_stop", "agent_post", "engine_dict", "turn_dict"]
+__all__ = ["agent_state", "agent_turn_get", "agent_turns_list", "agent_decide", "agent_stop",
+           "agent_post", "engine_dict", "turn_dict"]
 
 
 def _host(app: App) -> Any:
@@ -158,8 +158,8 @@ def agent_turns_list(app: App, q: dict[str, list[str]]) -> dict[str, Any]:
     turns = _turns(app)
     try:
         limit = int((q.get("limit") or ["20"])[0])
-    except ValueError:
-        limit = 20
+    except ValueError as exc:   # 参数错就报（server 翻 400），不静默落回 20
+        raise FreeAgentError(f"limit 得是整数，你给的是 {q.get('limit')}") from exc
     limit = max(1, min(50, limit))
     items = [
         {

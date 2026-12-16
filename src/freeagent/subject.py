@@ -34,6 +34,9 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULT_SUBJECT",
@@ -116,13 +119,15 @@ def list_subjects(home: str | Path) -> tuple[str, ...]:
     sub = base / SUBJECTS_DIR
     try:
         entries = sorted(p for p in sub.iterdir() if p.is_dir())
-    except OSError:
+    except OSError as exc:
+        log.warning("【list_subjects】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         entries = []
     for path in entries:
         name = path.name
         try:
             name = normalize(name)
-        except ValueError:
+        except ValueError as exc:
+            log.warning("【list_subjects】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue  # 不是我们建的目录，跳过而不是报错
         if (path / "agent.db").exists():
             found.append(name)

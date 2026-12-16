@@ -22,6 +22,9 @@ from ..services.sorting import score_and_sort
 from .commands import WEB_CHAT_ID, command_payload, is_planning, wants_repl
 from . import serialize, serialize_api
 from .actions import with_actions
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "health",
@@ -135,7 +138,8 @@ def settings(app: App) -> dict:
     payload = serialize_api.settings_payload(_config(app), app.llm_name)
     try:
         last = last_daily_backup(db_path_of(app.conn))
-    except Exception:
+    except Exception as exc:
+        log.warning("【settings】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         last = None
     payload["last_backup"] = last.isoformat() if last is not None else None
     return payload

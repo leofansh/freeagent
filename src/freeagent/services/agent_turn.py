@@ -771,7 +771,8 @@ class AgentTurnService:
             return
         try:
             pending = self._host.pending_permissions(directory=turn.directory)
-        except Exception:  # noqa: BLE001 - 兜底查询失败不阻断这一轮
+        except Exception as exc:  # noqa: BLE001 - 兜底查询失败不阻断这一轮
+            log.warning("【_recover_pending】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return
         adapter = current_adapter()
         for props in pending:
@@ -1034,7 +1035,8 @@ def _decode_steps(raw: Any) -> list[StepView] | None:
     elif isinstance(raw, str):
         try:
             items = json.loads(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            log.warning("【_decode_steps】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
     else:
         return None
@@ -1068,7 +1070,8 @@ def _decode_list(raw: Any) -> list[str] | None:
         return None
     try:
         loaded = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        log.warning("【_decode_list】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     if not isinstance(loaded, list):
         return None

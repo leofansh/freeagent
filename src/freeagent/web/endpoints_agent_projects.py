@@ -26,6 +26,9 @@ from ..domain import FreeAgentError
 from ..services import engine_host
 from .endpoints_delegate_projects import _norm
 from .endpoints_feishu import state_home_for
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "agent_projects", "agent_project_save", "agent_project_select",
@@ -54,9 +57,10 @@ def save_prefs(app: App, data: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                         encoding="utf-8")
-    except OSError:
+    except OSError as exc:
         # 存不下不影响这一轮 —— 只是下次要重选。失败理由是「目录写不了」，
         # 与「这句话能不能交给引擎」无关，不该让请求失败。
+        log.warning("【save_prefs】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return
 
 

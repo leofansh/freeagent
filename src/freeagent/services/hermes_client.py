@@ -63,6 +63,9 @@ import uuid
 from typing import Any, Iterator
 
 from .executors import HERMES_API
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["HermesClient", "ServerError", "hermes_home", "hermes_api_endpoint"]
 
@@ -153,8 +156,9 @@ def _hermes_parse_line(line: str) -> tuple[str, Any] | None:
         return None
     try:
         obj = json.loads(line[5:].strip())
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
         # 半包 / 非法 JSON：丢弃这一行，不炸掉整个流。
+        log.warning("【_hermes_parse_line】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     if not isinstance(obj, dict):
         return None
@@ -349,5 +353,7 @@ class HermesClient:
         """
         if not self._run_id:
             return
-        with contextlib.suppress(ServerError):
+        try:
             self._must(HERMES_API.abort_path(self._run_id), "POST", {})
+        except ServerError as exc:
+            log.warning("【abort】中止这次 run 失败（%s）：%s", type(exc).__name__, exc)

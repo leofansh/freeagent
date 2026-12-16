@@ -41,6 +41,9 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
+import logging
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # 避免运行期导入 app（app 会导入 services，会成环）
     from ..app import App
@@ -561,7 +564,8 @@ class ChannelService:
             )
             try:
                 repl.restore_plan()
-            except Exception:  # noqa: BLE001 - 恢复不了就当没在规划
+            except Exception as exc:  # noqa: BLE001 - 恢复不了就当没在规划
+                log.warning("【_run】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 pass
             self._repls[key] = repl
             while len(self._repls) > self.max_chats:

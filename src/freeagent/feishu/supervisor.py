@@ -44,6 +44,9 @@ from typing import Any
 
 from .bridge import AlreadyRunning, PortLock, lock_port_from_env
 from .status import is_stale, read_status, status_path
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "supervise",
@@ -272,12 +275,14 @@ def _do_stop() -> None:
     proc.terminate()
     try:
         proc.wait(timeout=_STOP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         # 赖着不走的（卡在 socket 读上）只能强杀。留着它等于留着第二个
         # 抢事件的桥接，那比强杀坏得多。
+        log.warning("【_do_stop】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         proc.kill()
         try:
             proc.wait(timeout=_STOP_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:  # pragma: no cover - 基本不可能
+        except subprocess.TimeoutExpired as exc:  # pragma: no cover - 基本不可能
+            log.warning("【_do_stop】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
     _child = None

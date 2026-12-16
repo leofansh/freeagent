@@ -26,6 +26,9 @@ from ..storage.repos import RecordRepo, TaskRepo
 from .clock import Clock
 from .corrections import FIELD_EDIT, CorrectionLedger
 from .recurrence import RecurrenceError, RecurrenceRule, parse_rule
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "TaskService",
@@ -362,6 +365,7 @@ class TaskService:
             except FreeAgentError as exc:
                 # NotFoundError / ValidationError 都从这里出。标题尽量带上：
                 # 界面上要显示「哪一条不行、为什么」，光有 id 对不上人眼。
+                log.warning("【drop_many】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 title = ""
                 found = self._tasks.find(task_id)
                 if found is not None:
@@ -424,6 +428,7 @@ class TaskService:
             try:
                 task = self.delete_task(task_id)
             except FreeAgentError as exc:
+                log.warning("【delete_many】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 title = ""
                 found = self._tasks.find(task_id)
                 if found is not None:

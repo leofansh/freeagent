@@ -39,6 +39,9 @@ from datetime import datetime, timedelta
 
 from ..domain import new_id
 from .clock import Clock
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "CORRECTION_DAYS",
@@ -139,7 +142,8 @@ class CorrectionLedger:
                     ),
                 )
             self._conn.commit()
-        except Exception:            # noqa: BLE001 —— 见模块文档：永不抛
+        except Exception as exc:            # noqa: BLE001 —— 见模块文档：永不抛
+            log.warning("【record】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return
 
     # -- 读 ------------------------------------------------------------------ #

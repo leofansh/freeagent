@@ -46,6 +46,9 @@ from typing import IO, Any, Mapping, Sequence
 
 from ..domain import ValidationError
 from .openmos import OpenMosClient, OpenMosConfig, OpenMosError
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "CatalogTools",
@@ -383,6 +386,7 @@ def serve(tools: CatalogTools, stdin: IO[str], stdout: IO[str]) -> None:
         try:
             message = json.loads(line)
         except json.JSONDecodeError as exc:
+            log.warning("【serve】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             response: dict[str, Any] | None = _error(None, -32700, f"不是 JSON：{exc}")
         else:
             if not isinstance(message, Mapping):

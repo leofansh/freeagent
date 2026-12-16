@@ -34,18 +34,24 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
+import logging
+
+log = logging.getLogger(__name__)
 
 try:  # 可选 extra：pip install ".[docs]"
     import openpyxl
-except ImportError:  # pragma: no cover - 取决于装没装 extra
+except ImportError as exc:  # pragma: no cover - 取决于装没装 extra
+    log.warning("【doc_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
     openpyxl = None
 try:
     import docx as _docx
-except ImportError:  # pragma: no cover
+except ImportError as exc:  # pragma: no cover
+    log.warning("【doc_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
     _docx = None
 try:
     from pypdf import PdfReader
-except ImportError:  # pragma: no cover
+except ImportError as exc:  # pragma: no cover
+    log.warning("【doc_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
     PdfReader = None
 
 __all__ = ["DocText", "extract", "suffix_of", "install_hint", "SUPPORTED_SUFFIXES",
@@ -316,7 +322,8 @@ def _pdf_text(path: Path, max_chars: int) -> tuple[str, str]:
         # 真要密码的就回原因 —— 猜密码不是这个模块的事。
         try:
             opened = bool(reader.decrypt(""))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【_pdf_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             opened = False
         if not opened:
             return "", "这个 PDF 加了密，读不出文字。去掉密码再发一次。"
@@ -326,7 +333,8 @@ def _pdf_text(path: Path, max_chars: int) -> tuple[str, str]:
     for page in reader.pages:
         try:
             text = page.extract_text() or ""
-        except Exception:  # noqa: BLE001 - 单页坏不该让整份读不出
+        except Exception as exc:  # noqa: BLE001 - 单页坏不该让整份读不出
+            log.warning("【_pdf_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
         if text.strip():
             chunks.append(text)
@@ -355,6 +363,7 @@ def _plain_text(path: Path) -> tuple[str, str]:
     for encoding in ("utf-8-sig", "gb18030"):
         try:
             return raw.decode(encoding), ""
-        except UnicodeDecodeError:
+        except UnicodeDecodeError as exc:
+            log.warning("【_plain_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
     return raw.decode("utf-8", "replace"), ""

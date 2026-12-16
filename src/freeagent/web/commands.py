@@ -23,6 +23,9 @@ import io
 from ..app import App
 from ..cli.app import CHANNEL_WEB, MODE_BUILD, Repl, _ChannelCtx
 from . import serialize_api
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["WEB_CHAT_ID", "command_payload", "is_planning"]
 
@@ -64,7 +67,8 @@ def _web_repl(app: App):
         # 建好就把上一轮攒的计划读回来 —— 浏览器关掉再开也算数。
         try:
             repl.restore_plan()
-        except Exception:  # noqa: BLE001 - 读不回来就当没在规划
+        except Exception as exc:  # noqa: BLE001 - 读不回来就当没在规划
+            log.warning("【_web_repl】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
         app.web_repl = repl
     return repl

@@ -39,6 +39,9 @@ from pathlib import Path
 
 from .paths import state_dir
 from .web.server import DEFAULT_HOST, DEFAULT_PORT, create_server
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["main", "window_command", "find_browser", "probe_running"]
 
@@ -54,8 +57,9 @@ def _log(message: str) -> None:
         home.mkdir(parents=True, exist_ok=True)
         with open(home / LOG_NAME, "a", encoding="utf-8") as fh:
             fh.write(f"{stamp} {message}\n")
-    except OSError:
+    except OSError as exc:
         # 日志写不进去也不能反过来挡住服务；静默降级是这里唯一可接受的。
+        log.warning("【_log】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         pass
 
 
@@ -77,7 +81,8 @@ def _bind_stdio() -> None:
         home = state_dir()
         home.mkdir(parents=True, exist_ok=True)
         stream = open(home / LOG_NAME, "a", encoding="utf-8", buffering=1)
-    except OSError:
+    except OSError as exc:
+        log.warning("【_bind_stdio】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return  # 连日志都开不了：保持 None，但至少不在这里再抛一次
     if sys.stdout is None:
         sys.stdout = stream
@@ -110,7 +115,8 @@ def find_browser() -> Path | None:
         try:
             if path.is_file():
                 return path
-        except OSError:
+        except OSError as exc:
+            log.warning("【find_browser】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
     return None
 
@@ -154,6 +160,7 @@ def _open(exe: Path, url: str) -> subprocess.Popen | None:
     try:
         return subprocess.Popen(window_command(exe, url, profile))
     except OSError as exc:
+        log.warning("【_open】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         _log(f"窗口没起来：{exc}")
         return None
 
@@ -193,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         daily_backup(db_path_of(app.conn))
     except Exception as exc:  # noqa: BLE001
+        log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         _log(f"今日备份没能执行：{exc}")
 
     try:
@@ -211,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while thread.is_alive():
                 time.sleep(0.5)
-        except KeyboardInterrupt:  # pragma: no cover
+        except KeyboardInterrupt as exc:  # pragma: no cover
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
         server.shutdown()
         app.close()
@@ -227,11 +236,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             webbrowser.open(url)
         except Exception as exc:  # noqa: BLE001
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             _log(f"默认浏览器也没起来：{exc}")
         try:
             while thread.is_alive():
                 time.sleep(0.5)
-        except KeyboardInterrupt:  # pragma: no cover
+        except KeyboardInterrupt as exc:  # pragma: no cover
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
         server.shutdown()
         app.close()

@@ -39,6 +39,9 @@ from collections.abc import Sequence
 from .chat import ChatReply, ChatReplyKind
 from .intent import GREETING_REPLY, is_greeting
 from .skills import SKILLS
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "CAPABILITY_TOPICS",
@@ -270,7 +273,8 @@ class CapabilityRouter:
             # ``TypeError: unhashable``（踩过一次）。
             if not isinstance(picked, str):
                 return None
-        except Exception:
+        except Exception as exc:
+            log.warning("【_ask_llm】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
         return picked if picked in _TOPIC_NAMES else None
 
@@ -325,7 +329,8 @@ class CapabilityRouter:
             picked = self._llm.select_view(text, self.FALLBACK_ACTIONS)
             if not isinstance(picked, str):
                 return None
-        except Exception:
+        except Exception as exc:
+            log.warning("【_ask_action】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
         return picked if picked in ("describe", "howto", "authorize", "none") else None
 
@@ -353,7 +358,8 @@ class CapabilityRouter:
             return None
         try:
             out = phrase(facts, tone=tone)
-        except Exception:
+        except Exception as exc:
+            log.warning("【_phrase】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
         return out if isinstance(out, str) and out.strip() else None
 

@@ -36,6 +36,9 @@ from typing import Any
 from ..app import App
 from ..paths import state_dir
 from .reset import DAILY_TAG, db_path_of
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "MachineView", "RootFact", "RecentFact", "BackupFact", "DbFact", "collect",
@@ -134,7 +137,8 @@ def _roots(app: App, notes: list[str]) -> list[RootFact]:
         seen.add(key)
         try:
             exists = pathlib.Path(path).exists()
-        except OSError:
+        except OSError as exc:
+            log.warning("【_roots】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             exists = False
         out.append(RootFact(path=path, kind=kind, exists=exists))
 
@@ -146,11 +150,13 @@ def _roots(app: App, notes: list[str]) -> list[RootFact]:
             for row in repo.list_all():
                 add(str(row.get("directory") or ""), "工作区")
         except Exception as exc:  # noqa: BLE001 - 一块失败不该拖垮整页
+            log.warning("【_roots】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             notes.append(f"工作区目录读不出来：{exc}")
     try:
         add(str(state_dir(getattr(getattr(app, "config", None), "home", None))),
             "数据目录")
     except Exception as exc:  # noqa: BLE001
+        log.warning("【_roots】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"数据目录读不出来：{exc}")
     return out
 
@@ -178,7 +184,8 @@ def _recent_in(directory: str, *, days: int, now: float) -> RecentFact:
         try:
             with os.scandir(here) as it:
                 entries = list(it)
-        except OSError:
+        except OSError as exc:
+            log.warning("【_recent_in】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             unreadable += 1
             continue
         for entry in entries:
@@ -198,7 +205,8 @@ def _recent_in(directory: str, *, days: int, now: float) -> RecentFact:
                 elif entry.is_file(follow_symlinks=False):
                     if entry.stat().st_mtime >= cutoff:
                         files += 1
-            except OSError:
+            except OSError as exc:
+                log.warning("【_recent_in】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 unreadable += 1
         if entry_cut:
             break
@@ -234,6 +242,7 @@ def _backups(app: App, notes: list[str], *, today: date | None = None) -> Backup
     try:
         db_path = db_path_of(app.conn)
     except Exception as exc:  # noqa: BLE001
+        log.warning("【_backups】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"库路径问不出来，备份情况读不到：{exc}")
         return None
     days: set[str] = set()
@@ -255,6 +264,7 @@ def _backups(app: App, notes: list[str], *, today: date | None = None) -> Backup
             if stamp >= latest_at:
                 latest, latest_at = day, stamp
     except OSError as exc:  # noqa: BLE001
+        log.warning("【_backups】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"备份目录读不出来：{exc}")
         return None
     day_today = today or date.today()
@@ -290,6 +300,7 @@ def _db(app: App, notes: list[str]) -> DbFact | None:
     try:
         db_path = db_path_of(app.conn)
     except Exception as exc:  # noqa: BLE001
+        log.warning("【_db】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"库路径问不出来：{exc}")
         return None
     parts = [db_path] + [db_path.with_name(db_path.name + suffix)
@@ -301,7 +312,8 @@ def _db(app: App, notes: list[str]) -> DbFact | None:
     for part in parts:
         try:
             stat = part.stat()
-        except OSError:
+        except OSError as exc:
+            log.warning("【_db】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
         found = True
         size += stat.st_size

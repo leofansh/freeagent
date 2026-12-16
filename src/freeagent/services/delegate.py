@@ -31,6 +31,9 @@ from typing import Callable, Sequence
 from ..domain import ORIGIN_CAPTURED, FreeAgentError, RecordType, Task
 from ..domain.models import Task as DomainTask
 from ..domain.models import TaskRecord
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "DelegationPolicy",
@@ -189,7 +192,8 @@ def check_project_allowed(
             return resolved
         try:
             resolved.relative_to(root)
-        except ValueError:
+        except ValueError as exc:
+            log.warning("【check_project_allowed】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
         return resolved
     raise FreeAgentError(
@@ -947,7 +951,8 @@ def parse_opencode_output(stdout: str) -> DispatchOutcome:
             continue
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            log.warning("【parse_opencode_output】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue                      # 脏行直接跳过，不猜
         if not isinstance(event, dict):
             continue

@@ -14,6 +14,9 @@ from __future__ import annotations
 import re
 from datetime import date, datetime, time, timedelta
 from typing import NamedTuple
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "RecurringSpec",
@@ -138,7 +141,8 @@ def parse_date_expr(text: str, today: date) -> date | None:
     if iso:
         try:
             return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
-        except ValueError:
+        except ValueError as exc:
+            log.warning("【parse_date_expr】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             return None
 
     for token, offset in _DATE_TOKENS:
@@ -154,7 +158,8 @@ def parse_date_expr(text: str, today: date) -> date | None:
         for year in (today.year, today.year + 1):
             try:
                 candidate = date(year, month, day)
-            except ValueError:
+            except ValueError as exc:
+                log.warning("【parse_date_expr】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 return None
             if candidate >= today - timedelta(days=1):
                 return candidate

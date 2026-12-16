@@ -34,6 +34,9 @@ from ..app import App
 from ..cli.app import CHANNEL_WEB
 from ..domain import FreeAgentError
 from .commands import WEB_CHAT_ID
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "session_new", "session_rename", "session_use", "session_archive",
@@ -212,5 +215,6 @@ def _forget(app: App) -> None:
         return
     try:
         repl.switch_conversation()
-    except Exception:  # noqa: BLE001 - 接不上状态不该让写操作失败
+    except Exception as exc:  # noqa: BLE001 - 接不上状态不该让写操作失败
+        log.warning("【_forget】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         pass

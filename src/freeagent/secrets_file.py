@@ -36,6 +36,9 @@ import re
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "SecretFile",
@@ -147,7 +150,8 @@ class SecretFile:
         # 先读现有内容（未提及的键原样保留），再覆盖要改的。
         try:
             existing = self.path.read_text(encoding="utf-8-sig", errors="replace")
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as exc:
+            log.warning("【write】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             existing = ""
         lines = self._sanitize(existing.splitlines())
 
@@ -189,7 +193,8 @@ class SecretFile:
         original_mode = None
         try:
             original_mode = self.path.stat().st_mode
-        except OSError:
+        except OSError as exc:
+            log.warning("【write】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
         fd, tmp = tempfile.mkstemp(
             dir=str(self.path.parent), suffix=".tmp", prefix="secrets_"
@@ -203,7 +208,8 @@ class SecretFile:
         except OSError:
             try:
                 os.unlink(tmp)
-            except OSError:
+            except OSError as exc:
+                log.warning("【write】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 pass
             raise
         return self.path

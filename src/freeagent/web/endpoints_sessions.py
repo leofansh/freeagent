@@ -25,6 +25,9 @@ from typing import Any
 
 from ..app import App
 from ..services.conversation_log import CHANNEL_LABELS
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["sessions"]
 
@@ -50,7 +53,8 @@ def sessions(app: App, query: dict[str, list[str]]) -> dict[str, Any]:
     """
     try:
         limit = int((query.get("limit") or ["30"])[0])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        log.warning("【sessions】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         limit = 30
     limit = max(1, min(limit, MAX_ITEMS))
     with_archived = (query.get("all") or [""])[0] in ("1", "all", "true")

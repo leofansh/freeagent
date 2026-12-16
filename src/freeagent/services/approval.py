@@ -36,6 +36,9 @@ import shlex
 import uuid
 from dataclasses import dataclass
 from typing import Callable, Literal, Sequence
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "Decision",
@@ -217,7 +220,8 @@ def matches_exactly(allowed: set[str], command: str) -> bool:
         try:
             if shlex.split(entry) == want:
                 return True
-        except ValueError:
+        except ValueError as exc:
+            log.warning("【matches_exactly】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             continue
     return False
 
@@ -239,7 +243,8 @@ def check_command(
             try:
                 if shlex.split(entry) == shlex.split(command):
                     return False, f"被显式拒绝（地板规则，优先于白名单）"
-            except ValueError:
+            except ValueError as exc:
+                log.warning("【check_command】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                 if entry == command:
                     return False, "被显式拒绝（地板规则，优先于白名单）"
     blocked, why = command_is_blocked(command)

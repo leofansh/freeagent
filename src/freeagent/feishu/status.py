@@ -25,6 +25,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+log = logging.getLogger(__name__)
+
 __all__ = [
     "STATUS_FILE_NAME",
     "STALE_AFTER_SECONDS",
@@ -77,11 +79,13 @@ def write_status(path: Path, payload: dict[str, Any]) -> None:
             encoding="utf-8",
         )
         os.replace(tmp, path)          # 原子：要么旧的完整内容，要么新的
-    except OSError:
+    except OSError as exc:
         # 清理半截文件，别留下垃圾
+        log.warning("【write_status】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         try:
             tmp.unlink(missing_ok=True)
-        except OSError:
+        except OSError as exc:
+            log.warning("【write_status】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
 
 
@@ -93,12 +97,14 @@ def read_status(path: Path) -> dict[str, Any] | None:
     """
     try:
         raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("【read_status】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         # 半截文件（写盘途中被强杀）不该让界面报错 —— 当「陈旧」处理即可。
+        log.warning("【read_status】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     if not isinstance(data, dict):
         return None

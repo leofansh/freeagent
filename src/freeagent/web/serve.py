@@ -11,6 +11,9 @@ from pathlib import Path
 
 from ..app import build_app
 from .server import DEFAULT_HOST, DEFAULT_PORT, create_server
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = ["serve"]
 
@@ -38,6 +41,7 @@ def serve(
     try:
         daily_backup(db_path_of(app.conn))
     except Exception as exc:  # noqa: BLE001 - 备份失败绝不挡住 Web 启动
+        log.warning("【serve】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         print(f"⚠ 今日备份没能执行（{exc}）；功能不受影响，明天会再试。")
     server = create_server(app, host, port)
     url = f"http://{host}:{server.server_address[1]}/"
@@ -50,7 +54,8 @@ def serve(
 
         try:
             webbrowser.open(url)
-        except Exception:  # noqa: BLE001 - 打不开浏览器不是致命错误
+        except Exception as exc:  # noqa: BLE001 - 打不开浏览器不是致命错误
+            log.warning("【serve】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass
     # Windows 上 Ctrl+Break 触发的是 SIGBREAK，而 **CPython 默认不给它装
     # handler** —— 结果是 ``TerminateProcess``：``finally`` 不跑、
@@ -61,11 +66,13 @@ def serve(
     if hasattr(signal, "SIGBREAK"):
         try:
             signal.signal(signal.SIGBREAK, _interrupt)
-        except (ValueError, OSError):
+        except (ValueError, OSError) as exc:
+            log.warning("【serve】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             pass  # 非主线程 / 受限环境（如被嵌入宿主）：退化回原来的行为
     try:
         server.serve_forever()
-    except KeyboardInterrupt:  # pragma: no cover
+    except KeyboardInterrupt as exc:  # pragma: no cover
+        log.warning("【serve】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         print("\n已停止。")
     finally:
         server.server_close()

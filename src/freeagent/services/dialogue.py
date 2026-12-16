@@ -36,10 +36,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Mapping, Sequence
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "MOVES",
@@ -75,6 +78,10 @@ MOVES = (
 #: 不该闭在名词上。**
 SCOPES = (
     "today",          # 今天要动的事
+    # 明天排着的事（V1.393）。没有这一格时，模型把「明天上午有什么」判成
+    # scope=today —— 闭集里最接近的就是今天，它没得选。规则层那条词表
+    # 改好了，模型这条路照样答今天：**闭集缺一格，等于把「答错」写进接口**。
+    "tomorrow",
     "week",           # 今天起七天
     "next_week",      # 下周一~周日（V1.377：问「下周」时 week 答的是这周，范围就错了）
     "waiting",        # 我在等别人什么
@@ -94,6 +101,7 @@ ASPECTS = ("due", "progress", "why")
 #: 不是服务端的分支**。
 _LEGACY_VIEWS = {
     "today": ("show", "today", ""),
+    "tomorrow": ("show", "tomorrow", ""),
     "week": ("show", "week", ""),
     "next_week": ("show", "next_week", ""),
     "waiting": ("show", "waiting", ""),
@@ -151,6 +159,9 @@ _NEEDS_TARGET = frozenset({"complete", "drop", "reschedule", "delete"})
 #: 第二次分叉 —— 那正是 V1.338 花一整版收掉的东西。
 VIEW_PHRASE = {
     "today": "今天该做什么",
+    # V1.393：模型选 tomorrow 时用这句话去渲染 —— 它要能命中
+    # ``_TOMORROW_WORDS`` + ``_TOMORROW_ASKS``，否则会掉进今天兜底。
+    "tomorrow": "明天有什么安排",
     "week": "这周我得盯哪几件事",
     # V1.377：week 的范围是「今天起七天」，问「下周有什么安排」时它答的
     # 是这周剩下的日子 —— 内容没错，范围错了，而回执读起来完全正常。
@@ -232,6 +243,10 @@ def build_messages(
         f"今天是 {today.isoformat()}（{_weekday(today)}）。",
         "你能做的事（每一格是一个**动作**）：" + "、".join(MOVES) + "。",
         "show 是「看点什么」，配一个范围 scope：" + "、".join(SCOPES) + "。",
+        # 一句白话说清 tomorrow 与 today 的区别（V1.393）：闭集里只列名字时，
+        # 模型把「明天上午有什么」判成 today —— 它选的不是最接近的格，而是
+        # 唯一看得懂的格。
+        "问「明天」用 scope=tomorrow，问「今天」才用 today；两者不是一回事。",
         "scope=task 是「问某一件」，再配一个方面 aspect：" + "、".join(ASPECTS) + "。",
         "未结束的事务（id 前 8 位｜标题｜排期｜状态）：",
     ]
@@ -321,9 +336,14 @@ def parse_plan(payload: object, *, open_tasks: Sequence[Any]) -> TurnPlan | None
         # 旧名字照接（V1.348）：提示词换了，模型的旧习惯与老测试不会一夜消失。
         verb, scope, aspect = _LEGACY_VIEWS[move]
     elif move == "show":
-        # 只收闭集里的范围；给了个没见过的范围就当「今天」，不硬猜。
+        # 只收闭集里的范围（V1.394：**不认识的格不再静默当成今天**）。
+        # 原先这里写 ``scope = "today"``。那正是「问明天答今天」的根：模型
+        # 想说的那一格不在闭集里，它就落到最接近的今天，然后回执读起来
+        # 完全正常、测试全绿、没人报错。**把答错写进接口，比答不出来贵**。
+        # 现在交回上层：``None`` 会让它走规则链，再不行就问一句人话。
         if scope not in SCOPES:
-            scope = "today"
+            log.warning("模型给的 scope 不在闭集里：%r（闭集 %s）", scope, SCOPES)
+            return None
         if scope == "task":
             aspect = aspect if aspect in ASPECTS else "progress"
         else:
@@ -349,6 +369,9 @@ def parse_plan(payload: object, *, open_tasks: Sequence[Any]) -> TurnPlan | None
         try:
             when = date.fromisoformat(raw_when.strip()[:10])
         except ValueError:
+            # 模型给了个「哪天」但解析不出（V1.394 起留痕）。原先静默落 None，
+            # 于是「改到周四」可能既没改、回执也不提日子不对。
+            log.warning("模型的 when 解析不出：%r", raw_when)
             when = None
 
     reply = payload.get("reply")
@@ -371,6 +394,7 @@ def parse_plan(payload: object, *, open_tasks: Sequence[Any]) -> TurnPlan | None
         try:
             confidence = float(raw_confidence)
         except (TypeError, ValueError):
+            log.warning("模型给的 confidence 不是数：%r", raw_confidence)
             confidence = 0.0
 
     # 「同一句话里的另外几件」（V1.352）。只收字符串，空串与非字符串一律丢；
@@ -488,6 +512,7 @@ def build_speak_messages(
     asked: str = "",
     hint: str = "",
     clarify: bool = False,
+    again: str = "",
 ) -> tuple[str, str]:
     """拼「把这一屏事实说出来」的那次调用。
 
@@ -500,6 +525,10 @@ def build_speak_messages(
 
     两种都支持是有意的：10 个渲染口一次全改不现实，能先转表的那几个先转，
     其余仍旧递句子 —— 表是更好的原料，不是必须的前置条件。
+
+    ``again``（V1.396）是**第二遍**才有的：第一遍没过自检，把没过的地方
+    用白话点出来再说一次。它只说「哪里不行」，不给判据细节 —— 给了就变成
+    应试：模型会学着绕开那几个词，而事实上的错还在。
     """
     system = SPEAK_SYSTEM + (_CLARIFY_RULES if clarify else "")
     user = f"他问的是：「{asked}」\n\n" if asked else ""
@@ -511,4 +540,9 @@ def build_speak_messages(
         )
     if hint:
         user += f"\n\n（可提的一句建议：{hint}）"
+    if again:
+        user += (
+            f"\n\n上一遍这几处不行：「{again}」。"
+            "按事实重说一遍，别绕开问题，也别为了绕过检查把话说短。"
+        )
     return system, user

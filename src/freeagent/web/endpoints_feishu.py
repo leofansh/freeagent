@@ -21,6 +21,9 @@ from pathlib import Path
 from ..app import App
 from ..feishu.secret_store import read_env
 from ..feishu.status import STALE_AFTER_SECONDS, is_stale, read_status, status_path
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "feishu_status",
@@ -161,7 +164,8 @@ def feishu_log(app: App, query: dict[str, list[str]]) -> dict[str, object]:
     path = _log_path(app)
     try:
         want = int((query.get("lines") or [LOG_TAIL_DEFAULT])[0])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        log.warning("【feishu_log】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         want = LOG_TAIL_DEFAULT
     want = max(1, min(want, LOG_TAIL_MAX))
 

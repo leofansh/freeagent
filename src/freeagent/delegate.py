@@ -206,7 +206,8 @@ def _detect_major_by_version_flag(command: str) -> int | None:
             timeout=20,
             shell=False,
         )
-    except (OSError, _sp.TimeoutExpired):
+    except (OSError, _sp.TimeoutExpired) as exc:
+        log.warning("【_detect_major_by_version_flag】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
     return parse_major_version(f"{proc.stdout or ''}\n{proc.stderr or ''}")
 
@@ -685,6 +686,7 @@ def run_once_with_tool_gate(
                             progress_repo=_TaskRepoProgress(app.task_repo),
                         )
                 except FreeAgentError as exc:
+                    log.warning("【run_once_with_tool_gate】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
                     outcome = DispatchOutcome(
                         ok=False, summary=f"白名单拒绝：{exc}"
                     )
@@ -2668,7 +2670,8 @@ def _record_result(app, task, outcome: DispatchOutcome) -> None:
         #    计数因此失去意义 —— 而「这类错我犯过 5 次」正是用户要的。
         try:
             err = classify_engine_error(json.loads(detail_text))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
+            log.warning("【_record_result】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             err = None
         if err is not None and err.is_known:
             error_kind = err.kind
@@ -2870,12 +2873,14 @@ def main(argv: list[str] | None = None) -> int:
             from .feishu.config import load_config
             from .feishu.sender import FeishuSender
         except ImportError as exc:  # pragma: no cover - 装了 [feishu] 就有
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             print(f"⚠ 飞书通道不可用（{exc}）—— 委派闸门无法发卡，故不派发任何委派")
             return None
         try:
             cfg = load_config()
             cfg.check_ready()
         except Exception as exc:  # noqa: BLE001 - 配置错也要给出可读原因
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             print(f"⚠ 飞书配置不可用（{exc}）—— 委派闸门无法发卡，故不派发任何委派")
             return None
         approver = pick_approver(cfg.allowed_users)
@@ -2920,6 +2925,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg.check_ready()
             return FeishuSender(cfg)
         except Exception as exc:  # noqa: BLE001
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             print(f"⚠ 飞书通道不可用（{exc}）—— 执行期授权需要人逐次批准，故不派发")
             return None
 
@@ -2982,7 +2988,8 @@ def main(argv: list[str] | None = None) -> int:
             while True:
                 time.sleep(args.watch)
                 once()
-        except KeyboardInterrupt:
+        except KeyboardInterrupt as exc:
+            log.warning("【main】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             print("\n已停止。")
     return 0
 

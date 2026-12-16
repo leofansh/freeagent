@@ -39,6 +39,9 @@ from typing import Any
 from ..app import App
 from ..paths import state_dir
 from . import machine
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "HarnessView", "ProjectFact", "RuleFact", "MemoryItem", "view",
@@ -128,6 +131,7 @@ def _rule_fact(directory: str) -> RuleFact | None:
             lines = None
             note = f"只读了前 {RULE_READ_BYTES // 1024} KB，行数没数完"
     except OSError as exc:
+        log.warning("【_rule_fact】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         note = f"读不出来：{exc}"
     updated = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
     return RuleFact(path=str(path), exists=True, lines=lines,
@@ -151,7 +155,8 @@ def _projects(app: App, notes: list[str]) -> list[ProjectFact]:
         try:
             turns = (turns_repo.count_by_directory(directory)
                      if turns_repo is not None else None)
-        except Exception:  # noqa: BLE001 - 轮次数是附加项，读不到就 None
+        except Exception as exc:  # noqa: BLE001 - 轮次数是附加项，读不到就 None
+            log.warning("【_projects】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
             turns = None
         out.append(ProjectFact(
             id=str(row.get("id") or ""),
@@ -193,14 +198,17 @@ def _workload(app: App, notes: list[str]) -> dict[str, int]:
         tasks = app.task_repo.list_all()
         out["open_tasks"] = len([t for t in tasks if t.is_open])
     except Exception as exc:  # noqa: BLE001
+        log.warning("【_workload】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"未结束事务数读不出来：{exc}")
     try:
         out["open_promises"] = int(app.promise.open_count())
     except Exception as exc:  # noqa: BLE001
+        log.warning("【_workload】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"未兑现承诺数读不出来：{exc}")
     try:
         out["pending"] = int(app.pending.count())
     except Exception as exc:  # noqa: BLE001
+        log.warning("【_workload】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"待处理条数读不出来：{exc}")
     return out
 
@@ -222,13 +230,15 @@ def _settings(app: App, mode: str) -> dict[str, Any]:
     config = getattr(app, "config", None)
     try:
         configured = bool(config.has_credentials) if config is not None else None
-    except Exception:  # noqa: BLE001 - 凭据判定失败就如实 unknown
+    except Exception as exc:  # noqa: BLE001 - 凭据判定失败就如实 unknown
+        log.warning("【_settings】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         configured = None
     try:
         # 传 ``config.home``：装配里它已是状态目录（``--db`` 的父目录），
         # 不传会回 ``~/.steward`` —— 测试与多实例下就报错路径了。
         data_dir = str(state_dir(getattr(config, "home", None)))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("【_settings】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         data_dir = ""
     return {
         "provider": app.llm_name,
@@ -253,6 +263,7 @@ def _build(app: App, mode: str, notes: list[str]) -> HarnessView:
     try:
         machine_block = machine.as_dict(machine.collect(app, notes))
     except Exception as exc:  # noqa: BLE001 - 一块失败不该拖垮整页
+        log.warning("【_build】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         notes.append(f"电脑事实读不出来：{exc}")
         machine_block = {}
     return HarnessView(

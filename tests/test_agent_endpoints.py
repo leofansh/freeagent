@@ -503,9 +503,12 @@ class TestTurnsList:
         data = endpoints_agent.agent_turns_list(
             _app(tmp_path, _TurnsWithHistory(views)), {"limit": ["999"]})
         assert len(data["turns"]) == 30, "上限应被夹到 50 以内，而不是报错"
-        data = endpoints_agent.agent_turns_list(
-            _app(tmp_path, _TurnsWithHistory(views)), {"limit": ["abc"]})
-        assert len(data["turns"]) == 20, "读不懂的 limit 回落到 20，不猜"
+        # V1.395 有意改写：读不懂的 limit 不再静默落回 20 —— 落回 20 的症状是
+        # 用户传了 ?limit=abc，看到「只有 20 条」却不知道为什么。参数错就报
+        # （server 把它翻成 HTTP 400）。
+        with pytest.raises(FreeAgentError):
+            endpoints_agent.agent_turns_list(
+                _app(tmp_path, _TurnsWithHistory(views)), {"limit": ["abc"]})
 
 
 class TestFootprint:

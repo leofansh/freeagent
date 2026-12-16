@@ -75,6 +75,9 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .tool_evidence import ToolEvidence, tool_evidence
+import logging
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "AskOutcome",
@@ -154,7 +157,8 @@ def _resolve_target(target: str, project: Path) -> Path | None:
         if not path.is_absolute():
             path = project / path
         return path if path.exists() else None
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        log.warning("【_resolve_target】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return None
 
 
@@ -425,5 +429,6 @@ def _abort_quietly(oc: Any, session_id: str) -> None:
     """
     try:
         oc.abort(session_id)
-    except Exception:  # noqa: BLE001 - 中止是尽力而为，不改变结论
+    except Exception as exc:  # noqa: BLE001 - 中止是尽力而为，不改变结论
+        log.warning("【_abort_quietly】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         pass
