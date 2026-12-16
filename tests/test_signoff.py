@@ -30,6 +30,31 @@ def _task(app: App, title: str, *, schedule: date | None = None, reminder=None):
     return task
 
 
+class TestTheButtonIsThere:
+    """收工回执问「要不要今晚先排一下」，就得给一枚能点的那句话（V1.419）。"""
+
+    def test_手上有今天没弄完的就给都挪到明天(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "btn.db", datetime(2026, 12, 16, 18, 0))
+        try:
+            _task(app, "把报价单发给财务", schedule=date(2026, 12, 16))
+            reply = app.chat.signoff("今天就这样，我先走了")
+            assert reply is not None
+            assert reply.suggestions and reply.suggestions[0] == "都挪到明天", (
+                reply.suggestions
+            )
+        finally:
+            app.close()
+
+    def test_手上是空的不给这枚按钮(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "btn2.db", datetime(2026, 12, 16, 18, 0))
+        try:
+            reply = app.chat.signoff("今天就这样")
+            assert reply is not None
+            assert "都挪到明天" not in (reply.suggestions or ()), reply.suggestions
+        finally:
+            app.close()
+
+
 class TestTheSignOff:
     def test_说清今天成了哪几件和明天第一件(self, tmp_path: Path) -> None:
         app = _build(tmp_path / "a.db", datetime(2026, 12, 16, 18, 0))

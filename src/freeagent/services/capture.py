@@ -252,6 +252,11 @@ def _strip_when_prefix(text: str) -> str:
             ):
                 continue
             candidate = rest.lstrip("，,、：: 　")
+            # 「今天之内把材料给财务」（V1.419 真机）：日子被剥掉，剩下的
+            # 「之内」留在标题里，清单上读作「之内把材料给财务」——
+            # 那两个字和「前」「为止」是一类，都是时间壳，不是事情。
+            candidate = re.sub(r"^(?:之内|以内|以前|之前|当天)", "", candidate)
+            candidate = candidate.lstrip("，,、：: 　")
             if len(candidate) >= _MIN_RECURRING_TITLE:
                 current = candidate
     if current.startswith("的"):

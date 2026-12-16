@@ -75,6 +75,16 @@ class TestTheHalfDayIsATime:
         finally:
             app.close()
 
+    def test_今天之内那个之内不许留在标题里(self) -> None:
+        # 真机（V1.419）：「今天之内把材料给财务」剥掉日子后标题成了
+        # 「之内把材料给财务」—— 那两个字是时间壳，不是事情。
+        from freeagent.services.capture import _strip_when_prefix
+
+        assert _strip_when_prefix("今天之内把材料给财务") == "把材料给财务"
+        assert _strip_when_prefix("明天以前把材料给财务") == "把材料给财务"
+        # 只剩时间壳时整条退回，不许交出空标题
+        assert _strip_when_prefix("今天之内") == "今天之内"
+
     def test_两张表_交期读末尾_提醒读开头(self) -> None:
         assert half_day_clock("明天上午给财务") == time(12, 0)
         assert half_day_clock("明天上午给财务", reminder=True) == time(9, 0)

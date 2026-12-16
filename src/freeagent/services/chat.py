@@ -4602,11 +4602,25 @@ class ChatService:
         if open_tasks:
             head += f"\n（手上还有 {len(open_tasks)} 件没结束，明天接着说。）"
             facts.append(("手上还剩", f"{len(open_tasks)} 件"))
+        # 「要不要今晚先排一下」这句话在 V1.414 只是**问**，没有一条能回答
+        # 它的路（V1.418 才补上批量改期）。会做的动作要摆成按钮，
+        # 别让人去背一句话（V1.231）——所以手上还有今天没弄完的，就把
+        # 「都挪到明天」放在第一枚。
+        carried = [
+            t
+            for t in open_tasks
+            if t.scheduled_for is not None and t.scheduled_for <= today
+        ]
+        if carried:
+            suggestions = ("都挪到明天", "明天该做什么", "这周我做了什么")
+            facts.append(("今天没弄完", f"{len(carried)} 件"))
+        else:
+            suggestions = ("明天该做什么", "这周我做了什么")
         return self._maybe_voice(
             ChatReply(
                 ChatReplyKind.ANSWER,
                 head,
-                suggestions=("明天该做什么", "这周我做了什么"),
+                suggestions=suggestions,
                 facts=tuple(facts),
                 generated_at=today.isoformat(),
             ),
@@ -4702,11 +4716,21 @@ class ChatService:
             else:
                 head += "\n手上是空的，今天没有下一件。"
                 facts.append(("手上还剩", "没有"))
+        # 同一枚按钮（V1.419）：回来时手上还压着今天的活，最可能要说的就是
+        # 「都挪到明天」；会做的事摆成按钮，不问拼写。
+        carried = [
+            t
+            for t in open_tasks
+            if t.scheduled_for is not None and t.scheduled_for <= today
+        ]
+        suggestions = ("今天该做什么", "有什么提醒")
+        if carried:
+            suggestions = ("都挪到明天",) + suggestions
         return self._maybe_voice(
             ChatReply(
                 ChatReplyKind.ANSWER,
                 head,
-                suggestions=("今天该做什么", "有什么提醒"),
+                suggestions=suggestions,
                 facts=tuple(facts),
                 generated_at=today.isoformat(),
             ),
