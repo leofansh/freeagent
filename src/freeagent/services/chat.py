@@ -1095,6 +1095,22 @@ def _drops_the_deadline(spoken: str, facts) -> bool:
 _ALREADY_HAD_SPOKEN = ("已经在册上", "已在册上", "早就在册", "本来就在册", "不用再记")
 
 
+#: 「这条已经记下了」的说法（V1.416）。记事回执里必须有这样一句 ——
+#: 真机（第九批复跑）「后天下午三点把材料发给财务，周五前必须给到」的
+#: 回执是「…到点我会提醒你，后天前得弄完。这条我放到默认脉络里了。」：
+#: 话都不错，但**没有一句在确认已经记下**，老板扫一眼只会以为在复述。
+_RECORDED_SPOKEN = ("记下", "记好", "记上", "记住", "记一笔", "已经记")
+
+
+def _says_recorded(spoken: str) -> bool:
+    return any(w in spoken for w in _RECORDED_SPOKEN)
+
+
+def _is_a_record_receipt(facts) -> bool:
+    """事实表里有没有「记下的」那一格（= 这是记事回执，不是改期/查询）。"""
+    return any(label == "记下的" for label, _ in facts or ())
+
+
 #: 「今天到这儿」这一族收工语（V1.414）。秘书听到这句话该**小结今天、
 #: 说一句明天的头一件** —— 而不是只回「好」。判据收窄：带问号/吗/呢的
 #: 是问句（「现在能收工吗」是在问手上还剩什么），交给规则链别的闸。
@@ -1118,6 +1134,33 @@ def _looks_like_signoff(text: str) -> bool:
     if not text or any(w in text for w in _SIGNOFF_ASKING):
         return False
     return any(w in text for w in _SIGNOFF_WORDS)
+
+
+#: 「我回来了」这一族（V1.417）。秘书听这句该报**他不在的这段时间发生了什么**，
+#: 而不是回一句「欢迎回来」再问「您有什么吩咐」。
+#: 判据是**封闭集**：只认整句（去掉标点与语气词后）等于或紧接这些说法 ——
+#: 「我到了公司就把材料发给你」不是回来语，它是一件要记的事。
+_RETURN_WORDS = (
+    "我回来了",
+    "我回来啦",
+    "我回来了啊",
+    "刚回来",
+    "我刚回来",
+    "刚从外面回来",
+    "开完会了",
+    "会开完了",
+    "会议结束了",
+    "我到了",
+    "到公司了",
+)
+_RETURN_ASKING = ("？", "?", "吗", "呢", "什么", "几")
+
+
+def _looks_like_return(text: str) -> bool:
+    if not text or any(w in text for w in _RETURN_ASKING):
+        return False
+    bare = text.strip().strip("，。！!…~ ")
+    return bare in _RETURN_WORDS
 
 
 def _claims_already_had(spoken: str) -> bool:
@@ -1710,6 +1753,16 @@ class ChatService:
                     Check("吞了重复规则", not _drops_the_recurrence(spoken, reply.facts)),
                     Check("吞了钟点", not _drops_the_time(spoken, reply.facts)),
                     Check("吞了交期", not _drops_the_deadline(spoken, reply.facts)),
+                    # 记事回执必须有一句在确认「记下了」（V1.416）。第九批
+                    # 真机里那句「这条我放到默认脉络里了」读起来像在复述，
+                    # 老板扫一眼不知道到底记没记 —— 这是回执唯一不能省的半句。
+                    Check(
+                        "没说已经记下",
+                        not (
+                            _is_a_record_receipt(reply.facts)
+                            and not _says_recorded(spoken)
+                        ),
+                    ),
                     # 真机（V1.412）：「明天上午十点跟张总对预算」刚记下，回执
                     # 却说「跟张总对预算已经在册上了」—— 那是去重那条路的说法，
                     # 被模型顺着语气借过来了。他听到这话会以为**这次没记**。
@@ -2455,6 +2508,10 @@ class ChatService:
         # 该拿到的是**今天做成了什么、明天先动哪件**。
         if _looks_like_signoff(text):
             return self._answer_signoff()
+        # 「我回来了」（V1.417）：模型会答「欢迎回来，您今天还有 3 件事」——
+        # 复述一遍清单，等于没有交代他不在的这段时间。与收工语同一处闸门。
+        if _looks_like_return(text):
+            return self._answer_return(text)
         forgotten = self._forget_note(text)
         if forgotten is not None:
             return forgotten
@@ -3057,6 +3114,17 @@ class ChatService:
         if not _looks_like_signoff(text):
             return None
         return self._answer_signoff()
+
+    def returned(self, text: str) -> ChatReply | None:
+        """是「我回来了」这类回来语就给答复，否则 ``None``（V1.417）。
+
+        与 :meth:`retro` / :meth:`signoff` 同一个理由做成公共方法：**三个入口
+        都要在模型之前认出这句话**。交给模型，它会答「欢迎回来，您今天还有
+        3 件事」—— 那是复述，不是秘书开口的第一句。
+        """
+        if not _looks_like_return(text):
+            return None
+        return self._answer_return(text)
 
     def _answer_retro(self, turns: Sequence[Any] | None) -> ChatReply:
         """「昨天我们说到哪儿了」—— 复盘的是**对话**，不是事务（V1.406）。
@@ -4536,6 +4604,106 @@ class ChatService:
                 generated_at=today.isoformat(),
             ),
             asked="今天就这样",
+        )
+
+    def _answer_return(self, text: str = "我回来了") -> ChatReply:
+        """「我回来了」该听到的是**他不在的这段时间里发生了什么**（V1.417）。
+
+        秘书在老板推门进来那一分钟只该说三句：响过什么、成了什么、下一件
+        是什么。此前这句话会被模型当成寒暄或一条查询，答「欢迎回来，您今天
+        还有 3 件事」—— 复述一遍清单，等于没有交代这段时间。
+        """
+        from .receipt import speak_day
+
+        now = self._clock.now()
+        today = now.date()
+        day_start = datetime.combine(today, datetime.min.time())
+        # 与 ``_answer_signoff`` 同一个坑：窗口 ``[start, end)``，「现在」要
+        # 往后让一毫秒，否则刚刚响过/刚标完的那一条被切掉。
+        fired = self._tasks.fired_reminders(day_start, now + timedelta(milliseconds=1))
+        titles = {t.id: t.title for t in self._repo.list_all()}
+        done = [
+            t
+            for t in self._repo.list_closed_between(
+                day_start, now + timedelta(milliseconds=1)
+            )
+            if t.state is TaskState.DONE
+        ]
+        open_tasks = list(self._repo.list_open())
+        overdue = [
+            t for t in open_tasks if t.due_time is not None and t.due_time < now
+        ]
+        facts: list[tuple[str, str]] = []
+        parts: list[str] = []
+        if fired:
+            latest = fired[-1]
+            missing = titles.get(latest.task_id, "已删掉的一条")
+            parts.append(
+                f"到点提醒过 {len({r.task_id for r in fired})} 次，最近一条是"
+                f" {latest.ts:%H:%M} 的「{missing}」"
+            )
+            facts.append(("提醒过", f"{len(fired)} 次"))
+        if done:
+            parts.append(
+                "成了 " + "、".join(f"「{t.title}」" for t in done[:3])
+                + (f" 等 {len(done)} 件" if len(done) > 3 else "")
+            )
+            facts.append(("今天做完", "、".join(t.title for t in done)))
+        if not parts:
+            parts.append("没什么事，也没人找你")
+            facts.append(("这段时间", "没有新情况"))
+        head = "回来了。" + "；".join(parts) + "。"
+        if overdue:
+            head += (
+                f"\n有 {len(overdue)} 件已经逾期，最久的那件是「{overdue[0].title}」"
+                f"（{speak_day(overdue[0].due_time.date(), today)}前该交）。"
+            )
+            facts.append(("已逾期", f"{len(overdue)} 件"))
+        ahead = [
+            t
+            for t in open_tasks
+            if t.reminder_time is not None and t.reminder_time >= now
+        ]
+        ahead.sort(key=lambda t: t.reminder_time)
+        if ahead:
+            nxt = ahead[0]
+            when = f"{nxt.reminder_time:%H:%M}"
+            if nxt.reminder_time.date() != today:
+                # 真机：晚上八点说「我回来了」，下一件落在**明天** 10:00，
+                # 而当时只印了「10:00」—— 那读起来像十点还没到。
+                when = f"{speak_day(nxt.reminder_time.date(), today)} {when}"
+            head += f"\n接下来是 {when} 的「{nxt.title}」。"
+            facts.append(("下一件", f"{when} {nxt.title}"))
+        else:
+            # 没有提醒、只有交期的那一类（「下午三点跟张总对预算」）也要说
+            # 出来：真机第一版只找提醒格，于是那句成了「今天没再排钟点」，
+            # 而他手上明明有一件 15:00 得办完的事。
+            due_ahead = [
+                t for t in open_tasks if t.due_time is not None and t.due_time >= now
+            ]
+            due_ahead.sort(key=lambda t: t.due_time)
+            if due_ahead:
+                nxt = due_ahead[0]
+                when = f"{nxt.due_time:%H:%M}"
+                if nxt.due_time.date() != today:
+                    when = f"{speak_day(nxt.due_time.date(), today)} {when}"
+                head += f"\n接下来是 {when} 前得办完的「{nxt.title}」。"
+                facts.append(("下一件", f"{when} {nxt.title}"))
+            elif open_tasks:
+                head += f"\n今天没再排钟点，手上还有 {len(open_tasks)} 件。"
+                facts.append(("手上还剩", f"{len(open_tasks)} 件"))
+            else:
+                head += "\n手上是空的，今天没有下一件。"
+                facts.append(("手上还剩", "没有"))
+        return self._maybe_voice(
+            ChatReply(
+                ChatReplyKind.ANSWER,
+                head,
+                suggestions=("今天该做什么", "有什么提醒"),
+                facts=tuple(facts),
+                generated_at=today.isoformat(),
+            ),
+            asked=text,
         )
 
     def _answer_waiting(self) -> ChatReply:

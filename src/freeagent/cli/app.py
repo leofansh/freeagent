@@ -1245,6 +1245,12 @@ class Repl:
         if signoff is not None:
             self._take_reply(signoff)
             return True
+        # 「我回来了」（V1.417）：同一处闸门。不在这儿认出它，飞书上的回来语
+        # 会被记成一条叫「我回来了」的事，而老板要听的是这段时间发生了什么。
+        returned = self.app.chat.returned(text)
+        if returned is not None:
+            self._take_reply(returned)
+            return True
         # 纯致谢 / 纯应答（「谢谢」「好的」「收到」）先接住（V1.321）：
         # 它们没有可记的内容，进分类只会换来一句「放到哪个脉络」。
         # 放在能力路由**之前** —— 润滑剂不该先问模型「你想干啥」。
