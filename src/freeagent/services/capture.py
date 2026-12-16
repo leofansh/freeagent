@@ -39,7 +39,14 @@ from .receipt import recurring_words
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
     from ..domain import Task
 
-__all__ = ["Capture", "capture_task", "guess_intent", "guess_wait_target", "strip_write_prefix"]
+__all__ = [
+    "Capture",
+    "capture_task",
+    "guess_intent",
+    "guess_wait_target",
+    "same_slot",
+    "strip_write_prefix",
+]
 
 #: 说话的开场白（V1.336）：剥掉之后剩不到这么长就不剥 —— 「记住」后面
 #: 只剩三个字的话，那句开场白很可能就是内容本身。
@@ -216,6 +223,38 @@ class Capture:
     recurring: str | None = None
     #: 这句话落下来的其实是一条**已经在册上的**事（V1.383）。
     duplicate: bool = False
+
+
+def same_slot(tasks: Any, task: Any, moment: Any = None) -> Any:
+    """同一天、同一个钟点上是不是已经有别的事（V1.392）。
+
+    只判**同一刻**（截止与提醒都算「那一刻」），不判「那天太挤」，也不给
+    调度建议 —— 撞车该挪哪一件只有老板自己能定。判据窄是刻意的：多报一句
+    「你那天有三件事」就变成念报表。
+
+    放在 ``capture`` 而不是某个服务里，是因为**说话的地方有两处**：模型
+    那条路（``chat._record_facts`` 的事实表）和模板那条路（``receipt_line``）。
+    两份实现必然漂移 —— 模板那条不说，用户换个通道就再也听不到这句话。
+    """
+    if moment is None:
+        moment = getattr(task, "due_time", None) or getattr(
+            task, "reminder_time", None
+        )
+    if moment is None:
+        return None
+    moment = moment.replace(second=0, microsecond=0)
+    for other in tasks.list_open():
+        if getattr(other, "id", None) == getattr(task, "id", None):
+            continue
+        for other_moment in (
+            getattr(other, "due_time", None),
+            getattr(other, "reminder_time", None),
+        ):
+            if other_moment is not None and other_moment.replace(
+                second=0, microsecond=0
+            ) == moment:
+                return other
+    return None
 
 
 def _norm_title(title: str) -> str:

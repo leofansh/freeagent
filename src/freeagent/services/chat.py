@@ -46,7 +46,7 @@ log = logging.getLogger(__name__)
 from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
-from ..services.capture import capture_task
+from ..services.capture import capture_task, same_slot
 from ..services.mutate import (
     DONE,
     DROP,
@@ -2719,6 +2719,7 @@ class ChatService:
         # V1.338：这一句话搬进 ``services/receipt.py`` —— 飞书那条路
         # （``Repl._create``）是**第二份实现**，它一直在念「形状 / 状态 /
         # id= / /contact」这些用户用不上的东西。一句话只该有一份实现。
+        clash = same_slot(self._tasks, task, captured.due or captured.reminder)
         text = receipt_line(
             title=task.title or text.strip(),
             today=self._clock.today(),
@@ -2728,6 +2729,7 @@ class ChatService:
             due=captured.due,
             reminder=reminder,
             recurring=getattr(captured, "recurring", None),
+            clash_title=(clash.title or "") if clash is not None else "",
         )
         return self._maybe_voice(
             ChatReply(
@@ -2742,7 +2744,7 @@ class ChatService:
                 # 回执，要自己从里面挑出「哪天」——「到点提醒你」那句承诺
                 # 就是从这个缺口漏出来的。
                 facts=self._record_facts(
-                    task, captured, scheduled, reminder
+                    task, captured, scheduled, reminder, clash
                 ),
             ),
             # **记事是发生最多的一句话**（V1.343）。原先这一句没接 voice，
@@ -2851,7 +2853,7 @@ class ChatService:
         return words
 
     def _record_facts(
-        self, task: Task, captured, scheduled, reminder
+        self, task: Task, captured, scheduled, reminder, clash=None
     ) -> tuple[tuple[str, str], ...]:
         """记事回执的**事实表**（V1.347）：一格一个字段，日子不混在一起。"""
         today = self._clock.today()
@@ -2877,33 +2879,14 @@ class ChatService:
         if captured.waiting_on is not None:
             facts.append(("在等", str(captured.waiting_on)))
         # 那一刻你已经有别的事了（V1.392）：秘书会顺口说一句，工具不会。
-        clash = self._same_slot(task, captured)
+        # 判据在 ``capture.same_slot`` —— 模板回执那条路也要说，所以只有一份。
+        if clash is None:
+            clash = same_slot(
+                self._tasks, task, captured.due or captured.reminder
+            )
         if clash is not None:
             facts.append(("同刻还有", f"「{clash.title}」"))
         return tuple(facts)
-
-    def _same_slot(self, task: Task, captured) -> Task | None:
-        """同一天、同一个钟点上是不是已经有别的事（V1.392）。
-
-        只判**同一刻**（截止或提醒都算「那一刻」），不判「那天太挤」，也不
-        给调度建议 —— 「撞车」这件事只有老板自己能判断该挪哪件。判据窄是
-        刻意的：多报一句「你那天有三件事」就变成念报表。
-        """
-        mine = captured.due or captured.reminder
-        if mine is None:
-            mine = task.due_time or task.reminder_time
-        if mine is None:
-            return None
-        mine = mine.replace(second=0, microsecond=0)
-        for other in self._tasks.list_open():
-            if other.id == task.id:
-                continue
-            for moment in (other.due_time, other.reminder_time):
-                if moment is not None and moment.replace(
-                    second=0, microsecond=0
-                ) == mine:
-                    return other
-        return None
 
     def _day_words(self, when) -> str:
         """把日期说成人话（V1.335）：「今天 / 明天 / 昨天 / 12 月 15 日」。

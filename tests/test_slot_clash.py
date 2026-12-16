@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from freeagent.app import App, build_app
@@ -58,3 +58,34 @@ class TestSameClock:
             assert "同刻还有" not in _facts(reply), reply.text
         finally:
             app.close()
+
+
+class TestTheTemplateSaysItToo:
+    """模板回执也要说（V1.392）—— 模型措辞被退回时走的就是这条路。
+
+    只修模型那条路，等于「有模型时秘书会说话，没模型时不说话」；用户换
+    个通道就再也听不到这句话，而他会以为「撞车被系统记住了」。
+    """
+
+    def test_the_receipt_line_carries_the_other_one(self) -> None:
+        from freeagent.services.receipt import receipt_line
+
+        line = receipt_line(
+            title="跟李总碰一下",
+            today=date(2026, 12, 16),
+            scheduled=date(2026, 12, 17),
+            due=datetime(2026, 12, 17, 10, 0),
+            clash_title="跟张总对预算",
+        )
+        assert "那个点你已经有「跟张总对预算」了" in line, line
+
+    def test_a_quiet_day_gets_no_extra_sentence(self) -> None:
+        from freeagent.services.receipt import receipt_line
+
+        line = receipt_line(
+            title="发材料给财务",
+            today=date(2026, 12, 16),
+            scheduled=date(2026, 12, 17),
+            due=datetime(2026, 12, 17, 15, 0),
+        )
+        assert "已经有" not in line, line

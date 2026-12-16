@@ -125,6 +125,7 @@ def receipt_line(
     due: datetime | None = None,
     reminder: datetime | None = None,
     recurring: str | None = None,
+    clash_title: str = "",
 ) -> str:
     """一句话回执：**先说记成了什么**，再一句人话讲清时间与归属。
 
@@ -164,4 +165,10 @@ def receipt_line(
         else:
             bits.append(f"{reminder:%H:%M} 提醒你")
     tail = f" —— {'，'.join(bits)}。" if bits else "。"
-    return f"已记下：{clean}{tail}"
+    line = f"已记下：{clean}{tail}"
+    if clash_title:
+        # 那一刻已经有别的事（V1.392）。这一句**不在破折号里**：它是另一件事，
+        # 不是这条事务的属性。模板这条路也要说 —— 模型措辞被退回时走的就是
+        # 这里，只修模型那条路等于「有人在时秘书会说话，没人在时不说话」。
+        line += f"那个点你已经有「{clash_title}」了。"
+    return line

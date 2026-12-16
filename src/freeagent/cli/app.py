@@ -39,7 +39,7 @@ from ..domain import (
 from ..help_text import render_help
 from ..services.chat import ChatReplyKind
 from ..services.conversation_log import CHANNEL_LABELS
-from ..services.capture import capture_task
+from ..services.capture import capture_task, same_slot
 from ..services.receipt import already_had_line, receipt_line
 from ..services.focus import Focus, FocusState, focus_of
 # 屏尾与晨报那几行收在服务层（V1.326/V1.327）：Web 今日页要用同一份实现，
@@ -1696,6 +1696,11 @@ class Repl:
             self._already_said = task.title or ""
             return
         if push:
+            # 那一刻已经有别的事（V1.392）：飞书这条路也走同一句，
+            # 判据只有一份（``capture.same_slot``）。
+            clash = same_slot(
+                self.app.tasks, task, captured.due or captured.reminder
+            )
             self._say(
                 receipt_line(
                     title=task.title,
@@ -1708,6 +1713,7 @@ class Repl:
                     due=due,
                     reminder=reminder,
                     recurring=getattr(captured, "recurring", None),
+                    clash_title=(clash.title or "") if clash is not None else "",
                 )
             )
         else:
