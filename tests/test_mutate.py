@@ -33,6 +33,8 @@ from freeagent.services.mutate import (
     DONE,
     DROP,
     RESCHEDULE,
+    RESUME,
+    UNREMIND,
     apply_mutation,
     is_delete_request,
     pick_target,
@@ -192,6 +194,109 @@ def mine(app):
     task = app.tasks.create("跟张总对预算", [role.id])
     app.tasks.schedule(task.id, date(2026, 12, 15))
     return app, app.tasks.get(task.id)
+
+
+class TestSayingAllAreDone:
+    """「都做完了」是一批，不是某一条（V1.411）。
+
+    真机：库里有三件，「都做完了」只标了一件，回执写着「标完成了：「把
+    材料发给财务」」—— 另外两件照旧挂着，而**他以为都清了**。
+    """
+
+    def test_两条都在上一屏才一起标(self, two):
+        app, report, call = two
+        reply = app.chat.respond(
+            "都做完了", context_ids=[report.id, call.id]
+        )
+        assert app.tasks.get(report.id).state is TaskState.DONE
+        assert app.tasks.get(call.id).state is TaskState.DONE
+        assert "2 件都标完成" in reply.text, reply.text
+
+    def test_上一屏不是全部就先问一句(self, two):
+        app, report, call = two
+        reply = app.chat.respond("都做完了", context_ids=[report.id])
+        assert app.tasks.get(report.id).state is not TaskState.DONE
+        assert app.tasks.get(call.id).state is not TaskState.DONE
+        assert "是这些都算完" in reply.text, reply.text
+        assert "都标完成" in reply.suggestions, reply.suggestions
+
+    def test_只剩一条就直接标(self, two):
+        app, report, call = two
+        app.tasks.complete(call.id)
+        app.chat.respond("都做完了", context_ids=[])
+        assert app.tasks.get(report.id).state is TaskState.DONE
+
+
+class TestPickingADroppedOneBackUp:
+    """放下过的那件，说一句「接着跟」要真回来（V1.410）。
+
+    回执从 V1.339 起一直写着「想捡回来说一句就行」—— 而这句话当时**做不到**：
+    放下的件不在 ``list_open`` 里，挑不到；就算挑到，``set_kind`` 也只切
+    kind 字段、不动 state。用户照它说的做，得到「没找到你说的那一条」。
+    """
+
+    def test_接着跟把放下的件捡回来(self, two):
+        app, report, _ = two
+        app.tasks.drop(report.id)
+        reply = app.chat.respond("这件我接着跟", context_ids=[report.id])
+        assert app.tasks.get(report.id).state is not TaskState.DROPPED
+        assert "回到你手上" in reply.text, reply.text
+
+    def test_指着一件放下的_不许改成屏上另一件(self, two):
+        """上一屏指着的那件不在未结束里时，绝不能落到「唯一那条」（V1.410）。"""
+        app, report, call = two
+        app.tasks.drop(report.id)
+        app.chat.respond("这条先放放", context_ids=[report.id])
+        assert app.tasks.get(call.id).state is not TaskState.DROPPED
+
+    def test_挑不到未结束的就去放下的里找(self, two):
+        app, report, _ = two
+        app.tasks.drop(report.id)
+        plan = plan_mutation("接着跟", TODAY)
+        assert plan is not None and plan.action == RESUME
+
+
+class TestTurningTheReminderOffIsNotDroppingIt:
+    """「先不提醒了」是撤提醒，不是放下（V1.409）。
+
+    真机第八批：「明天跟张总那个会先不提醒了」→ 回执「先放下了：跟张总
+    对预算」。事一个字没变却被挪出了今天的清单 —— 秘书替他改了主意。
+    """
+
+    def test_it_only_cancels_the_reminder(self, mine):
+        app, task = mine
+        app.tasks.set_reminder_time(task.id, datetime(2026, 12, 15, 15, 0))
+        plan = plan_mutation("明天跟张总那个会先不提醒了", TODAY)
+        assert plan is not None and plan.action == UNREMIND
+        apply_mutation(app.tasks, app.tasks.get(task.id), plan, app.lock)
+        after = app.tasks.get(task.id)
+        assert after.state is not TaskState.DROPPED, after.state
+        assert after.reminder_time is None
+
+    def test_the_reply_says_the_thing_stays(self, mine):
+        app, task = mine
+        app.tasks.set_reminder_time(task.id, datetime(2026, 12, 15, 15, 0))
+        reply = app.chat.respond("这个先不提醒了", context_ids=[task.id])
+        assert "提醒撤了" in reply.text, reply.text
+        assert "放下" not in reply.text, reply.text
+        assert app.tasks.get(task.id).state is not TaskState.DROPPED
+
+    def test_cancelling_the_reminder_rule_too(self, mine):
+        """带重复规则的那条：规则也得卸，否则明天照响。"""
+        app, task = mine
+        app.tasks.set_reminder_rule(
+            task.id,
+            RecurrenceRule(kind="daily", time="08:00:00", timezone="Asia/Shanghai"),
+        )
+        apply_mutation(
+            app.tasks,
+            app.tasks.get(task.id),
+            plan_mutation("这条先不提醒了", TODAY),
+            app.lock,
+        )
+        after = app.tasks.get(task.id)
+        assert after.reminder_rule is None
+        assert after.reminder_time is None
 
 
 class TestRescheduleCarriesTheReminder:
@@ -490,6 +595,53 @@ class TestAPastDayIsNotWritten:
         reply = app.chat.respond("把周报改到上周三")
         assert "把它标完成" in reply.suggestions
         assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 15)
+
+
+class TestTheDeadlineFollowsItsDay:
+    """「那天前得完」是跟排期一起来的一对数（V1.408）。
+
+    真机第八批：记「把报价单发给财务，周五前必须给到他」（排到那天 + 那天
+    23:59 截止），再说「不是周五，是下周一」—— 回执写「改到下周一了」，可
+    紧接着问「报价单那件什么时候交」，答的还是「后天截止」。**同一条事务，
+    两个字段互相矛盾**，用户没法判断哪个是真的。
+    """
+
+    def test_a_paired_deadline_moves_with_the_day(self, app) -> None:
+        role = app.roles.create("工作", note="").id
+        task = app.tasks.create("把报价单发给财务", [role])
+        app.tasks.schedule(task.id, date(2026, 12, 16))
+        app.tasks.set_due_time(task.id, datetime(2026, 12, 16, 23, 59))
+        app.chat.respond("把报价单发给财务改到下周一")
+        after = app.tasks.get(task.id)
+        assert after.scheduled_for == date(2026, 12, 21)
+        assert after.due_time is not None
+        assert after.due_time.date() == date(2026, 12, 21), after.due_time
+        # 钟点不动：他改的是哪天，不是几点之前。
+        assert (after.due_time.hour, after.due_time.minute) == (23, 59)
+
+    def test_the_deadline_word_in_the_title_is_refreshed(self, app) -> None:
+        """标题里那句「周五前」也要跟着走 —— 否则「什么时候交」念的是旧值。"""
+        role = app.roles.create("工作", note="").id
+        task = app.tasks.create("把报价单发给财务，周五前必须给到", [role])
+        app.tasks.schedule(task.id, date(2026, 12, 18))
+        app.tasks.set_due_time(task.id, datetime(2026, 12, 18, 23, 59))
+        app.chat.respond("把报价单发给财务改到下周一")
+        after = app.tasks.get(task.id)
+        assert "周五" not in after.title, after.title
+        assert "下周一前" in after.title, after.title
+        assert after.due_time is not None and after.due_time.date() == date(2026, 12, 21)
+
+    def test_a_separate_deadline_stays(self, app) -> None:
+        """截止日与排期**不是同一天**时不许跟着走 —— 那是两件事。"""
+        role = app.roles.create("工作", note="").id
+        task = app.tasks.create("把合同发给张总", [role])
+        app.tasks.schedule(task.id, date(2026, 12, 16))
+        app.tasks.set_due_time(task.id, datetime(2026, 12, 19, 18, 0))
+        app.chat.respond("把合同发给张总改到下周一")
+        after = app.tasks.get(task.id)
+        assert after.scheduled_for == date(2026, 12, 21)
+        assert after.due_time is not None
+        assert after.due_time.date() == date(2026, 12, 19), after.due_time
 
 
 class TestOnlyTheClockWasMentioned:

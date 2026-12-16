@@ -72,9 +72,35 @@ def chat(app: App, body: dict) -> dict:
         # 「刚才那个」指最近真正提到过的事，与「刚看到的那一屏」分开（V1.351）：
         # 空屏之后话还在，落点也该在。
         named_ids=recall_named(app, CHANNEL_WEB, WEB_CHAT_ID),
+        # 「昨天我们说到哪儿了」（V1.406）：这条线最近的流水。读不到时传
+        # ``None`` 而不是 ``()`` —— 缺件要能说出来，空手和没接线是两回事。
+        turns=_recent_turns(app),
     )
     _remember_turn(app, text, reply)
     return serialize_api.chat_payload(reply)
+
+
+def _recent_turns(app: App, *, limit: int = 400):
+    """这条线最近的聊天流水；**读不到返回 ``None``**（与「空」区分开）。
+
+    为什么是 400 而不是「昨天那些」：按天切在 :meth:`ChatService._answer_retro`
+    里做（它知道今天几号），这里只管把足够长的一段端上去。一天说不满 400 句，
+    所以这个上限实际是「一周内」的意思。
+    """
+    store = getattr(app, "conversations", None)
+    if store is None:
+        return None
+    try:
+        with app.lock:
+            conv = store.by_key(CHANNEL_WEB, WEB_CHAT_ID)
+            if conv is None:
+                return ()
+            return store.recent(conv.id, limit=limit)
+    except Exception as exc:  # noqa: BLE001 - 兜住是为了说「读不到」，见下
+        # 不静默：这是一次**读**，坏了要留证据；至于答什么，交给上层 ——
+        # 缺件时它自己会说「没接上流水」，不会假装「昨天没说话」。
+        log.warning("【_recent_turns】读不到流水（%s）：%s", type(exc).__name__, exc, exc_info=True)
+        return None
 
 
 def _remember_turn(app: App, said: str, reply) -> None:
@@ -87,14 +113,18 @@ def _remember_turn(app: App, said: str, reply) -> None:
 
     全程静默失败：记账是锦上添花，不该让一句已经答好的话变红。
     """
-    log = getattr(app, "conversations", None)
-    if log is not None:
+    store = getattr(app, "conversations", None)
+    if store is not None:
         try:
             with app.lock:
-                log.exchange(CHANNEL_WEB, WEB_CHAT_ID, said, reply.text)
+                store.exchange(CHANNEL_WEB, WEB_CHAT_ID, said, reply.text)
         except Exception as exc:  # noqa: BLE001 - 见 docstring
+            # 这里原先是 ``log = getattr(app, "conversations", None)`` 之后
+            # 在 except 里 ``log.warning(...)`` —— 局部名遮蔽了模块 logger，
+            # 于是「记账失败」这条路上抛的是 ``AttributeError: 'ConversationLog'
+            # object has no attribute 'warning'``：**答好的那一句变 500，
+            # 而真正的异常被它自己盖住了**。名字改掉，证据才留得下来。
             log.warning("【_remember_turn】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
-            pass
     remember_items(
         app, CHANNEL_WEB, WEB_CHAT_ID, [item.task_id for item in reply.items]
     )

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
@@ -278,6 +279,29 @@ class ConversationLog:
             " FROM conversation_turns WHERE conversation_id = ?"
             " ORDER BY seq DESC LIMIT ?",
             (conversation_id, max(1, int(limit))),
+        ).fetchall()
+        return tuple(Turn(*row) for row in reversed(rows))
+
+    def turns_on(
+        self, conversation_id: str, day: date, *, limit: int = 400
+    ) -> tuple[Turn, ...]:
+        """某一天这条线上说过的全部话，**按时间正序**。
+
+        日期按 ``created_at`` 的**前十个字符**比（写入用
+        ``timespec="seconds"`` 的本地 ISO，见 :meth:`append`），所以这里是
+        「按本地日历日切」，不做 UTC 换算 —— 流水本来就是本地时间记的，
+        换到 UTC 反而会把「昨天」切成两半。
+
+        ``limit`` 是保护而不是分页：一天一千句的人也不该让一次提问把整本
+        流水读进内存。超出上限时**取最近的**（那才是「说到哪儿」）。
+        """
+        day_text = day.isoformat()
+        rows = self._conn.execute(
+            "SELECT seq, conversation_id, role, text, created_at"
+            " FROM conversation_turns WHERE conversation_id = ?"
+            "   AND substr(created_at, 1, 10) = ?"
+            " ORDER BY seq DESC LIMIT ?",
+            (conversation_id, day_text, max(1, int(limit))),
         ).fetchall()
         return tuple(Turn(*row) for row in reversed(rows))
 

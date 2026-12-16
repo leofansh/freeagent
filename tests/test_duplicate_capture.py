@@ -39,6 +39,23 @@ def _build(db: Path) -> App:
     return app
 
 
+def _record(app: App, text: str):
+    """走**真正的那条落库路**（不再经过模型路由，测试环境没有模型）。"""
+    from freeagent.services.capture import capture_task
+
+    roles = app.roles.list_roles()
+    return capture_task(
+        text,
+        kind="action",
+        resolve_roles=lambda: [r.id for r in roles],
+        tasks=app.tasks,
+        clock=app.clock,
+        llm=None,
+        lock=app.lock,
+        title=text,
+    )
+
+
 class TestSameSentenceTwice:
     def test_second_time_does_not_create_another(self, tmp_path: Path) -> None:
         app = _build(tmp_path / "a.db")
@@ -149,6 +166,73 @@ class TestExplicitCommandIsNotDeduped:
             repl.handle("/new 工作项目A | 买牛奶")
             repl.handle("/new 工作项目A | 买牛奶")
             assert len(app.tasks.list_all()) == 2, out.getvalue()
+        finally:
+            app.close()
+
+
+class TestADeadlineIsNotASecondThing:
+    """「周五前必须给到」不是第二件事（V1.412）。
+
+    真机：「后天下午三点把材料发给财务，周五前必须给到」在库里落下两条，
+    第二条就叫「周五前必须给到」—— 清单上多一行读不懂的话。
+    """
+
+    def test_只说了交期的那半句不算一件(self) -> None:
+        from freeagent.services.capture import is_deadline_only
+
+        assert is_deadline_only("周五前必须给到")
+        assert is_deadline_only("明天之前交")
+        assert is_deadline_only("12 月 18 日前完成")
+
+    def test_带着自己的宾语就是另一件事(self) -> None:
+        from freeagent.services.capture import is_deadline_only
+
+        assert not is_deadline_only("周五前把报价单发出去")
+        assert not is_deadline_only("下午三点把材料发给财务")
+        assert not is_deadline_only("跟张总对预算")
+
+
+class TestTheShorterVersionIsTheSameThing:
+    """同一件事说短了一遍，也算同一件（V1.409）。
+
+    第八批真机：「把报价单发给财务，周五前必须给到」在册上，转头又说
+    「把报价单发给财务」→ 长出了第二条，屏上两行几乎一样的话。
+    差的那半截是**截止补充**，不是另一件事。
+
+    反过来也钉住：短的那句**自己说出了另一个日子**时不当重复 —— 同名不同日
+    本来就是一新的件，吞掉就是「我说的它没听见」。
+    """
+
+    def test_短的那一遍不建第二条(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "stem.db")
+        try:
+            first = _record(app, "把报价单发给财务，周五前必须给到")
+            second = _record(app, "把报价单发给财务")
+            assert not first.duplicate
+            assert second.duplicate
+            assert second.task.id == first.task.id
+            assert len(app.tasks.list_all()) == 1
+        finally:
+            app.close()
+
+    def test_短的那一遍说了别的日子就建(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "stem2.db")
+        try:
+            _record(app, "把报价单发给财务，周五前必须给到")
+            other = _record(app, "下周三把报价单发给财务")
+            assert not other.duplicate
+            assert len(app.tasks.list_all()) == 2
+        finally:
+            app.close()
+
+    def test_太短的主干不强认(self, tmp_path: Path) -> None:
+        """短的那条不够长时不许把两件事认成一件。"""
+        app = _build(tmp_path / "stem3.db")
+        try:
+            _record(app, "明天上午跟张总开会")
+            other = _record(app, "跟张总开会前准备材料")
+            assert not other.duplicate
+            assert len(app.tasks.list_all()) == 2
         finally:
             app.close()
 

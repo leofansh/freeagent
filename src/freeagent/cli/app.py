@@ -1231,6 +1231,20 @@ class Repl:
         )
 
     def _natural(self, text: str) -> bool:
+        # 「昨天我们说到哪儿了」（V1.406）**排在模型之前**：模型会把它判成
+        # show 或 record，判完就再也到不了 ChatService 的那道闸 —— 于是飞书
+        # 里问同一句话，得到的是「最近的有 3 件」，而 Web 上得到的是复盘。
+        retro = self.app.chat.retro(text, self._recent_turns())
+        if retro is not None:
+            self._take_reply(retro)
+            return True
+        # 「今天就这样，我先走了」（V1.414）：与 Web 同一个闸。不在这里接的话，
+        # 收工语会被当成一件要记的事（或一条查询），飞书上的收工就听不到
+        # 「今天成了哪几件、明天先动哪件」。
+        signoff = self.app.chat.signoff(text)
+        if signoff is not None:
+            self._take_reply(signoff)
+            return True
         # 纯致谢 / 纯应答（「谢谢」「好的」「收到」）先接住（V1.321）：
         # 它们没有可记的内容，进分类只会换来一句「放到哪个脉络」。
         # 放在能力路由**之前** —— 润滑剂不该先问模型「你想干啥」。
@@ -3740,6 +3754,30 @@ class Repl:
         if ctx is None:
             return CHANNEL_TERMINAL, "terminal:local"
         return ctx.channel, (ctx.conversation_key or ctx.chat_id)
+
+    def _recent_turns(self) -> Any:
+        """这条线最近的聊天流水（V1.406）—— 给「昨天我们说到哪儿了」用。
+
+        取数与 ``_build_context`` 同源（同一条会话、同一本流水），只是**长度
+        不一样**：上下文只要最近六轮够它听懂指代，复盘要跨天，所以读 400 条。
+        读不到返回 ``None``（不是空元组）：那两种结论在答复里是两句话，
+        混成一个就等于用「昨天没说话」盖住一次接线失误。
+        """
+        store = getattr(self.app, "conversations", None)
+        if store is None:
+            return None
+        channel, key = self._session_where()
+        try:
+            conv = store.by_key(channel, key)
+            if conv is None:
+                return ()
+            return store.recent(conv.id, limit=400)
+        except Exception as exc:  # noqa: BLE001 - 兜住是为了说「读不到」
+            log.warning(
+                "【_recent_turns】读不到流水（%s）：%s",
+                type(exc).__name__, exc, exc_info=True,
+            )
+            return None
 
     def _build_context(self, text: str = "") -> str:
         """组装这条线的近期对话，供模型理解指代 / 省略；读不到返回空串。

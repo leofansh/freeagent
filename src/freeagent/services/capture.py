@@ -44,12 +44,49 @@ _DEADLINE_WORDS = ("前", "截止", "为止")
 #: 也是数据库里最不容易跟「下午三点」那种精确时刻混淆的值。
 _DEADLINE_CLOCK = clock_time(23, 59)
 
+
+def deadline_moment(day: date) -> datetime:
+    """「哪天之前得完」落到 ``due_time`` 的那个时刻（V1.412）。
+
+    只说了日子没说钟点的交期都走这一处 —— 钟点是 23:59 这个**占位**，
+    念的时候说「周五前」，不说「周五 23:59 截止」。
+    """
+    return datetime.combine(day, _DEADLINE_CLOCK)
+
+#: 读交期日子时，只看截止词**前面**这么多个字（V1.412）。
+_DEADLINE_WINDOW = 10
+
+
+def _deadline_day(text: str, today: date) -> date | None:
+    """交期是**哪天**：只在紧邻截止词的那一小段里找日子。
+
+    此前拿整句去 ``parse_date_expr``，于是「后天下午三点把材料发给财务，
+    周五前必须给到」先命中句首的「后天」，交期落成了后天 —— 他明明说的是
+    周五前。截止词前面那一段才是交期的日子，所以在那一小段里找；一小段里
+    找不到才退回整句（「明天之前」这种窗口里一定有，退路只是保险）。
+    """
+    from ..cli.parse import parse_date_expr
+
+    best: tuple[int, date] | None = None
+    for word in _DEADLINE_WORDS:
+        at = text.find(word)
+        while at >= 0:
+            head = text[max(0, at - _DEADLINE_WINDOW) : at]
+            day = parse_date_expr(head, today)
+            if day is not None and (best is None or at < best[0]):
+                best = (at, day)
+            at = text.find(word, at + 1)
+    if best is not None:
+        return best[1]
+    return parse_date_expr(text, today)
+
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
     from ..domain import Task
 
 __all__ = [
     "Capture",
     "capture_task",
+    "deadline_moment",
     "guess_intent",
     "guess_wait_target",
     "same_slot",
@@ -233,6 +270,32 @@ class Capture:
     duplicate: bool = False
 
 
+#: 「周五前必须给到」这类**只说了交期**的半句（V1.412）。
+#:
+#: 一句话记两件事的机制（``plan.also``）会把它当成第二件：真机里
+#: 「后天下午三点把材料发给财务，周五前必须给到」于是落了**两条**，
+#: 第二条叫「周五前必须给到」—— 清单上多一行看不懂的话，而真正的
+#: 交期反倒没落在前一条上。判据收得窄：日子/钟点 + 截止词 + 收尾动词，
+#: 句末就结束（后面还带着别的内容就不是「只说交期」了）。
+_DEADLINE_ONLY_RE = re.compile(
+    r"^(?:(?:今天|明天|后天|大后天|本周|这周|下周|周|星期|礼拜)[一二三四五六日天]?"
+    r"|(?:今天|明天|后天|大后天|本周|这周|下周)"
+    r"|\d{1,2}\s*月\s*\d{1,2}\s*[日号])?(?:上午|下午|晚上|中午)?"
+    r"\s*(?:之前|以前|前|截止|为止)"
+    r"\s*(?:必须|一定|务必要?|要|得)?\s*(?:给到|交给|交到|交|完成|做完|办完|搞定|发出去)"
+    r"\s*[他她你]?\s*[。.!！]?$"
+)
+
+
+def is_deadline_only(text: str) -> bool:
+    """这半句是不是**只说了一个交期**（不是一件独立的事）。
+
+    「周五前必须给到」「明天之前交」→ 是；「周五前把报价单发出去」→ 不是
+    （带着自己的宾语，是另一件事）。
+    """
+    return bool(_DEADLINE_ONLY_RE.match((text or "").strip()))
+
+
 def same_slot(tasks: Any, task: Any, moment: Any = None) -> Any:
     """同一天、同一个钟点上是不是已经有别的事（V1.392）。
 
@@ -278,6 +341,26 @@ def _norm_title(title: str) -> str:
     return stripped.rstrip("啊呀吧呢哦嘛哈啦咯呗")
 
 
+#: 主干判等的最小长度（V1.409）。六个字以内太少：「开会」「发财务」都可能
+#: 是另一件事的开头，认成一件就是把两件事合成一行。
+_STEM_MIN = 8
+
+
+def _shares_the_stem(one: str, other: str) -> bool:
+    """两条标题是不是**同一句的两个版本**（一条只是另一条的前半截）。
+
+    第八批真机：「把报价单发给财务，周五前必须给到」在册上，转头又说
+    「把报价单发给财务」—— 逐字相等比不出来，于是长出了第二条，屏上两行
+    几乎一样的话。差的那半截是**截止补充**，不是另一件事。
+
+    只认前缀、且短的那条要够长：错认成一件会让用户觉得「我说的它没听见」，
+    比多一条更糟。
+    """
+    if len(one) > len(other):
+        one, other = other, one
+    return len(one) >= _STEM_MIN and other.startswith(one)
+
+
 def _same_open_task(
     tasks: Any,
     title: str,
@@ -297,10 +380,17 @@ def _same_open_task(
     if not want:
         return None
     for task in tasks.list_open():
-        if getattr(task, "scheduled_for", None) != scheduled:
+        earlier_day = getattr(task, "scheduled_for", None)
+        there = _norm_title(task.title or "")
+        exact = there == want
+        if not exact and not _shares_the_stem(there, want):
             continue
-        if _norm_title(task.title or "") != want:
-            continue
+        # 日子对不上时只有一种情形仍算同一件：新句**说不出日子**、而两条
+        # 标题是同一句的两个版本（V1.409）。其余一律不强认 —— 同名不同日
+        # 本来就是一新的件。
+        if earlier_day != scheduled:
+            if not (scheduled is None and not exact):
+                continue
         # 一条带提醒、一条不带：仍是同一件事，用户只是这次说漏了钟点。
         earlier = getattr(task, "reminder_time", None)
         if reminder is not None and earlier is not None and earlier != reminder:
@@ -443,15 +533,33 @@ def capture_task(
             reminder = parsed_time
         else:
             due = parsed_time
-    if parsed_time is None and rule is None and reminder is None:
-        # 「周五前必须给到他」里没有钟点，只有**交期**（V1.403）。此前它
-        # 只落成排期，于是「今天该做什么」永远看不到它 —— 到周五才发现
-        # 还没动，那时已经晚了。有截止词才是截止：「周五开会」是那天做，
-        # 「周五前给他」是那天之前得完。
+    if rule is None:
+        # 「周五前必须给到他」里的**交期**（V1.403）。此前它只落成排期，
+        # 于是「今天该做什么」永远看不到它 —— 到周五才发现还没动，那时
+        # 已经晚了。有截止词才是截止：「周五开会」是那天做，「周五前给他」
+        # 是那天之前得完。
+        #
+        # V1.412 起**不再要求「句子里没有钟点」**：真机「后天下午三点把材料
+        # 发给财务，周五前必须给到」两个时刻都有，旧判据（``parsed_time is
+        # None``）让整句的交期丢掉，回执写着「排在后天，没设截止」——
+        # 他明明说了周五前，而那条事务从此没有交期。两个时刻落在两格：
+        # 钟点是**叫他的时刻**，日子是**得办完的那天**。
         if any(w in text for w in _DEADLINE_WORDS):
-            day = parse_date_expr(text, today)
+            day = _deadline_day(text, today)
             if day is not None and day >= today:
-                due = datetime.combine(day, _DEADLINE_CLOCK)
+                if parsed_time is None:
+                    due = datetime.combine(day, _DEADLINE_CLOCK)
+                elif parsed_time.date() < day:
+                    # 钟点比交期早：钟点搬去「叫他的时刻」，交期归那一格。
+                    reminder = parsed_time
+                    due = datetime.combine(day, _DEADLINE_CLOCK)
+                elif due is None:
+                    # 钟点落在交期那天，但它自己进了「提醒」那一格（模型把
+                    # 这句判成提醒）：交期仍然要单独落下，否则「什么时候交」
+                    # 只能答「到点会提醒你」，交期又丢了。
+                    due = datetime.combine(day, _DEADLINE_CLOCK)
+                # 钟点本来就落在交期那天：``due`` 已经停在那天，不必再盖
+                # 一层 23:59 —— 他说的三点就是三点。
     if parsed_time is None and rule is None and reminder is None:
         # 「十分钟后提醒我看日报」（V1.369）。这类句子没有钟点，这里过去
         # 认不出来，于是它落成一条**没有时间的待办**：回执说「还没排日子」，

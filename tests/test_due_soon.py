@@ -149,3 +149,89 @@ class TestTheOneThatIsDueSoon:
             assert "写周报" not in text, text
         finally:
             app.close()
+
+
+class TestAClockAndADeadlineFillTwoSlots:
+    """钟点和交期是同一条事务上的两格（V1.412）。
+
+    真机：「明天下午三点把材料发给财务，周五前必须给到」—— 此前交期整段丢掉
+    （判据要求「句子里没有钟点」），回执写着「排在后天，没设截止」，而这条
+    事务从此没有交期。钟点是**叫他的时刻**，周五是**得办完的那天**。
+
+    另一条钉的是：交期读的是**截止词前面**那一天。整句扫日子会先命中句首的
+    那个日子，于是「明天…周五前必须给到」的交期被读成明天。
+    """
+
+    def _capture(self, app: App, text: str):
+        from freeagent.domain import TaskKind
+        from freeagent.services.capture import capture_task
+
+        return capture_task(
+            text,
+            kind=TaskKind.ACTION,
+            resolve_roles=lambda: (app.roles.create("工作", note="").id,),
+            tasks=app.tasks,
+            clock=app.clock,
+            llm=app.llm,
+            lock=app.lock,
+        )
+
+    def test_the_clock_is_when_to_call_and_the_day_is_when_to_finish(
+        self, tmp_path: Path
+    ) -> None:
+        app = _build(tmp_path / "two.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            got = self._capture(app, "明天下午三点把材料发给财务，周五前必须给到")
+            task = got.task
+
+            assert task.scheduled_for == date(2026, 12, 17), task.scheduled_for
+            assert task.reminder_time is not None, "钟点丢了"
+            assert (task.reminder_time.date(), task.reminder_time.hour) == (
+                date(2026, 12, 17),
+                15,
+            ), task.reminder_time
+            assert task.due_time is not None, "交期丢了"
+            assert task.due_time.date() == date(2026, 12, 18), task.due_time
+            assert (task.due_time.hour, task.due_time.minute) == (23, 59)
+        finally:
+            app.close()
+
+    def test_the_deadline_is_read_before_the_word(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "before.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            task = self._capture(app, "把报价单发给财务，周五前必须给到").task
+            assert task.due_time is not None
+            assert task.due_time.date() == date(2026, 12, 18), task.due_time
+        finally:
+            app.close()
+
+    def test_a_clock_that_went_into_the_reminder_does_not_eat_the_deadline(
+        self, tmp_path: Path
+    ) -> None:
+        """钟点落进提醒那一格时，交期仍然要单独落下（V1.412 真机）。
+
+        模型把「后天下午三点把材料发给财务，周五前必须给到」判成**提醒**，
+        于是钟点进了 ``reminder_time``、``due_time`` 空着 —— 问「材料那件
+        什么时候交」，只能答「到点会提醒你」。他说的周五前，得有人记得。
+        """
+        from freeagent.domain import TaskKind
+        from freeagent.services.capture import capture_task
+
+        app = _build(tmp_path / "reminder.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            got = capture_task(
+                "后天下午三点把材料发给财务，周五前必须给到",
+                kind=TaskKind.REMINDER,
+                resolve_roles=lambda: (app.roles.create("工作", note="").id,),
+                tasks=app.tasks,
+                clock=app.clock,
+                llm=app.llm,
+                lock=app.lock,
+            )
+            task = got.task
+            assert task.reminder_time is not None
+            assert task.reminder_time.hour == 15, task.reminder_time
+            assert task.due_time is not None, "交期被钟点吃掉了"
+            assert task.due_time.date() == date(2026, 12, 18), task.due_time
+        finally:
+            app.close()

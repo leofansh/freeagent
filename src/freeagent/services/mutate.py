@@ -50,6 +50,7 @@ __all__ = [
     "DROP",
     "RESCHEDULE",
     "RESUME",
+    "UNREMIND",
     "WAIT",
     "Mutation",
     "apply_mutation",
@@ -58,6 +59,7 @@ __all__ = [
     "move_only_the_clock",
     "pick_target",
     "plan_mutation",
+    "refresh_deadline_in_title",
     "stale_day_in_title",
 ]
 
@@ -72,6 +74,12 @@ WAIT = "wait"
 #: 用户最自然的说法就是这一句。而它此前落到模型手里，被判成 **DONE**
 #: —— 「标完成了：跟张总碰头聊合同」。那件事一个字都没办，只是球回来了。
 RESUME = "resume"
+#: 「明天那个会先不提醒了」—— 撤提醒，**不是**放下（V1.409）。
+#:
+#: 这句话此前一路掉进 :data:`_DROP_RE` 的「取消」家族里：真机回执写着
+#: 「先放下了：「跟张总对预算」」。事一个字没变，却被挪出了「今天要做的」——
+#: 秘书**替他改了主意**。用户说的是「别叫我了」，不是「不办了」。
+UNREMIND = "unremind"
 
 #: 等候类声明（V1.381）。真机原话「张总那边我等他回复」被答成「张总那边
 #: 还有 1 件」—— 那是在念清单，而老板是在**交代状态**：这件事推不动了，
@@ -91,12 +99,37 @@ _WAIT_RE = re.compile(
 _RESUME_RE = re.compile(
     r"(?:回话了|回信了|回复了|答复了|回了|批了|批下来了|同意了|给回音了"
     r"|回过来了)[^。！？]{0,8}(?:接着|继续|跟|办|办下去|推进|做|处理)"
-    r"|(?:那件|这条|这一条|它)[^。！？]{0,4}(?:接着|继续)(?:跟|办|做|推进)"
+    r"|(?:那件|这件|这条|这一条|上一条|它)[^。！？]{0,4}(?:接着|继续)(?:跟|办|做|推进)"
+    # ③ 连指代都不带（V1.410）：「接着跟吧」「这件我接着跟」。「接着跟」
+    #    三个字本身就是在续接某件已有的事，没有别的意思可用。
+    r"|(?:接着|继续)(?:跟|办|做|推进)"
 )
 
 #: 「把它标完成」「这件事做完了」—— 完成态的动词都在这里。
 #: 刻意**不收**「完成率」「完成了几件」这种名词/疑问用法，那由疑问道闸挡。
 _DONE_RE = re.compile(r"(标完成|标记完成|标记为完成|做完了|办完了|弄完了|搞定了|完成了|已做好)")
+
+#: 撤提醒（V1.409）。必须**排在放下之前**：「取消提醒」里的「取消」会先
+#: 撞上 :data:`_DROP_RE`，而放下 = 这件事我不做了。收的词都带「提醒/叫」
+#: 这一半，单一个「取消」不算（「取消这个会」才可能是真取消）。
+_UNREMIND_RE = re.compile(
+    r"(?:先不提醒|不用提醒|别提醒|不要提醒|不提醒了|取消提醒|把提醒(?:撤|关|去)掉"
+    r"|先别叫|不用叫了|先不叫了|不用叫我)"
+)
+
+#: 一批（V1.411）：「都做完了」「全部标完成」。「都」必须紧挨着动词 ——
+#: 「都是我在做」不是改动。
+_BULK_DONE_RE = re.compile(
+    r"(?:都|全部|全都|统统|一律)(?:标完成|标了完成|做完了|办完了|弄完了|搞定了"
+    r"|干完了|完成了|做完|办完)"
+)
+
+#: **明确的批量指令**（V1.411）：「都标完成」是我上一句问「是这些都算完吗」
+#: 的那句回答，不再问第二遍；而「都做完了」是含糊的（可能只指今天那几件），
+#: 要按上一屏判。区别就在「标」这个动作词上。
+_BULK_EXPLICIT_RE = re.compile(
+    r"(?:都|全部|全都|统统|一律)(?:标完成|标记完成|标为完成|标记为完成|标成完成)"
+)
 
 #: 放下（放弃）。**刻意不收「删掉 / 删除」**（V1.340）——
 #: 那两个词是「清掉，别留痕」，不是「先不做」。把它们降级成 ``drop``
@@ -167,6 +200,12 @@ class Mutation:
     source: str = ""
     #: 在等谁（只有 ``WAIT`` 用）。抽不出来就是「对方」，不编名字。
     waiting: str = ""
+    #: 这句是**一批**（「都做完了」「全部标完成」），不是某一条（V1.411）。
+    #:
+    #: 判据只是语言：句子里说的是「都/全部」。**它不决定动几条** ——
+    #: 动几条要看上一屏是不是正好摆着那些件（见 ``chat.mutate``），
+    #: 这里只把「这是一批」这件事带上来。
+    bulk: bool = False
 
     @property
     def needs_when(self) -> bool:
@@ -288,6 +327,14 @@ def plan_mutation(text: str, today: date) -> Mutation | None:
             RESCHEDULE, when=when, ordinal=ordinal, deictic=deictic,
             keywords=_strip_words(raw, _RESCHEDULE_RE), source=raw,
         )
+    if _BULK_DONE_RE.search(raw):
+        # 「都做完了」是一批（V1.411）。它**不带目标**：动几条由上层按
+        # 「上一屏摆的是不是这些件」决定，这里只把「这是一批」说出来。
+        # 放在逐条 DONE 之前：「都做完了」逐条看就是「做完了」，只改一条。
+        return Mutation(
+            DONE, ordinal=ordinal, deictic=deictic,
+            keywords=_strip_words(raw, _BULK_DONE_RE), source=raw, bulk=True,
+        )
     if _DONE_RE.search(raw):
         return Mutation(
             DONE, ordinal=ordinal, deictic=deictic,
@@ -325,6 +372,13 @@ def plan_mutation(text: str, today: date) -> Mutation | None:
             keywords=back,
             source=raw,
             waiting=who,
+        )
+    # 「明天那个会先不提醒了」—— 撤提醒、事留着（V1.409）。排在放下之前：
+    # 「取消提醒」的「取消」原本先撞上放下，整件事被挪走了。
+    if _UNREMIND_RE.search(raw):
+        return Mutation(
+            UNREMIND, ordinal=ordinal, deictic=deictic,
+            keywords=_strip_words(raw, _UNREMIND_RE), source=raw,
         )
     if _DROP_RE.search(raw):
         return Mutation(
@@ -423,6 +477,11 @@ def pick_target(
         # —— 用户没有第二件可指，反问只是把确定的事变成一次往返。
         # 反过来，两条以上时这一问是必要的（猜错就是把别人的事改了）。
         if len(open_tasks) == 1:
+            # 但上一屏指着的那条**不在未结束里**（放下的、做完的）时，
+            # 不许落到「唯一那条」（V1.410）：真机里「把放下的那件捡回来」
+            # 被指成了屏上另一件——用户没说的那条被动了。
+            if context_ids and not any(i in by_id for i in context_ids):
+                return None, ()
             return open_tasks[0], ()
         return None, tuple(hits) if hits else tuple(open_tasks)
     if not words:
@@ -488,6 +547,14 @@ def apply_mutation(
             return tasks.complete(task.id)
         if mutation.action is DROP:
             return tasks.drop(task.id)
+        if mutation.action is UNREMIND:
+            # 撤提醒，事不动（V1.409）。三格都要清：重复规则、一次性提醒、
+            # 以及「延后十分钟」那笔 —— 少了任何一格，明天还会叫。
+            if task.reminder_rule is not None:
+                tasks.set_reminder_rule(task.id, None)
+            if task.reminder_time is not None:
+                tasks.set_reminder_time(task.id, None)
+            return tasks.get(task.id)
         if mutation.action is WAIT:
             # 等候类必须带 waiting_on（``set_kind`` 会校验）。写成「对方」
             # 也不编名字 —— 屏上写错一个人比写「对方」更糟。
@@ -508,6 +575,15 @@ def apply_mutation(
         if mutation.action is RESUME:
             # 退回「我得做」。`set_kind` 里那条「BLOCKED 回 INBOX」正好
             # 是这里要的 —— 不必自己算状态。
+            #
+            # 但**放下过**的件不行（V1.410）：``set_kind`` 只切 kind 字段、
+            # 不动 state，于是「这件我接着跟」在已放下的件上**静默无效**
+            # —— 回执写着「回到你手上了」，第二天它照样不在清单里。
+            # 放下的要 ``reopen`` 才算真的回来。
+            from ..domain.enums import TaskState
+
+            if task.state is TaskState.DROPPED:
+                return tasks.reopen(task.id)
             return tasks.set_kind(task.id, "action")
         if mutation.action is RESCHEDULE and mutation.when is None:
             # 只说了钟点、没说日子（V1.391）：「把设计那个改到十点半」。
@@ -517,6 +593,20 @@ def apply_mutation(
                 return move_only_the_clock(tasks, task, at_time, today)
             return tasks.get(task.id)
         if mutation.action is RESCHEDULE and mutation.when is not None:
+            # 「那天前得完」这种交期是**跟着排期一起来**的（V1.403：只有日子没
+            # 钟点的截止词落成那天 23:59）。改期只搬排期、不搬它，就会自相矛盾：
+            # 「不是周五，是下周一」之后回执写着下周一，可问「什么时候交」还
+            # 答「后天截止」（真机第八批逮到）。判据收得很窄 —— **截止日正好
+            # 等于旧排期日**才跟着走：那是一对，动一个必须动另一个。
+            # 独立交期（「周五前交」而排在下周三）不跟着走，跟着走就是把他的
+            # 截止日期擅自改了。
+            paired_due = None
+            if (
+                task.due_time is not None
+                and task.scheduled_for is not None
+                and task.due_time.date() == task.scheduled_for
+            ):
+                paired_due = task.due_time
             saved = tasks.schedule(task.id, mutation.when)
             reminder = saved.reminder_time
             # ``at_time`` = 原话里**明说了钟点**的那一次改期（V1.374）：
@@ -558,6 +648,23 @@ def apply_mutation(
                         day=mutation.when.day,
                     ),
                 )
+            if paired_due is not None:
+                saved = tasks.set_due_time(
+                    task.id,
+                    paired_due.replace(
+                        year=mutation.when.year,
+                        month=mutation.when.month,
+                        day=mutation.when.day,
+                    ),
+                )
+            if paired_due is not None and today is not None:
+                # 标题里那句「周五前」也是这对数的一半（V1.408）：改了日子
+                # 不改它，同一条事务就有两种交期，而用户听到的往往是标题那句。
+                refreshed = refresh_deadline_in_title(
+                    saved.title, mutation.when, today
+                )
+                if refreshed is not None and refreshed != saved.title:
+                    saved = tasks.set_title(task.id, refreshed)
             if today is not None:
                 cleaner = stale_day_in_title(saved.title, mutation.when, today)
                 if cleaner is not None:
@@ -619,6 +726,39 @@ def _advance_a_recurring(tasks: Any, task: Any, rule: Any) -> Any:
 #: 标题开头的相对日子：``明天上午十点跟张总对预算`` 里那两个字。
 _LEADING_DAY_RE = re.compile(r"^(今天|明天|后天|大后天|昨天|前天)")
 _DAY_OFFSETS = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3, "昨天": -1, "前天": -2}
+
+
+#: 「日子词 + 前/之前」——标题里那种**截止**说法（「周五前」「下周一之前」）。
+#: 长词排在前面：先撞「周一」会把「下周一前」拆成「下周一」+ 残留。
+_DEADLINE_IN_TITLE_RE = re.compile(
+    r"(大后天|后天|明天|今天|下周[一二三四五六日天]|本周[一二三四五六日天]"
+    r"|这周|下周|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天])"
+    r"(前|之前)"
+)
+
+
+def refresh_deadline_in_title(title: str, new_day: Any, today: Any) -> str | None:
+    """标题里那句「周五前」变成了假话时，换成**新日子**的同一句话（V1.408）。
+
+    只在调用方**已经确认**「这条的截止日就是排期日」时调用（`apply_mutation`
+    里 `paired_due` 那条路）：那说明标题里这个截止说法当初就是从排期来的，
+    改期之后它必须跟着走，否则同一条事务自相矛盾 —— 回执写「改到下周一」，
+    标题还写着「周五前必须给到」，用户问「什么时候交」听到的是**旧的**那一句。
+
+    三条克制：只换**第一个**截止短语（再往后可能是别的意思）；换不出来
+    （说不清新日子）就不动；换完与原样相同也不动。
+    """
+    if today is None:
+        return None
+    found = _DEADLINE_IN_TITLE_RE.search(title or "")
+    if found is None:
+        return None
+    from .receipt import speak_day
+
+    when = speak_day(new_day, today)
+    if not when:
+        return None
+    return title[: found.start()] + when + found.group(2) + title[found.end():]
 
 
 def stale_day_in_title(title: str, new_day: Any, today: Any) -> str | None:

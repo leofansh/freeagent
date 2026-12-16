@@ -161,7 +161,9 @@ class TestTheEverydaySentenceIsSpoken:
 
     def test_the_receipt_is_spoken_too(self, seeded):
         app, _ = seeded
-        app.chat._llm = _TalkLLM("记下了，放到工作那边。")
+        # V1.412 起「吞了交期」是一道自检：他说的是「周五前」，回执少了
+        # 那个「前」就要被打回（真机上正是这么丢的）。所以这里的话得带上它。
+        app.chat._llm = _TalkLLM("记下了，放到工作那边，周五前得完。")
         out = app.chat.respond("记一件事：周五前把合同发给张总").text
         assert "记下了" in out and "放到工作那边" in out
 

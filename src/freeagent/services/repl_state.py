@@ -293,13 +293,18 @@ def remember_items(
     失败静默：存不上退化成「下一句指代掉回兜底」，那本来就是这条路
     在 V1.331 之前的上限 —— 为存状态报错，会让用户以为自己的话丢了。
     """
-    log = getattr(app, "conversations", None)
-    if log is None:
+    store = getattr(app, "conversations", None)
+    if store is None:
         return
     try:
         with app.lock:
-            conv = log.open(channel, external_key)
+            conv = store.open(channel, external_key)
             ReplStateStore(app.conn).touch_items(conv.id, tuple(items))
     except Exception as exc:  # noqa: BLE001 - 见 docstring
+        # 这里原先是 ``log = getattr(app, "conversations", None)``，except 里
+        # 再 ``log.warning(...)`` —— 局部名把模块 logger 遮蔽了，于是「存不上」
+        # 这条路上抛的是 ``AttributeError``：**答好的那句话变 500，真正的
+        # 异常被它自己盖住**（与 ``web/endpoints_chat._remember_turn`` 同型，
+        # V1.406 修了那处，这处漏了 —— V1.411 补上）。
         log.warning("【remember_items】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
         return
