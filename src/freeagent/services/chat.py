@@ -391,6 +391,17 @@ _STILL_WAITING_RE = re.compile(
     r"(?:还|仍然|一直)?(?:没|未)(?:有)?(?:回|回复|回话|答复|消息|音信|动静|下文)"
     r"|还(?:在)?等(?:着)?(?:他|她|对方|他们)?"
 )
+#: 「不用等 X 了 / X 那边不用跟了」—— 他要撤掉这条等候（V1.443）。
+#:
+#: **整句锚定、且必须收在「了/吧/啦/哦」上**：用包含匹配会把「不等人齐了
+#: 再开会」这种记事也吞进来（有等候时它照样命中，然后悄悄撤掉一条等候）。
+#: 少认一句只是多走一次正常理解，多认一句就是静默改库 —— 代价不对称。
+_LET_GO_RE = re.compile(
+    r"^(?:算了[，,]?)?(?:这事|这件事|那条|这个|那个)?"
+    r"[\u4e00-\u9fff]{0,6}?(?:那边)?"
+    r"(?:就)?(?:不用|不必|不需要|不再|不|别)(?:再)?(?:等|跟)(?:着)?"
+    r"[\u4e00-\u9fff]{0,6}?(?:了|吧|啦|哦)$"
+)
 #: 剥掉日子与「前/截止」这类壳之后，一句话还剩几个实在的字（V1.439）。
 #: 用来分开「他周五前给」（复述回音，只有一个动词）与「他周五前把合同
 #: 寄过来」（一件新的事，得记）。
@@ -2745,6 +2756,11 @@ class ChatService:
         nudge = self._nudge(text)
         if nudge is not None:
             return nudge
+        # 「不用等财务了」= 撤掉这条等候，但那件事还留着（V1.443）。排在
+        # 「还没回话」之前：混着说的时候（「还没回，我不等了」）决定在后一句。
+        let_go = self._let_go(text)
+        if let_go is not None:
+            return let_go
         # 「财务还没回话」= 把问他的点往后挪，不是新记一条（V1.442）。
         # 排在模型之前：模型会把这句话记成一条叫「财务还没回」的待办，而
         # 真正在等的那条继续停在「跟进日已过」上 —— 明天再问、后天再问。
@@ -7019,8 +7035,12 @@ class ChatService:
             self._tasks.set_followup(hit.id, when, via="chat", by_system=True)
         who = hit.waiting_on.who_or_what if hit.waiting_on is not None else "对方"
         # 「他们」「对方」这类代词不当名字用：「催一下他们」是句病话。
-        named = who not in _NOT_A_PERSON
-        ask = f"想早点催{who}，说一句「催一下{who}」也行。" if named else "想早点催，说一句「帮我催一下」也行。"
+        is_named = who not in _NOT_A_PERSON
+        ask = (
+            f"想早点催{who}，说一句「催一下{who}」也行。"
+            if is_named
+            else "想早点催，说一句「帮我催一下」也行。"
+        )
         return self._tag(
             ChatReply(
                 ChatReplyKind.ANSWER,
@@ -7028,9 +7048,67 @@ class ChatService:
                 f"{when.month} 月 {when.day} 日 {when:%H:%M}。" + ask,
                 items=(self._detail_item(hit),),
                 suggestions=(
-                    f"帮我催一下{who}" if named else "帮我催一下",
+                    f"帮我催一下{who}" if is_named else "帮我催一下",
                     f"{hit.title}办完了",
                 ),
+                task_id=hit.id,
+            ),
+            "wait",
+        )
+
+    def _let_go(self, text: str) -> ChatReply | None:
+        """「不用等财务了」—— 撤掉等候，那条事还在（V1.443）。
+
+        闭环的另一头。V1.441 让等候自己会回来问，V1.442 让它会顺延，于是
+        只剩最后一格没接：**他不想等了**。此前说「这事不用等财务了」，回的
+        是「我没把握 —— 你是要记一件事，还是想看点什么？」；那条等候继续
+        挂着，跟进日照样来问，问的还是他已经放弃的那件事。
+
+        「不等了」不是「做完了」，也不是「不做了」：他要的多半是那句
+        「这件事我还是得办，只是不再靠对方回话」。所以撤掉等候、退回清单，
+        把「还在」说出来，并给两个真按得下去的下一步（定个点，或直接不做了）。
+        """
+        from ..services.mutate import _QUESTION_WORDS
+
+        raw = (text or "").strip()
+        if not raw or len(raw) > 24:
+            return None
+        if any(word in raw for word in _QUESTION_WORDS):
+            return None
+        if _LET_GO_RE.search(raw) is None:
+            return None
+        waits = [t for t in self._tasks.list_open() if t.kind is TaskKind.WAIT]
+        if not waits:
+            return None
+        hit = None
+        named = [
+            t
+            for t in waits
+            if (t.waiting_on is not None and t.waiting_on.who_or_what in raw)
+            or _shares_enough(t.title, raw)
+        ]
+        if len(named) == 1:
+            hit = named[0]
+        elif not named and len(waits) == 1:
+            hit = waits[0]
+        if hit is None:
+            return None
+        who = hit.waiting_on.who_or_what if hit.waiting_on is not None else "对方"
+        is_named = who not in _NOT_A_PERSON
+        kept = "他们" if not is_named else who
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        with lock:
+            # 退回普通待办：set_kind 会把 BLOCKED 挪回 INBOX、清掉 waiting_on，
+            # 于是三处「跟进日已过」的判据同时不再命中（它们都读 waiting_on）。
+            after = self._tasks.set_kind(hit.id, TaskKind.ACTION, reason="不再等了")
+        return self._tag(
+            ChatReply(
+                ChatReplyKind.ANSWER,
+                f"好，不再等{kept}了 —— 「{hit.title}」我留着（{after.state.label}），一个字没删。"
+                f"要给它定个点，说一句「明天上午十点提醒我做这个」；"
+                f"真不做了就说「这条不做了」。",
+                items=(self._detail_item(after),),
+                suggestions=("明天上午十点提醒我做这个", "这条不做了"),
                 task_id=hit.id,
             ),
             "wait",
