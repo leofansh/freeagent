@@ -224,7 +224,8 @@ _NUM_CN = r"[〇零一二两三四五六七八九十百\d]{1,3}"
 #: 张总对预算」，而回执另一格已经说了「明天 10:00 提醒你」。
 #: 「三天后」也算在内 —— 它是日子，不是事情。
 _DAY_PREFIX_RE = re.compile(
-    rf"^(?:今天|今日|明天|明日|后天|大后天|昨天|前天|"
+    rf"^(?:今天|今日|今早|今晚|今儿|明天|明日|明早|明晚|明儿个|明儿|后天|大后天|"
+    rf"昨天|昨日|昨早|昨晚|前天|"
     rf"下周{_WEEKDAY_CN}|本周{_WEEKDAY_CN}|这周{_WEEKDAY_CN}|"
     rf"周{_WEEKDAY_CN}|星期{_WEEKDAY_CN}|"
     rf"{_NUM_CN}\s*天(?:之后|以后|后)|"
@@ -244,8 +245,13 @@ def _strip_when_prefix(text: str) -> str:
     或太短就整条退回 —— 那不是时间前缀，是事情的一部分。
     """
     current = text.strip()
-    for _ in range(2):
-        for pattern in (_DAY_PREFIX_RE, _CLOCK_PREFIX_RE):
+    for _ in range(3):
+        # 第三轮剥「提醒我」这层壳（V1.432）：真机「明早八点提醒我带合同」
+        # 剥完日子和钟点，标题剩下「提醒我带合同」—— 那三个字是**壳**，
+        # 不是事情；清单上读作「明早八点提醒带合同」，像在复述录音。
+        # 只在剥完之后还剩下东西时才剥（``_MIN_RECURRING_TITLE`` 守着），
+        # 「提醒我」这一句本身不会变成一个空标题。
+        for pattern in (_DAY_PREFIX_RE, _CLOCK_PREFIX_RE, _REMIND_PREFIX_RE):
             match = pattern.match(current)
             if match is None or match.end() == 0:
                 continue

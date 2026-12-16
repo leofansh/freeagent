@@ -979,6 +979,24 @@ _DO_IT_VERBS = (
 _VAGUE_NOUN_RE = re.compile(r"(?:刚才说的|刚才那个|那个|这个)([\u4e00-\u9fff]{1,5})")
 
 
+def _is_remind_instruction(text: str) -> bool:
+    """「提醒我 X」是在交代一件事，不是来要提醒清单（V1.432）。
+
+    判据刻意窄，两个条件都要满足：
+    ① 说了「提醒我 / 叫我 / 喊我」——「有什么提醒」没有这三个词；
+    ② **不是问法**（没有「什么 / 哪些 / 几点 / 什么时候 / 吗 / 问号」）。
+    「接下来有什么提醒」因此照旧走清单；「明早八点提醒我带合同」走记事。
+    """
+    if not any(w in text for w in ("提醒我", "叫我", "喊我")):
+        return False
+    if any(
+        w in text
+        for w in ("什么", "哪些", "有没有", "几点", "什么时候", "哪件", "哪几", "吗", "？", "?")
+    ):
+        return False
+    return len(text.strip()) >= 4
+
+
 def _vague_noun_conflicts(text: str, title: str) -> bool:
     """「那个会」这种含糊指称，和标题一个字都不沾吗（V1.374）。
 
@@ -3020,6 +3038,13 @@ class ChatService:
         if len(text) > _VIEW_QUERY_MAX_LEN:
             return None
         if not query_shaped(text):
+            return None
+        # **「提醒我 X」是记事，不是来要提醒清单**（V1.432）。真机（无模型时
+        # 也成立）：「明早八点提醒我带合同」被「提醒」二字拽进提醒视图，
+        # 答「接下来没有到点的提醒」—— 他交代了一件事，得到的是一句「没有」，
+        # 而那件事**根本没被记下**。判据是封闭形状：说了「提醒我 / 叫我 /
+        # 喊我」且**不是问法**（没有「什么 / 哪些 / 几点 / 吗」）。
+        if _is_remind_instruction(text):
             return None
         # 复用同一个路由器。它对没命中的会兜底成「今天」并标
         # ``inferred``，所以这里用**这个标记**区分「命中」与「没命中」——
