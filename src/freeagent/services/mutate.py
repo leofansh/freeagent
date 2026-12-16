@@ -92,9 +92,15 @@ NOTE = "note"
 #: 球在对方手里。秘书要做的就是把那一条挪进「等别人」，而不是复述它。
 #: 判据收「等 + 具体的等法」和「在等」这两族；单一个「等」字太松
 #: （「等一下」「等等我」都不是），所以不收。
+#:
+#: V1.444 补「等 <谁> 回话」这一族：原先把人名卡在「等」和「回话」之间就
+#: 漏了，于是「这事先放下，等张总回话」落到下面 :data:`_DROP_RE` 的
+#: 「放下」上 —— 它被判成**放弃**，库里那条真事务差点被挪出清单，而老板
+#: 说的是「先放着，等他回话」。有名字的等待比光秃秃的「等回话」更常见。
 _WAIT_RE = re.compile(
     r"(?:在等|我等他|我等你|等他回|等她回|等他们|等对方|等那边|等回信"
-    r"|等回复|等答复|等消息|等回话|等回音|等审批)"
+    r"|等回复|等答复|等消息|等回话|等回音|等审批"
+    r"|等[\u4e00-\u9fff]{1,4}?(?:回话|回复|答复|回信|回音|消息|审批|签字|批|确认))"
 )
 
 #: 退回自己手上（V1.382）。两种说法，都要带「然后我干什么」：
@@ -655,6 +661,11 @@ def apply_mutation(
 
             clock = getattr(tasks, "_clock", None)
             since = clock.now() if clock is not None else datetime.now()
+            # 跟进时刻与记事那条路同一个默认值（V1.444）：否则「挪进等候」
+            # 和「等他们回话」是同一个动作的两种结果 —— 前者永远不再回来问，
+            # 而回执还写着「这条我不再催你」，听起来像放下了。
+            from .capture import _default_follow_up
+
             return tasks.set_kind(
                 task.id,
                 "wait",
@@ -662,6 +673,7 @@ def apply_mutation(
                     kind=WaitingKind.PERSON,
                     who_or_what=mutation.waiting or "对方",
                     since=since,
+                    follow_up_at=_default_follow_up(since),
                 ),
             )
         if mutation.action is RESUME:

@@ -2600,6 +2600,19 @@ class ChatService:
                 # 一处。判据只放开 WAIT —— 「把周报标完成」在空库上还该说
                 # 「没找到」，那是对已有工作的声称，不能凭空落一条已完成的事。
                 return self._record(stripped, kind=TaskKind.WAIT)
+            if wait_plan.action == WAIT:
+                # 库里有别的事、但**挑不出这一条**（V1.444）：「把合同发给张总，
+                # 等张总回话」此前落到「没找到你说的那一条 —— 现在没有未结束的
+                # 事」，而清单里明明躺着两条。判据不是「库是空的」，是「这句话
+                # 没有可指的那一条」—— 挑得出来就不许另记一条（那会让同一件
+                # 事在库里分成两行）。
+                guess, _ = pick_target(
+                    wait_plan,
+                    context_ids=tuple(context_ids),
+                    open_tasks=self._tasks.list_open(),
+                )
+                if guess is None:
+                    return self._record(stripped, kind=TaskKind.WAIT)
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -7620,11 +7633,22 @@ class ChatService:
             sentence = self._advanced_sentence(after)
         elif plan.action == WAIT:
             # 「我在等他回复」落成的是**状态**：这条不再催老板，改记「在等谁」。
-            # 说清"不催你"很重要，否则用户分不清这是放下了还是在跟。
-            sentence = (
-                f"「{after.title}」挪进等候了 —— 在等{plan.waiting or '对方'}。"
-                "这条我不再催你，等有回音了你说一声。"
+            # 但**不是永远不管**（V1.444）：跟着跟进时刻说清哪天我再问一句，
+            # 否则这句话听起来像「放下了」，而库里那条其实一直挂着。
+            who = plan.waiting or "对方"
+            follow = (
+                after.waiting_on.follow_up_at
+                if after.waiting_on is not None
+                else None
             )
+            if follow is not None:
+                tail = (
+                    f"{follow.month} 月 {follow.day} 日 {follow:%H:%M} 我再问你一句；"
+                    "有回音了你说一声就行。"
+                )
+            else:
+                tail = "这条我不再催你，等有回音了你说一声。"
+            sentence = f"「{after.title}」挪进等候了 —— 在等{who}。" + tail
         elif plan.action == RESUME:
             # 回执要说清「只是球回来了，不是办完了」（V1.382）。此前这句
             # 落到模型手里被判成 DONE，回执写着「标完成了」—— 那件事一个字

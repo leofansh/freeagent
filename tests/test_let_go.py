@@ -73,7 +73,7 @@ class TestLetGo:
         app = _build(tmp_path / "c.db")
         try:
             cai = _waiting(app, "把报价单发给财务", "财务")
-            zhang = _waiting(app, "等张总签合同", "张总")
+            zhang = _waiting(app, "把合同发给张总", "张总")
             app.chat.respond("不用等张总了")
             assert app.tasks.get(zhang).waiting_on is None
             assert app.tasks.get(cai).waiting_on is not None
