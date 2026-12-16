@@ -345,7 +345,15 @@ _PROGRESS_TAIL_RE = re.compile(
     r"^(?P<target>.+?)\s*(?:那事|这事|这件事|那件事|那个|这个)?\s*"
     r"(?P<what>做到一半了?|做了一半了?|弄了一半了?|写了?一半了?"
     r"|推进到(?P<to1>.{1,20})|进行到(?P<to2>.{1,20})|走到(?P<to3>.{1,20})"
+    r"|(?:谈|聊|议|沟通)(?:到|至)(?P<to4>.{1,12})了?"
     r"|卡在(?P<at>.{1,20})|卡住了|遇到(?:了点)?问题|有进展了?|出结果了?)$"
+)
+
+#: 「谈/聊」那一条尾巴要用的**时间词筛查**（V1.459）。真机「合同谈到第二条
+#: 了」是报进展，而「明天跟张总谈到合同」是**记事** —— 同一个「谈到」，
+#: 一个有日子一个是当下。带日子的一律不认进展。
+_PROGRESS_TIME_WORDS = (
+    "明天", "后天", "下周", "下个月", "今天", "上午", "下午", "晚上", "周", "号", "点"
 )
 
 
@@ -368,10 +376,13 @@ def plan_progress(text: str) -> Mutation | None:
     if len(target) < 2 or not what:
         return None
     detail = ""
-    for key in ("to1", "to2", "to3", "at"):
+    for key in ("to1", "to2", "to3", "to4", "at"):
         detail = (match.group(key) or "").strip()
         if detail:
             break
+    if match.group("to4") and any(w in raw for w in _PROGRESS_TIME_WORDS):
+        # 「明天跟张总谈到合同」是记事，不是进展（见 `_PROGRESS_TIME_WORDS`）。
+        return None
     content = what if not detail else f"{what[: what.index(detail)]}{detail}"
     return Mutation(
         NOTE,
