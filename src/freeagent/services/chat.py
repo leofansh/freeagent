@@ -367,6 +367,30 @@ _WHY_WORDS = ("为什么", "凭什么", "排第", "排最前", "原因")
 #: 「排」不收 —— 「排第几」是 why，不是 due。
 _DUE_WORDS = ("什么时候", "到期", "截止", "哪天", "几号", "什么时候到", "due")
 _PROGRESS_WORDS = ("进展", "进度", "到哪", "怎么样了", "什么情况", "咋样", "怎么样")
+#: 「XX 回话了」—— 对方给了回音（V1.439）。前面那截是**谁**，最多四个字
+#: （张总 / 财务 / 李经理）；抽不出人名时走「只有一条在等」那条路。
+_HEARD_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,4}?)(?:那边|这边)?\s*"
+    r"(?:回话了|回信了|回复了|答复了|给回音了|有回音了|有回复了)"
+)
+#: 这几个「谁」其实是代词或时间词，当成名字去比标题只会比错。
+_NOT_A_PERSON = frozenset(
+    {"他们", "对方", "那边", "刚才", "今天", "明天", "已经", "刚刚", "这个", "那个"}
+)
+#: 剥掉日子与「前/截止」这类壳之后，一句话还剩几个实在的字（V1.439）。
+#: 用来分开「他周五前给」（复述回音，只有一个动词）与「他周五前把合同
+#: 寄过来」（一件新的事，得记）。
+_DAY_WORDS_RE = re.compile(
+    r"(?:\d{1,2}\s*月\s*\d{1,2}\s*[日号]|下+(?:个)?(?:周|星期)[一二三四五六日天]"
+    r"|(?:这|本|上|下)?(?:周|星期)[一二三四五六日天]|明天|后天|今天|今早|今晚"
+    r"|明早|明晚|大后天|之前|以前|截止|为止|前)"
+)
+
+
+def _content_chars(text: str) -> int:
+    """剥掉日子与标点后还剩几个字。"""
+    left = _DAY_WORDS_RE.sub("", text or "")
+    return len(re.sub(r"[\s，,。:：!！?？、]", "", left))
 _ALL_WORDS = (
     "全部", "所有", "清单", "一览", "有什么事务", "未结束",
     # 「还剩 / 剩下」问的是**总量**，不是今天（V1.383）。这四句原先全靠
@@ -2684,6 +2708,12 @@ class ChatService:
         progress = self._note_progress(text, context_ids)
         if progress is not None:
             return progress
+        # 「财务回话了」= 那条等候收掉（V1.439）。排在模型之前：模型会把它
+        # 当成一次新的记事，于是库里多一条「在等对方回话」，而原来那条等
+        # 候一直挂着 —— 对方早就回过了，屏上还写着「在等」。
+        heard = self._hear_back(text)
+        if heard is not None:
+            return heard
         # 「下周三我在上海出差」= 那天不在，不是一条待办（V1.421）。
         # 同样排在模型之前：模型会把它记成一条叫「在上海出差」的事务，
         # 而老板的意思是「那天别给我排事」。
@@ -6778,6 +6808,62 @@ class ChatService:
             suggestions=("记一件事", "明天有什么安排"),
         )
 
+    def _answer_hear_back(self, subject: str, open_tasks: list) -> ChatReply | None:
+        """「X 那边有回音了吗」按**回音**回答（V1.439）。
+
+        三种情形分开说：还在等（说清从什么时候开始等）、已经到了并且那条
+        等候收掉了、没有在等的也没有收掉的（交回别的路由，不编）。
+        """
+        waits = [t for t in open_tasks if t.kind is TaskKind.WAIT]
+        if not waits:
+            waits = [
+                t
+                for t in self._repo.list_open()
+                if t.kind is TaskKind.WAIT
+                and (
+                    _shares_enough(subject, t.title)
+                    or (
+                        t.waiting_on is not None
+                        and subject in t.waiting_on.who_or_what
+                    )
+                )
+            ]
+        if waits:
+            task = waits[0]
+            since = task.waiting_on.since if task.waiting_on is not None else None
+            when = ""
+            if since is not None:
+                when = f"（从 {since.month} 月 {since.day} 日 {since:%H:%M} 起）"
+            return self._tag(
+                ChatReply(
+                    ChatReplyKind.ANSWER,
+                    f"{subject}那边还没回音{when} —— 在等的是「{task.title}」。",
+                    items=(self._detail_item(task),),
+                    suggestions=(f"{subject}回话了", "今天该做什么"),
+                    task_id=task.id,
+                ),
+                "wait",
+            )
+        closed = [
+            t
+            for t in self._repo.list_all()
+            if t.kind is TaskKind.WAIT
+            and t.state is TaskState.DONE
+            and _shares_enough(subject, t.title)
+        ]
+        if closed:
+            task = closed[0]
+            return self._tag(
+                ChatReply(
+                    ChatReplyKind.ANSWER,
+                    f"{subject}那边的回音到了 —— 「{task.title}」这条等候已经收掉。",
+                    items=(self._detail_item(task),),
+                    suggestions=("今天该做什么", "这周我得盯哪几件事"),
+                ),
+                "wait",
+            )
+        return None
+
     def _answer_mention(self, text: str) -> ChatReply | None:
         """「张总那边有什么要跟的」「合同的事到哪一步了」（V1.372）。
 
@@ -6799,6 +6885,13 @@ class ChatService:
         open_tasks = [
             t for t in self._repo.list_open() if _shares_enough(subject, t.title)
         ]
+        # 「财务那边有回音了吗」问的不是清单，是**回音**（V1.439）。此前它
+        # 被当成「那边还有几件」，答成一串日子加标题 —— 一句「还没回音，
+        # 从今早等到现在」才是他要的。收掉之后也用同一句口径告诉他。
+        if any(w in stripped for w in ("回音", "回话", "回复", "答复", "消息")):
+            heard = self._answer_hear_back(subject, open_tasks)
+            if heard is not None:
+                return heard
         if not open_tasks:
             return None
         today = self._clock.today()
@@ -7091,6 +7184,95 @@ class ChatService:
         if moved.date() != base.date():
             return None
         return (moved.hour, moved.minute)
+
+    def _hear_back(self, text: str) -> ChatReply | None:
+        """「财务回话了」= 那条等候要收掉（V1.439）。
+
+        真机：「把报价单发给财务了，等他们回话」→ 落成一条等候；过一会儿
+        他说「财务回话了，说周五前给」—— 系统**又新建了一条**，上面那条
+        等候一直挂着「在等对方回话」，而对方早就回过了。秘书收到回音的第
+        一件事是划掉那条等着的，不是再记一条等着的。
+
+        三条克制：
+
+        * 疑问不在这里（「财务回了吗」是查进展，走 ``_answer_progress``）；
+        * **对得上的才收**：标题或「在等谁」里出现这个人才动手；对不上
+          就返回 ``None``，让这句话照旧走它自己的路；
+        * 后面还带着新承诺（「说周五前给」）时，收完那条再把新承诺记成一
+          件事 —— 收掉的与新记的是两件事，回执要说清两件。
+        """
+        from ..cli.parse import parse_date_expr
+        from ..services.mutate import _QUESTION_WORDS
+
+        raw = (text or "").strip()
+        if not raw or any(word in raw for word in _QUESTION_WORDS):
+            return None
+        match = _HEARD_RE.search(raw)
+        if match is None:
+            return None
+        who = match.group(1)
+        if who in _NOT_A_PERSON:
+            who = ""
+        rest = raw[match.end():].strip("，,。！! ")
+        rest = re.sub(r"^(?:说|说是|讲|回复说|答复说)", "", rest).strip("，,。 ")
+        # 新承诺里得**既有个日子、又有件事**才另记一条（「他说周五前把
+        # 合同寄过来」）。只有日子加一个动词的（「周五前给」）是复述回音
+        # 内容 —— 记下来会多一条永远不完成的待办，标题还叫「周五前给」。
+        new_item = ""
+        if rest:
+            leftover = re.sub(r"^\s*[^\u4e00-\u9fff]*", "", rest)
+            if _content_chars(leftover) >= 2 and parse_date_expr(
+                rest, self._clock.today()
+            ) is not None:
+                new_item = rest
+        waits = [t for t in self._tasks.list_open() if t.kind is TaskKind.WAIT]
+        hit = None
+        if who:
+            hit = next(
+                (
+                    t
+                    for t in waits
+                    if who in t.title
+                    or (t.waiting_on is not None and who in t.waiting_on.who_or_what)
+                ),
+                None,
+            )
+        elif len(waits) == 1:
+            # 没点名又只有一条在等：那就是它了，不必再问「哪一条」
+            hit = waits[0]
+        if hit is None:
+            # 没有对应的等候、但回音里带了一件**新的事**（「张总回话了，
+            # 说周五前把合同寄过来」）：记录的标题要是那件事，不是
+            # 「张总回话了，说…」这句转述 —— 后者挂在清单上像个录音。
+            if new_item:
+                # 直接交给记事那条路：它自己会说「已记下：…」，再包一句
+                # 「这句话我记下了」就是同一件事说两遍。
+                return self._record(new_item)
+            return None
+        after = apply_mutation(
+            self._tasks,
+            hit,
+            Mutation(DONE),
+            self._lock if self._lock is not None else _NULL_LOCK,
+            self._clock.today(),
+        )
+        sentence = (
+            f"「{hit.title}」这条等候收掉了 —— {who or '对方'}回音到了。"
+        )
+        recorded = self._record(new_item) if new_item else None
+        if recorded is not None:
+            return ChatReply(
+                ChatReplyKind.RECORDED,
+                sentence + "\n" + recorded.text,
+                items=(self._detail_item(after),) + tuple(recorded.items),
+                task_id=recorded.task_id,
+            )
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            sentence,
+            items=(self._detail_item(after),),
+            task_id=after.id,
+        )
 
     def _names_no_day(self, text: str) -> bool:
         """这句话里**一个日子都没点**吗（V1.434）。
