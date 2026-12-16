@@ -2179,6 +2179,10 @@ class ChatService:
                 # 原话没点日子，模型的猜测同样不算）。
                 hour_minute = self._clock_in_text(text, task.scheduled_for, task)
                 if hour_minute is None:
+                    # 「推迟半小时」给的是**量**，不是日子（V1.437）：
+                    # 这条明明有钟点，往后挪半小时就是答案。
+                    hour_minute = self._relative_clock(text, task)
+                if hour_minute is None:
                     return ChatReply(
                         ChatReplyKind.CLARIFY,
                         f"「{task.title}」改到哪天？说个日子就行（比如「下周三」）。",
@@ -6676,10 +6680,35 @@ class ChatService:
                 away_days, today
             )
         if not busy:
+            if not away_days:
+                return self._tag(
+                    ChatReply(
+                        ChatReplyKind.ANSWER,
+                        f"{span_label}（{span}）天天都空着，哪天都行。",
+                        suggestions=("今天该做什么", "下周有什么安排"),
+                    ),
+                    "free",
+                )
+            # 有「不在的日子」时**不许说「天天都空着」**（V1.438）：真机里
+            # 同一屏上下两句自相矛盾 ——「这周剩下天天都空着，哪天都行」，
+            # 底下紧跟着「不在的日子：明天『要去杭州出差』」。出差那天确实
+            # 没有排事，但往那儿排事就是白排，所以他问「哪天空」要的答案是
+            # **能排事的那些天**，不是「库里没东西的那些天」。
+            gone = {item.day for item in away_days}
+            free = [
+                start + timedelta(days=offset)
+                for offset in range((end - start).days + 1)
+                if start + timedelta(days=offset) not in gone
+            ]
+            if not free:
+                head = f"{span_label}（{span}）没有能排事的日子。"
+            else:
+                names = "、".join(self._day_words(day) for day in free)
+                head = f"{span_label}（{span}）空着的是：{names}。"
             return self._tag(
                 ChatReply(
                     ChatReplyKind.ANSWER,
-                    f"{span_label}（{span}）天天都空着，哪天都行。{away_tail}",
+                    head + away_tail,
                     suggestions=("今天该做什么", "下周有什么安排"),
                 ),
                 "free",
@@ -7029,6 +7058,40 @@ class ChatService:
             hour += 12
         return (hour, minute)
 
+    def _relative_clock(self, text: str, task: Task) -> tuple[int, int] | None:
+        """「推迟半小时」「提前一小时」——相对量改期（V1.437）。
+
+        真机：「明天上午十点跟张总开会」→「把这个会推迟半小时」，回的是
+        **「改到哪天？」** —— 他给的是量，不是日子；这条明明有钟点，往后
+        挪半小时就是答案。一句话听不懂，原因只有一个：**只认了日子，没认
+        相对量**。
+
+        三条克制：
+
+        * 方向词必须**只出现一边**（都是「推迟」或都是「提前」）——
+          两边都有说不清方向，宁可问一句；
+        * 说的是时长（`parse_delay`），「推迟到四点」那种绝对时刻不在这里
+          （那是 `_clock_in_text` 的活）；
+        * 挪过**零点**就返回 ``None``：那不只是改钟点，还得改日子，
+          而这条路上只动钟点 —— 猜一天比问一句贵。
+        """
+        from ..cli.parse import parse_delay
+
+        plus = any(word in text for word in ("推迟", "延后", "往后", "晚"))
+        minus = any(word in text for word in ("提前", "提早", "往前"))
+        if plus == minus:
+            return None
+        delta = parse_delay(text)
+        if delta is None:
+            return None
+        base = task.reminder_time or task.due_time
+        if base is None:
+            return None
+        moved = base + delta if plus else base - delta
+        if moved.date() != base.date():
+            return None
+        return (moved.hour, moved.minute)
+
     def _names_no_day(self, text: str) -> bool:
         """这句话里**一个日子都没点**吗（V1.434）。
 
@@ -7092,6 +7155,12 @@ class ChatService:
                 plan.when if plan.when is not None else target.scheduled_for,
                 target,
             )
+            if at_time is None:
+                # 「推迟半小时」给的是**量**不是钟点（V1.437）：模型那条路
+                # （``_run_plan``）早就接了，规则这条路没接 —— 于是同一句
+                # 「把这个会推迟半小时」在装没装模型的机器上两个结果：
+                # 一个有模型就挪、一个只会反问「改到哪天」。
+                at_time = self._relative_clock(text, target)
         if plan.needs_when and at_time is None:
             return ChatReply(
                 ChatReplyKind.CLARIFY,
