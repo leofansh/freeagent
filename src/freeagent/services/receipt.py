@@ -20,7 +20,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-__all__ = ["receipt_line", "recurring_words", "speak_day"]
+__all__ = ["receipt_line", "recurring_words", "speak_day", "space_before"]
 
 _WEEKDAY_WORD = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日"}
 
@@ -42,21 +42,48 @@ def recurring_words(rule: Any) -> str:
 
 
 def speak_day(day: date, today: date) -> str:
-    """日期说人话：「今天 / 明天 / 昨天 / 12 月 18 日」。"""
+    """日期说人话：「今天 / 明天 / 后天 / 周五 / 下周一 / 12 月 18 日」。
+
+    **为什么不一律写月日（V1.389）**：真机上记三件事，回执念的是
+    「排到 12 月 18 日」「排到 12 月 21 日」—— 老板心里想的是「后天」
+    「下周一」。月日要他去换算，而换算这一步本该是我做的。
+    只有**一眼看不出是哪天**的时候才退回月日（两周以外、更早的过去）。
+    """
     delta = (day - today).days
     if delta == 0:
         return "今天"
     if delta == 1:
         return "明天"
+    if delta == 2:
+        return "后天"
+    if delta == 3:
+        return "大后天"
     if delta == -1:
         return "昨天"
+    if delta == -2:
+        return "前天"
+    # 同一周内还没到周末：说周几最省事（「周五」比「12 月 18 日」好认）。
+    week_span = 6 - today.weekday()  # 距本周日还有几天
+    if 0 < delta <= week_span:
+        return f"周{_WEEKDAY_WORD[day.isoweekday()]}"
+    if week_span < delta <= week_span + 7:
+        return f"下周{_WEEKDAY_WORD[day.isoweekday()]}"
     return f"{day.month} 月 {day.day} 日"
+
+
+def space_before(words: str) -> str:
+    """日期词前面要不要一个空格（V1.389）。
+
+    「改到周五」「改到后天」不加，「改到 12 月 18 日」要加 —— 中文里只有
+    阿拉伯数字开头才需要那一格。**原先按词表判断**（只放行今天/明天/昨天），
+    于是新增的「后天」「下周一」全被塞进了空格：「改到 下周一了」。
+    """
+    return " " if words[:1].isdigit() else ""
 
 
 def _scheduled_phrase(day: date, today: date) -> str:
     words = speak_day(day, today)
-    # 「排到今天」不加空格，「排到 12 月 18 日」要加 —— 中文里那是两句话。
-    return f"排到{words}" if words in ("今天", "明天", "昨天") else f"排到 {words}"
+    return f"排到{space_before(words)}{words}"
 
 
 def already_had_line(
@@ -115,9 +142,12 @@ def receipt_line(
     if waiting_on is not None:
         who = getattr(waiting_on, "who_or_what", "") or ""
         bits.append(f"在等 {who}".strip())
-    if scheduled is not None:
+    # 提醒就落在排期那一天时，「排到 X，X 10:00 提醒你」是同一个日子说两遍
+    # （V1.389）。只说提醒那一句 —— 它把日子和钟点一起说清了。
+    day_said_elsewhere = reminder is not None and scheduled == reminder.date()
+    if scheduled is not None and not day_said_elsewhere:
         bits.append(_scheduled_phrase(scheduled, today))
-    else:
+    elif scheduled is None:
         # 必须明说：不说的话用户记完再问「今天该做什么」看不到它，会再记一遍。
         # 说人话（V1.367）：「这一屏」是界面里的词，老板不看界面结构，他要
         # 知道的是「今天要不要惦记这件事」。

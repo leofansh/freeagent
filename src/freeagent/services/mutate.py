@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 from typing import Any, Sequence
 
 __all__ = [
@@ -52,6 +52,7 @@ __all__ = [
     "apply_mutation",
     "delete_target_hint",
     "is_delete_request",
+    "move_only_the_clock",
     "pick_target",
     "plan_mutation",
     "stale_day_in_title",
@@ -118,12 +119,19 @@ _RESCHEDULE_RE = re.compile(
 #: 指代：**强**的那几个说得清是「某一条事务」（这条 / 这件 / 上一条）；
 #: **弱**的那几个（它 / 这个 / 那个）也可能是「这个话题先放放」——
 #: 弱指代不构成「这是改动」的充分条件，还要看那句话是不是暂缓表态。
-_TASK_DEICTIC = ("这条", "这件", "这一条", "上一条", "刚才那条", "刚记的")
+_TASK_DEICTIC = ("这条", "这件", "那件", "这一条", "上一条", "刚才那条", "刚记的")
 _WEAK_DEICTIC = ("它", "这个", "那个")
 _DEICTIC = _TASK_DEICTIC + _WEAK_DEICTIC
 
 #: 序号：「第 2 个」「第二条」。
 _ORDINAL_RE = re.compile(r"第\s*([0-9一二三四五六七八九十])\s*[个条件]")
+
+#: 句中那个钟点（「改到十点半」）。剥关键字时要去掉 —— 时间不是标题里的词。
+_CLOCK_ONLY_RE = re.compile(
+    r"(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?\s*"
+    r"[0-9〇零一二两三四五六七八九十]{1,3}\s*(?:点|[:：])\s*"
+    r"(?:[0-9〇零一二两三四五六七八九十]{1,3}|半)?\s*分?"
+)
 
 _CN_ORDINAL = {
     "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
@@ -189,6 +197,10 @@ def _strip_words(text: str, *patterns: re.Pattern[str]) -> str:
     out = text
     for pattern in patterns:
         out = pattern.sub(" ", out)
+    # 钟点不是标题里的词（V1.391）：「把跟设计对方案那件改到十点半」剥完
+    # 还留着「十点半」，拿去标题里搜就永远搜不到 —— 于是一条明明点得出名
+    # 的改动被答成「没找到你说的那一条」。
+    out = _CLOCK_ONLY_RE.sub(" ", out)
     for word in _DEICTIC:
         out = out.replace(word, " ")
     out = _ORDINAL_RE.sub(" ", out)
@@ -384,28 +396,52 @@ def pick_target(
             if task is not None:
                 return task, ()
         return None, tuple(by_id[i] for i in context_ids if i in by_id)
+    # **名字比指代更确定**（V1.391）：一句「把跟设计对方案那件改到十点半」
+    # 既点了名又带着「那件」。此前指代先走，上一屏是空的 → 明明点得出名的
+    # 一件被答成「你说的是哪一条？」。名字命中了就用名字，指代只在名字
+    # 落空时兜底。
+    words = [w for w in mutation.keywords.split(" ") if w] if mutation.keywords else []
+    hits: list[Any] = []
+    if words:
+        hits = [t for t in open_tasks if all(w in t.title for w in words)]
+        if not hits:
+            # 退一步：任一词命中。用户说得比标题简略是常态（「周报」）。
+            hits = [t for t in open_tasks if any(w in t.title for w in words)]
+    if len(hits) == 1:
+        return hits[0], ()
     if mutation.deictic:
         # 「它」 = 上一屏第一条。**只取一条**：两条都算「它」就等于没指。
         for task_id in context_ids:
             task = by_id.get(task_id)
             if task is not None:
                 return task, ()
-        return None, tuple(open_tasks)
-    if not mutation.keywords:
+        return None, tuple(hits) if hits else tuple(open_tasks)
+    if not words:
         # 既没指代也没说是什么（光一句「完成了」）：**不猜**。用户可能是在
         # 答我上一个问题，也可能是说某件具体的事 —— 猜错就是把别人的事改了。
         return None, tuple(open_tasks)
-
-    words = [w for w in mutation.keywords.split(" ") if w]
-    if not words:
-        return None, tuple(open_tasks)
-    hits = [t for t in open_tasks if all(w in t.title for w in words)]
-    if not hits:
-        # 退一步：任一词命中。用户说得比标题简略是常态（「周报」）。
-        hits = [t for t in open_tasks if any(w in t.title for w in words)]
-    if len(hits) == 1:
-        return hits[0], ()
     return None, tuple(hits)
+
+
+def move_only_the_clock(tasks: Any, task: Any, at_time: Any, today: Any) -> Any:
+    """只改钟点，日子原样留着（V1.391）。
+
+    落在哪一格看这条事务**本来靠什么提醒**：一次性提醒改 ``reminder_time``，
+    其它改 ``due_time``（那是「几点之前办完」，与记事时的规则一致）。
+    带周期的由规则自己算，这里不动。
+    """
+    hour, minute = at_time
+    if task.reminder_rule is not None:
+        return tasks.get(task.id)
+    if task.reminder_time is not None:
+        return tasks.set_reminder_time(
+            task.id, task.reminder_time.replace(hour=hour, minute=minute)
+        )
+    day = task.scheduled_for or (today if today is not None else date.today())
+    base = task.due_time
+    if base is None:
+        base = datetime.combine(day, dtime(hour, minute))
+    return tasks.set_due_time(task.id, base.replace(hour=hour, minute=minute))
 
 
 def apply_mutation(
@@ -464,6 +500,13 @@ def apply_mutation(
             # 退回「我得做」。`set_kind` 里那条「BLOCKED 回 INBOX」正好
             # 是这里要的 —— 不必自己算状态。
             return tasks.set_kind(task.id, "action")
+        if mutation.action is RESCHEDULE and mutation.when is None:
+            # 只说了钟点、没说日子（V1.391）：「把设计那个改到十点半」。
+            # 此前这种情况一律回「改到哪天？」，等于把他刚说的时间丢回给他 ——
+            # 他点的是一条已经排在大后天的事，指的就是那天改到 10:30。
+            if at_time is not None:
+                return move_only_the_clock(tasks, task, at_time, today)
+            return tasks.get(task.id)
         if mutation.action is RESCHEDULE and mutation.when is not None:
             saved = tasks.schedule(task.id, mutation.when)
             reminder = saved.reminder_time
@@ -471,14 +514,27 @@ def apply_mutation(
             # 「给张总打电话聊合同改到明天四点」。此前只搬日子，「四点」被
             # 丢掉，回执还写「本来就排在明天，还是那天」—— 用户以为改好了，
             # 四点不会响。只动**一次性提醒**；带周期的由规则自己算下一次。
-            if (
-                at_time is not None
-                and saved.reminder_rule is None
-                and reminder is not None
-            ):
+            if at_time is not None and saved.reminder_rule is None:
                 hour, minute = at_time
-                return tasks.set_reminder_time(
-                    task.id, reminder.replace(hour=hour, minute=minute)
+                if reminder is not None:
+                    return tasks.set_reminder_time(
+                        task.id, reminder.replace(hour=hour, minute=minute)
+                    )
+                # 没有提醒那一格：钟点落到**截止**上（V1.391）。原先这一支
+                # 只认提醒，于是「把设计那个改到十点半」这种（只有排期、没有
+                # 提醒）句子把十点半整段丢掉了，回执还写着「还是那天」。
+                base = saved.due_time or datetime.combine(
+                    mutation.when, dtime(hour, minute)
+                )
+                return tasks.set_due_time(
+                    task.id,
+                    base.replace(
+                        year=mutation.when.year,
+                        month=mutation.when.month,
+                        day=mutation.when.day,
+                        hour=hour,
+                        minute=minute,
+                    ),
                 )
             if (
                 reminder is not None

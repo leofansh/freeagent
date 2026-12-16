@@ -54,6 +54,7 @@ from ..services.mutate import (
     RESUME,
     WAIT,
     Mutation,
+    move_only_the_clock,
     apply_mutation,
     delete_target_hint,
     is_delete_request,
@@ -570,6 +571,10 @@ _RECURRING_WORDS = ("每天", "每日", "天天", "每周", "每星期")
 
 #: 「它 / 这条」这一族（V1.359）：只有说了指代，才允许回头看上一屏。
 _REFER_WORDS = ("它", "这条", "那条", "这件", "那件", "这个", "刚才", "刚刚")
+#: 指代词里**带名词位**的那几个（V1.391）：「把设计**那个**改到十点半」
+#: 里的「那个」指的是一件具体的事，不是「随便哪一条」。单候选兜底时要用它
+#: 判「用户点的到底是不是这一条」，所以与 ``_REFER_WORDS`` 分开列。
+_DEMONSTRATIVES = ("那个", "这个", "那条", "这条", "那件", "这件", "它")
 
 
 def _longest_shared_run(a: str, b: str) -> int:
@@ -738,6 +743,29 @@ def _drops_the_recurrence(spoken: str, facts) -> bool:
 _CAPTURE_CLAIMS = ("记下了", "已记下", "已经记下", "已记录", "记好了", "记上了")
 
 
+def _drops_the_time(spoken: str, facts) -> bool:
+    """记事回执把「哪天几点叫」说丢了（V1.390）。
+
+    真机原话：「记下了，下周一上午九点过一遍明年预算，放到默认脉络那边，
+    **到点提醒你**。」—— 事实里写着「提醒 下周一 09:00」，说出来只剩
+    「到点」。用户记一件事时最想确认的就是这一格，而「到点」等于没说。
+
+    判据比 ``_drops_the_day`` 宽一档：后者只在**用户问「什么时候」**时才查，
+    这里查的是**回执本身**——事实里有提醒时刻，转述里就必须出现一个日子
+    或钟点的说法（``_DAY_TOKEN_RE``）。宽一档的代价（好句子被退回模板）
+    可以接受：模板那句本来就把日子钟点说全了。
+    """
+    if not facts:
+        return False
+    timed = any(
+        label == "提醒" and value and value != _NO_REMINDER
+        for label, value in facts
+    )
+    if not timed:
+        return False
+    return _DAY_TOKEN_RE.search(spoken) is None
+
+
 def _claims_a_capture(spoken: str) -> bool:
     """这句话在宣称「已经记下来了」。
 
@@ -885,8 +913,15 @@ def _drops_the_old_day(
 
 
 def gap_for(words: str) -> str:
-    """「改到周三」不空格，「改到 12 月 18 日」要空格 —— 中文里那是两句话。"""
-    return "" if words in ("今天", "明天", "昨天") else " "
+    """「改到周三」不空格，「改到 12 月 18 日」要空格 —— 中文里那是两句话。
+
+    判据在 ``services.receipt.space_before``：回执那边同样要问这个问题，
+    两处各写一份词表，新增「后天 / 下周一」时就会漏一处（V1.389 实测
+    「改到 下周一了」）。
+    """
+    from .receipt import space_before
+
+    return space_before(words)
 
 
 #: 声称「动过」的说法。事实里明写「还是那天」时，这些一个都不能出现。
@@ -927,11 +962,41 @@ def _reschedule_line(before: Task, after: Task, today: date) -> str:
                 f"「{after.title}」{gap_for(old_words)}{old_words}没变，"
                 f"{old_at:%H:%M} 改到 {new_at:%H:%M} 了。"
             )
+        # 日子不动、只把钟点说上了（V1.391）：「把设计那个改到十点半」。
+        # 此前这里只看提醒那一格，于是真改了 ``due_time``、回执还写「还是
+        # 那天」—— 用户以为没动过，十点半不会有人记着。
+        old_due, new_due = before.due_time, after.due_time
+        if new_due is not None and (
+            old_due is None or old_due.time() != new_due.time()
+        ):
+            line = f"「{after.title}」{gap_for(old_words)}{old_words}不动"
+            return f"{line}，改成 {new_due:%H:%M} 前办完。"
         return f"「{after.title}」本来就排在{gap_for(old_words)}{old_words}，还是那天。"
     return (
         f"「{after.title}」原来是{gap_for(old_words)}{old_words}，"
         f"改到{gap_for(new_words)}{new_words}了。"
     )
+
+
+#: 「刚才我说了什么」这一族（V1.390）。判据收得窄：要**既有回指**（刚才 /
+#: 刚刚），又有**问数量或内容**（什么 / 几件 / 哪些）。三样不齐的一律不接：
+#: 「刚才说的那个改到四点」是改期（V1.374）、「刚才说的事还有几件没做」问的是
+#: 未完成（V1.385），两条各有专门出口，被这里截走就会答成一份「今天交代了什么」。
+_RECAP_POINTERS = ("刚才", "刚刚")
+_RECAP_VERBS = ("说", "讲", "交代", "记", "提")
+_RECAP_ASKS = ("什么", "哪些", "哪几", "几件", "几个", "几条", "多少")
+_RECAP_NOT_ASKED = ("提醒", "没做", "没弄", "没办", "还没", "没完成")
+
+
+def _asks_recap(text: str) -> bool:
+    """问的是「刚才交代了什么」吗（V1.390）。"""
+    if not any(word in text for word in _RECAP_POINTERS):
+        return False
+    if any(word in text for word in _RECAP_NOT_ASKED):
+        return False
+    if not any(word in text for word in _RECAP_VERBS):
+        return False
+    return any(word in text for word in _RECAP_ASKS)
 
 
 #: 一屏里有几条时，模型爱把答复写成「1. … 2. …」。提示词里写着不许用列表
@@ -1183,6 +1248,7 @@ class ChatService:
             or (no_change and _claims_a_move(spoken))
             or _drops_the_day(asked, spoken, source_text)
             or _drops_the_recurrence(spoken, reply.facts)
+            or _drops_the_time(spoken, reply.facts)
             or _is_a_list(spoken)
             or (
                 reply.kind is not ChatReplyKind.CLARIFY
@@ -1369,11 +1435,25 @@ class ChatService:
             clock = None
         elif move == "reschedule":
             if plan.when is None:
+                # 只说了钟点也算说了时间（V1.391）：「把设计那个改到十点半」
+                # 指的是这条本来就排着的那天改成 10:30。此前一律回「改到
+                # 哪天？」，等于把他刚说的时间丢回给他。
+                hour_minute = self._clock_in_text(text, task.scheduled_for, task)
+                if hour_minute is None:
+                    return ChatReply(
+                        ChatReplyKind.CLARIFY,
+                        f"「{task.title}」改到哪天？说个日子就行（比如「下周三」）。",
+                        items=(self._detail_item(task),),
+                        suggestions=("改到明天", "改到下周一"),
+                    )
+                after = move_only_the_clock(
+                    self._tasks, task, hour_minute, self._clock.today()
+                )
                 return ChatReply(
-                    ChatReplyKind.CLARIFY,
-                    f"「{task.title}」改到哪天？说个日子就行（比如「下周三」）。",
-                    items=(self._detail_item(task),),
-                    suggestions=("改到明天", "改到下周一"),
+                    ChatReplyKind.RECORDED,
+                    _reschedule_line(task, after, self._clock.today()),
+                    items=(self._detail_item(after),),
+                    task_id=after.id,
                 )
             # 模型点了名，可**原话里那个指称对不上那条**（V1.374）：
             # 「刚才说的那个会改到四点」—— 它从上一屏挑了唯一一条，答成
@@ -1384,14 +1464,7 @@ class ChatService:
             # 标题一个字都不沾**才问。「改到周五」「把周报改到周四」没有
             # 这种指称，照旧直接改 —— 那才是用户最常说的话。
             if _vague_noun_conflicts(text, task.title):
-                return ChatReply(
-                    ChatReplyKind.CLARIFY,
-                    f"这句像要改时间，但「{text.strip()}」我对不上是哪一条。"
-                    f"你说的是「{task.title}」吗？说是，我就改。",
-                    items=(self._detail_item(task),),
-                    suggestions=(f"把{task.title}改到{plan.when.month}月"
-                                 f"{plan.when.day}日",),
-                )
+                return self._vague_reschedule_reply(task, text)
             change = Mutation(RESCHEDULE, when=plan.when, source=text)
             clock = self._clock_in_text(text, plan.when, task)
         else:  # pragma: no cover - MOVES 是闭集，走到这里说明两处不同步
@@ -1479,6 +1552,20 @@ class ChatService:
             asked=text,
             hint="提醒一句那天已经过了，再给一个能立刻用上的出口（标完成或挪到今天）",
             clarify=True,
+        )
+
+    def _vague_reschedule_reply(self, task: Task, text: str) -> ChatReply:
+        """「那个会改到四点」对不上这一条：问一句，别动库（V1.374 / V1.391）。
+
+        ``_run_plan`` 与 ``mutate`` 两条路共用这份话 —— 两处各写一份，必然
+        一处改了另一处还是旧的（V1.391 就是这样漏的：模型那条路拦着，规则
+        那条路照改）。
+        """
+        return ChatReply(
+            ChatReplyKind.CLARIFY,
+            f"这句像要改时间，但「{text.strip()}」我对不上是哪一条。"
+            f"你说的是「{task.title}」吗？说是，我就改。",
+            items=(self._detail_item(task),),
         )
 
     def _moved_reply(self, before: Task, after: Task, text: str) -> ChatReply:
@@ -1652,6 +1739,13 @@ class ChatService:
                 return missed
         if is_fired_question(stripped):
             return self._answer_fired(stripped)
+        # 「刚才我说了几件事」（V1.390）：答案在库里（今天新建的事务），不在
+        # 最近三条对话里 —— 放在**模型之前**，理由与上面四道相同。实测：
+        # 交给模型时它答「刚才您只说了「你帮我盯着点」，没提新的事」，
+        # 而库里那三件就是老板刚才交代的。
+        recap = self._recap_today(stripped)
+        if recap is not None:
+            return recap
         # 「张总那边有什么要跟的」（V1.372）也在模型之前：要答这句必须**看库**
         # —— 谁是张总、他名下挂着几件，模型两样都看不见。实测它被交到模型
         # 手里时回的是「我没把握 —— 你是要记一件事，还是想看点什么？」，
@@ -1919,6 +2013,11 @@ class ChatService:
                 and self._sounds_like_reschedule(stripped)
                 and _shares_enough(referred.title, stripped)
             ):
+                # 同一道「含糊名词」闸（V1.391）：`_run_plan` 里早就拦了，
+                # 这条规则路没拦 —— 「刚才说的那个会改到四点」会真的把
+                # 「打电话聊合同」挪到四点。两条路必须同一把尺子。
+                if _vague_noun_conflicts(stripped, referred.title):
+                    return self._cannot_identify(stripped)
                 return self.mutate(stripped, context_ids=[referred.task_id])
             return self._answer_about(stripped, referred)
 
@@ -2590,6 +2689,16 @@ class ChatService:
         if captured.duplicate:
             # 老板把同一句话说两遍是常事（没听清、怕漏、手滑）。**不新建**，
             # 也不装成刚记下 —— 让他知道「这条已经在册上」，才敢不再说一遍。
+            #
+            # **但「另一件」不能跟着一起被吞**（V1.390）：真机（金标评测）
+            # 「明天上午十点跟张总对预算，下午三点把材料发给财务」，第一段
+            # 早就在册上，于是整句回了「这条已经在册上了」—— 那半句「把材料
+            # 发给财务」从来没被记过，而回执读起来像都记好了。去重只看第一段，
+            # 所以有 ``also`` 时必须继续往下走。
+            if also:
+                return self._record_more(
+                    text, captured, kind, role_ids, also, first_is_old=True
+                )
             return self._maybe_voice(
                 ChatReply(
                     ChatReplyKind.RECORDED,
@@ -2661,6 +2770,8 @@ class ChatService:
         kind: TaskKind,
         role_ids: Sequence[str],
         also: Sequence[str],
+        *,
+        first_is_old: bool = False,
     ) -> ChatReply:
         """把同一句话里**其余的几件**也记下，回执合成一条（V1.352）。
 
@@ -2699,7 +2810,12 @@ class ChatService:
         lines, facts = [], []
         for index, one in enumerate(captures, 1):
             when = self._when_words(one, today)
-            lines.append(_day_then_title(when, one.task.title))
+            line = _day_then_title(when, one.task.title)
+            # 第一段本来就在册上时要说出来（V1.390）：不说的话「记下了 2 件」
+            # 会让他以为那件又记了一遍。
+            if first_is_old and index == 1:
+                line += "（本来就在册上）"
+            lines.append(line)
             facts.append((f"第 {index} 件", f"{one.task.title}｜{when}"))
         roles = "、".join(self._role_names(captures[0].task))
         if roles:
@@ -2760,7 +2876,34 @@ class ChatService:
             facts.append(("提醒", _NO_REMINDER))
         if captured.waiting_on is not None:
             facts.append(("在等", str(captured.waiting_on)))
+        # 那一刻你已经有别的事了（V1.392）：秘书会顺口说一句，工具不会。
+        clash = self._same_slot(task, captured)
+        if clash is not None:
+            facts.append(("同刻还有", f"「{clash.title}」"))
         return tuple(facts)
+
+    def _same_slot(self, task: Task, captured) -> Task | None:
+        """同一天、同一个钟点上是不是已经有别的事（V1.392）。
+
+        只判**同一刻**（截止或提醒都算「那一刻」），不判「那天太挤」，也不
+        给调度建议 —— 「撞车」这件事只有老板自己能判断该挪哪件。判据窄是
+        刻意的：多报一句「你那天有三件事」就变成念报表。
+        """
+        mine = captured.due or captured.reminder
+        if mine is None:
+            mine = task.due_time or task.reminder_time
+        if mine is None:
+            return None
+        mine = mine.replace(second=0, microsecond=0)
+        for other in self._tasks.list_open():
+            if other.id == task.id:
+                continue
+            for moment in (other.due_time, other.reminder_time):
+                if moment is not None and moment.replace(
+                    second=0, microsecond=0
+                ) == mine:
+                    return other
+        return None
 
     def _day_words(self, when) -> str:
         """把日期说成人话（V1.335）：「今天 / 明天 / 昨天 / 12 月 15 日」。
@@ -3115,6 +3258,14 @@ class ChatService:
             if len(picked) == 1:
                 return next(iter(picked.values()))
         if len(ruled) == 1:
+            # 唯一候选 ≠ 就是它（V1.391）。真机：库里只有「看日报」带规则，
+            # 用户说「把设计那个改到十点半」—— 指代的是另一件（那件没规则），
+            # 结果改的是日报的提醒时刻，两边都不报错。
+            # 判据：说了指代（「那个/这条/它」）而候选标题一个字都不沾 → 不猜。
+            if any(w in text for w in _DEMONSTRATIVES) and not _shares_enough(
+                ruled[0].title, text
+            ):
+                return None
             return ruled[0]
         return None
 
@@ -3615,6 +3766,47 @@ class ChatService:
             ChatReplyKind.ANSWER,
             head + "：\n" + "\n".join(lines),
             suggestions=("今天该做什么", "有什么提醒"),
+        )
+
+    def _recap_today(self, text: str) -> ChatReply | None:
+        """「刚才我说了什么 / 几件事」—— 把今天交代过的事**摆回去**（V1.390）。
+
+        真机实测：一段对话里刚记了三件，问「刚才我说了几件事」，答的是
+        「刚才您只说了「今天好累」「你帮我盯着点」「明天几点有空」，没提具体
+        要办的事」—— 它读的是最近三条**闲聊**，而那三件不在窗口里。
+
+        这一句对老板的意思是「我交代的你接住了吗」，答案在库里（今天新建的
+        事务），不在最近三条对话里。所以这句必须自己答，不能交给模型照着
+        上下文猜 —— 猜出来的「没提具体要办的事」比不答更糟。
+        """
+        if not _asks_recap(text):
+            return None
+        today = self._clock.today()
+        midnight = datetime.combine(today, datetime.min.time())
+        made = self._tasks.created_since(midnight)
+        if not made:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "今天还没记下要办的事 —— 刚才那几句都是聊天。",
+                suggestions=("今天该做什么", "记一件事"),
+            )
+        lines: list[str] = []
+        for task in made:
+            day = task.scheduled_for
+            head = speak_day(day, today) if day is not None else "还没排日子"
+            # 标题常带「明天」（那是照老板的说法留的），前面再写一遍就是
+            # 「明天　明天上午十点…」（V1.388 同一条判据，共用一份）。
+            line = _day_then_title(head, task.title)[len("· ") :]
+            # **已经放下的照旧列出来**：老板问「我说了几件」，答「2 件」而
+            # 他明明说了 3 件，等于把自己刚做过的事抹掉了。放在行尾标注，
+            # 数量才对得上账。
+            if not task.is_open:
+                line += "（已放下）" if task.state is TaskState.DROPPED else "（已办完）"
+            lines.append("  " + line)
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"今天你交代了 {len(made)} 件，都记下了：\n" + "\n".join(lines),
+            suggestions=("今天该做什么", "还有几件没做完"),
         )
 
     def _after_words(self, task_id: str, fired: Any) -> str:
@@ -4464,27 +4656,37 @@ class ChatService:
         if plan is None:
             # 认不出是哪种改动：如实说，且**别教命令**（推送通道没有命令行）。
             return self._cannot_mutate(text)
-        if plan.needs_when:
-            return ChatReply(
-                ChatReplyKind.CLARIFY,
-                "改到哪天？说个日子就行（明天 / 下周三 / 12 月 18 日）。",
-                suggestions=("明天", "下周"),
-            )
         open_tasks = self._tasks.list_open()
         target, candidates = pick_target(
             plan, context_ids=tuple(context_ids), open_tasks=open_tasks
         )
         if target is None:
             return self._which_one(candidates, plan)
+        # 只说了钟点也算说了时间（V1.391）：「改到十点半」不是「没说哪天」，
+        # 它指的是这条本来就排着的那天改成 10:30，由 ``apply_mutation``
+        # 只动钟点。真没给时间才问。
+        at_time = None
+        if plan.action == RESCHEDULE:
+            at_time = self._clock_in_text(
+                text,
+                plan.when if plan.when is not None else target.scheduled_for,
+                target,
+            )
+        if plan.needs_when and at_time is None:
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "改到哪天？说个日子就行（明天 / 下周三 / 12 月 18 日）。",
+                suggestions=("明天", "下周"),
+            )
+        # 「那个会改到四点」：名词与这一条一个字都不沾，就不许动（V1.391）。
+        # 模型那条路（``_run_plan``）早有这道闸，规则这条路没有 —— 于是
+        # 同一句话在「先问一句」和「真的改掉」之间取决于它走哪条路。
+        if plan.action == RESCHEDULE and _vague_noun_conflicts(text, target.title):
+            return self._vague_reschedule_reply(target, text)
         # 改到**已经过去**的日子不落库（V1.355）。同一条闸，两个入口共用。
         if plan.action == RESCHEDULE and plan.when is not None:
             if plan.when < self._clock.today():
                 return self._past_day_reply(target, plan.when, text)
-        # 「改到明天四点」里的「四点」（V1.374）：`plan_mutation` 只认日子，
-        # 钟点由这里从原话里读 —— 与 ``_run_plan`` 走的是同一个方法。
-        at_time = None
-        if plan.action == RESCHEDULE and plan.when is not None:
-            at_time = self._clock_in_text(text, plan.when, target)
         after = apply_mutation(
             self._tasks, target, plan,
             self._lock if self._lock is not None else _NULL_LOCK,
@@ -4638,3 +4840,4 @@ class ChatService:
                 task.scheduled_for.isoformat() if task.scheduled_for else None
             ),
         )
+

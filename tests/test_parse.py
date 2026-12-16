@@ -27,6 +27,8 @@ TODAY = date(2026, 9, 26)  # 周六
         ("后天要交", date(2026, 9, 28)),
         ("大后天要交", date(2026, 9, 29)),
         ("3天后交", date(2026, 9, 29)),
+        ("三天后交", date(2026, 9, 29)),   # V1.391 中文数字也认
+        ("十天后交", date(2026, 10, 6)),
         ("2026-10-05 交", date(2026, 10, 5)),
         ("2026/10/05 交", date(2026, 10, 5)),
         # 2026-09-26 是周六，本周 = 09-21..09-27，下周 = 09-28..10-04
@@ -176,3 +178,4 @@ def test_a_recurring_reminder_is_read(text, expected):
 )
 def test_a_recurring_reminder_is_not_guessed(text):
     assert parse_recurrence(text, TODAY) is None
+

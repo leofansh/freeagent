@@ -39,6 +39,7 @@ from freeagent.services.mutate import (
     plan_mutation,
 )
 from freeagent.services.recurrence import RecurrenceRule
+from freeagent.services.receipt import speak_day
 
 TODAY = date(2026, 12, 14)
 
@@ -268,8 +269,11 @@ class TestTheReplySaysBothDays:
         app, task = mine
         reply = app.chat.respond("把它改到周五", context_ids=[task.id])
         assert "原来是明天" in reply.text, reply.text
-        assert "12 月 18 日" in reply.text, reply.text
-        assert reply.text.index("明天") < reply.text.index("12 月 18 日"), (
+        # V1.389 起两周内说人话（「周五」而不是「12 月 18 日」），
+        # 所以这里问 speak_day 要那个词，而不是把月日写死。
+        new_words = speak_day(date(2026, 12, 18), TODAY)
+        assert new_words in reply.text, reply.text
+        assert reply.text.index("明天") < reply.text.index(new_words), (
             "先说原来哪天 —— 读的人才能立刻判断这一挪对不对"
         )
 
@@ -279,7 +283,7 @@ class TestTheReplySaysBothDays:
         app.tasks.schedule(task.id, date(2026, 12, 18))
         reply = app.chat.respond("把它改到周五", context_ids=[task.id])
         assert "原来" not in reply.text and "改到" not in reply.text, reply.text
-        assert "12 月 18 日" in reply.text
+        assert speak_day(date(2026, 12, 18), TODAY) in reply.text
 
 
 class TestTheTitleStopsLying:
@@ -486,3 +490,34 @@ class TestAPastDayIsNotWritten:
         reply = app.chat.respond("把周报改到上周三")
         assert "把它标完成" in reply.suggestions
         assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 15)
+
+
+class TestOnlyTheClockWasMentioned:
+    """只说了钟点，也能改（V1.391）。
+
+    真机：「把设计那个改到十点半」原先答「本来就排在大后天，还是那天」——
+    十点半被丢了，而用户以为改好了。指的那件本来就排着某一天，说的就是那天。
+    """
+
+    def test_the_clock_moves_and_the_day_stays(self, app) -> None:
+        role = app.roles.create("工作", note="").id
+        task = app.tasks.create("跟设计对方案", [role])
+        app.tasks.schedule(task.id, date(2026, 12, 19))
+        reply = app.chat.respond("把跟设计对方案那件改到十点半")
+        assert reply.kind.name == "RECORDED", reply.text
+        after = app.tasks.get(task.id)
+        assert after.scheduled_for == date(2026, 12, 19), after.scheduled_for
+        assert after.due_time is not None and after.due_time.hour == 10
+        assert after.due_time.minute == 30
+
+    def test_an_existing_reminder_moves_instead(self, app) -> None:
+        role = app.roles.create("工作", note="").id
+        task = app.tasks.create("跟设计对方案", [role])
+        app.tasks.schedule(task.id, date(2026, 12, 19))
+        app.tasks.set_reminder_time(
+            task.id, datetime(2026, 12, 19, 9, 0)
+        )
+        app.chat.respond("把跟设计对方案那件改到十点半")
+        after = app.tasks.get(task.id)
+        assert after.reminder_time is not None
+        assert (after.reminder_time.hour, after.reminder_time.minute) == (10, 30)

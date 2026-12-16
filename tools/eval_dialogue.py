@@ -76,8 +76,10 @@ CASES: list[dict] = [
         # 刻意换掉原来那句「把张总那个改到周五」：库里**两条**都提到张总
         # （回电话 / 发合同），问一句「哪一条」才是对的 —— 断言不该逼它猜。
         # V1.353 起还要「原来哪天」：只说 18 号，读的人判断不了这一挪对不对。
+        # V1.389 起本周内的日子先说「周五」，所以这里收两个说法（同一天）。
         "say": "把给张总回电话那个改到周五",
-        "must": ["明天", "18"],
+        "must": ["明天"],
+        "must_any": [["周五", "18"]],
     },
     {
         "name": "进展别念日志",
@@ -164,6 +166,9 @@ def _check(case: dict, reply) -> list[str]:
     for word in case.get("must", ()):
         if word not in text:
             bad.append(f"缺「{word}」")
+    for group in case.get("must_any", ()):
+        if not any(word in text for word in group):
+            bad.append(f"缺「{' / '.join(group)}」里的任一个")
     for word in tuple(FORBIDDEN_ALWAYS) + tuple(case.get("forbid", ())):
         if word in text:
             bad.append(f"出现「{word}」")

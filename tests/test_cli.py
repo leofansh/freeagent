@@ -52,7 +52,8 @@ def test_natural_language_creates_task(repl):
     r, buf = repl
     out = _run(r, buf, "下周二要交的销售周报初稿，先理一版")
     assert "已记下" in out
-    assert "下周二要交的销售周报初稿" in out
+    # 标题里不再带日期（V1.392）：哪天已在「已排到」那一行说过。
+    assert "要交的销售周报初稿" in out
     assert "工作项目A" in out
     assert "已排到 2026-09-29" in out
     tasks = [t for t in r.app.task_repo.list_all()]
@@ -145,7 +146,8 @@ def test_new_command_skips_inference(repl):
     r, buf = repl
     out = _run(r, buf, "/new 家庭 明天要交的材料")
     assert "已记下" in out
-    assert "明天要交的材料" in out
+    # 标题里不再带日期（V1.392）：哪天已在「已排到」那一行说过。
+    assert "要交的材料" in out
 
 
 def test_create_hints_registered_relation(repl):

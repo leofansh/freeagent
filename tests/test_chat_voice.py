@@ -114,8 +114,21 @@ class TestDayWords:
         assert day(date(2026, 9, 27)) == "明天"
         assert day(date(2026, 9, 25)) == "昨天"
 
+    def test_week_words_are_used_when_they_are_shorter(self, app):
+        """V1.389：两周之内说「后天 / 周五 / 下周四」，比月日好认。
+
+        ``9-26`` 是周六，``10-1`` 是下周四 —— 老板心里想的就是「下周四」，
+        让他去把「10 月 1 日」换算一遍，那一步本该我做。
+        """
+        day = app.chat._day_words
+        assert day(date(2026, 9, 28)) == "后天"
+        assert day(date(2026, 9, 29)) == "大后天"
+        assert day(date(2026, 9, 27)) == "明天"
+        assert day(date(2026, 10, 1)) == "下周四"
+
     def test_far_dates_are_named(self, app):
-        assert app.chat._day_words(date(2026, 10, 1)) == "10 月 1 日"
+        """两周以外仍写月日 —— 相对词到那儿就不准了（「下下下周四」没人这么说）。"""
+        assert app.chat._day_words(date(2026, 10, 20)) == "10 月 20 日"
 
 
 class TestLists:
@@ -189,7 +202,8 @@ class TestReceipt:
     def test_receipt_speaks_the_date_in_words(self, app):
         text = app.chat.respond("周五前把合同发给张总").text
         assert "2026-" not in text
-        assert "排到 10 月 2 日" in text or "排到 10 月" in text
+        # V1.389：两周之内说「下周五」，比「10 月 2 日」少一步换算。
+        assert "排到下周五" in text
 
     def test_receipt_keeps_the_scheduled_warning(self, app):
         """没排期的那些仍要明说 —— 否则用户以为没记上，会再记一遍。

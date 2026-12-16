@@ -172,3 +172,30 @@ class TestTheWords:
             scheduled=date(2026, 12, 16),
         )
         assert not line.startswith("记下了")
+
+class TestTheSecondErrandSurvivesDedupe:
+    """第一段已在册上，第二段不许跟着被吞（V1.390）。
+
+    金标评测跑出来的：连着说「明天上午十点跟张总对预算」，再说
+    「明天上午十点跟张总对预算，下午三点把材料发给财务」—— 整句回了
+    「这条已经在册上了」，而「把材料发给财务」从来没被记过。
+    去重只看第一段；只要还有「另一件」，就必须继续往下记。
+    """
+
+    def test_the_other_half_is_still_recorded(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "b.db")
+        try:
+            app.chat.respond("明天上午十点跟张总对预算")
+            # ``also`` 来自模型的分段（``plan.also``）；离线规则层不分段，
+            # 所以这里直接调 ``_record``，把「同一句里的第二件」喂进去。
+            reply = app.chat._record(
+                "明天上午十点跟张总对预算，下午三点把材料发给财务",
+                ["下午三点把材料发给财务"],
+            )
+            assert "财务" in reply.text, reply.text
+            assert "本来就在册上" in reply.text, reply.text
+            titles = " ".join(t.title for t in app.tasks.list_all())
+            assert "材料" in titles, titles
+            assert len(app.tasks.list_all()) == 2
+        finally:
+            app.close()

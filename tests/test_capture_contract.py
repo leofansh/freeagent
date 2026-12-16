@@ -28,7 +28,13 @@ import pytest
 from freeagent.app import App, build_app
 from freeagent.cli.app import Repl
 from freeagent.domain import TaskKind
-from freeagent.services.capture import capture_task, guess_intent, guess_wait_target
+from freeagent.services.capture import (
+    _drop_remind_words,
+    _strip_when_prefix,
+    capture_task,
+    guess_intent,
+    guess_wait_target,
+)
 from freeagent.services.clock import FrozenClock
 from freeagent.services.sorting import EnergyWindows
 
@@ -294,4 +300,89 @@ class TestTheSmallHelpers:
     )
     def test_intent(self, text: str, expected) -> None:
         assert guess_intent(text) == expected
+
+
+
+class TestTheTitleIsTheThingNotTheInstruction:
+    """标题是**事情**，不是念一遍指令（V1.391）。
+
+    真机探针里「明天九点提醒我开始」整句进了标题，清单上读作
+    「明天九点提醒我开始」—— 提示格已经写了「明天 09:00 提醒你」，
+    标题里再说一遍就是同一件事说两遍。
+    """
+
+    @pytest.mark.parametrize(
+        "raw, want",
+        [
+            ("明天九点提醒我开始", "明天九点开始"),
+            ("提醒我跟产品对需求", "跟产品对需求"),
+            ("叫我明天带合同", "明天带合同"),
+            ("修窗户螺丝", "修窗户螺丝"),      # 没有提醒词就不碰
+        ],
+    )
+    def test_the_reminder_word_is_dropped(self, raw: str, want: str) -> None:
+        assert _drop_remind_words(raw) == want
+
+    def test_an_empty_result_falls_back_to_the_raw_title(self, tmp_path: Path) -> None:
+        """整句只有「提醒我」时不许把标题摘空。"""
+        clock = FrozenClock(datetime(2026, 9, 26, 10, 0))
+        app = _build(tmp_path / "c.db", clock)
+        try:
+            got = capture_task(
+                "明天九点提醒我",
+                kind=TaskKind.REMINDER,
+                resolve_roles=lambda: (app.roles.list_roles()[0].id,),
+                tasks=app.tasks,
+                clock=clock,
+                llm=app.llm,
+                lock=app.lock,
+                title="提醒我",
+            )
+            assert got.task.title.strip()
+        finally:
+            app.close()
+
+
+class TestTheDayIsNotPartOfTheTitle:
+    """标题开头那串「哪天 + 几点」是位置，不是事情（V1.392）。
+
+    真机原话「明天上午十点跟张总对预算，放到默认脉络里，明天 10:00
+    提醒你」—— 同一件事里三次时间，读起来像复述录音。
+    """
+
+    @pytest.mark.parametrize(
+        "raw, want",
+        [
+            ("明天上午十点跟张总对预算", "跟张总对预算"),
+            ("下周二十点开会", "开会"),
+            ("三天后跟设计对一下方案", "跟设计对一下方案"),
+            # 「周五前」是截止，剥掉就剩「前把合同发给张总」
+            ("周五前把合同发给张总", "周五前把合同发给张总"),
+            # 剥完以「的」开头 —— 那不是时间前缀，是事情的一部分
+            ("三点半的飞机", "三点半的飞机"),
+        ],
+    )
+    def test_the_when_prefix_is_dropped(self, raw: str, want: str) -> None:
+        assert _strip_when_prefix(raw) == want
+
+    def test_the_stored_title_has_no_date(self, tmp_path: Path) -> None:
+        clock = FrozenClock(datetime(2026, 9, 26, 8, 0))
+        app = _build(tmp_path / "d.db", clock)
+        try:
+            got = capture_task(
+                "明天上午十点跟张总对预算",
+                kind=TaskKind.REMINDER,
+                resolve_roles=lambda: (app.roles.list_roles()[0].id,),
+                tasks=app.tasks,
+                clock=clock,
+                llm=app.llm,
+                lock=app.lock,
+                title="明天上午十点跟张总对预算",
+            )
+            assert got.task.title == "跟张总对预算"
+            # 日期没有丢，只是换了格子说
+            assert got.scheduled is not None
+            assert got.reminder is not None
+        finally:
+            app.close()
 

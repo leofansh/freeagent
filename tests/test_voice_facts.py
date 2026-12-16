@@ -536,3 +536,26 @@ class TestAQuestionIsNotAReceipt:
         assert not _said_as_a_question("改到明天了，明天 15:00 提醒你。")
         assert not _said_as_a_question("标完成了：「写销售周报」。")
 
+
+class TestTheReceiptMustSayWhen:
+    """回执把「哪天几点叫」说丢了（V1.390）。
+
+    真机原话：「记下了，下周一上午九点过一遍明年预算，放到默认脉络那边，
+    **到点提醒你**。」—— 事实表里写着「提醒 下周一 09:00」，说出来只剩
+    「到点」。记一件事时老板最想确认的就是这一格。
+    """
+
+    def test_at_point_is_not_enough(self):
+        from freeagent.services.chat import _drops_the_time
+
+        facts = (("提醒", "下周一 09:00"),)
+        assert _drops_the_time("记下了，过一遍明年预算，到点提醒你。", facts)
+        assert not _drops_the_time(
+            "记下了，下周一上午九点过一遍明年预算，到点提醒你。", facts
+        )
+
+    def test_no_reminder_means_nothing_to_say(self):
+        from freeagent.services.chat import _drops_the_time
+
+        facts = (("提醒", "没设"),)
+        assert not _drops_the_time("记下了，把名单整理一版。", facts)

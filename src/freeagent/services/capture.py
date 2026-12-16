@@ -108,6 +108,57 @@ _CLOCK_PREFIX_RE = re.compile(
 _REMIND_PREFIX_RE = re.compile(r"^(?:提醒一下|提醒|叫我|喊我|通知我)\s*(?:我|您)?[，,、 ]*")
 #: 剥完之后短于这个长度就不剥 —— 「每天八点提醒我」剥空了，那句原话就是内容。
 _MIN_RECURRING_TITLE = 2
+#: 句子中间那句「提醒我」（V1.391）。与 ``_REMIND_PREFIX_RE`` 的区别：
+#: 那个只管开头（「提醒我跟产品对需求」），这个管任何位置
+#: （「明天九点提醒我开始」）。
+_INLINE_REMIND_RE = re.compile(
+    r"(?:再)?(?:提醒一下|提醒)\s*(?:我|您)|叫我|喊我|通知我"
+)
+_WEEKDAY_CN = r"[一二三四五六日天]"
+_NUM_CN = r"[〇零一二两三四五六七八九十百\d]{1,3}"
+#: 标题开头那串「哪天」（V1.392）。与 ``_CLOCK_PREFIX_RE`` 配对使用：
+#: 「明天上午十点跟张总对预算」整条进标题，清单上读作「明天上午十点跟
+#: 张总对预算」，而回执另一格已经说了「明天 10:00 提醒你」。
+#: 「三天后」也算在内 —— 它是日子，不是事情。
+_DAY_PREFIX_RE = re.compile(
+    rf"^(?:今天|今日|明天|明日|后天|大后天|昨天|前天|"
+    rf"下周{_WEEKDAY_CN}|本周{_WEEKDAY_CN}|这周{_WEEKDAY_CN}|"
+    rf"周{_WEEKDAY_CN}|星期{_WEEKDAY_CN}|"
+    rf"{_NUM_CN}\s*天(?:之后|以后|后)|"
+    rf"{_NUM_CN}\s*(?:周|星期)(?:之后|以后|后)|"
+    rf"\d{{1,2}}\s*月\s*\d{{1,2}}\s*[日号])"
+)
+
+
+def _strip_when_prefix(text: str) -> str:
+    """剥掉标题开头那串「哪天 + 几点」（V1.392）。
+
+    标题是**事情**；哪天、几点各有一格说过了。真机原话是
+    「明天上午十点跟张总对预算，放到默认脉络里，明天 10:00 提醒你」——
+    同一件事里出现三次时间，读起来像在复述录音。
+
+    只剥开头、剥两轮（日子 → 钟点），剥完以「的」开头（「三点半的飞机」）
+    或太短就整条退回 —— 那不是时间前缀，是事情的一部分。
+    """
+    current = text.strip()
+    for _ in range(2):
+        for pattern in (_DAY_PREFIX_RE, _CLOCK_PREFIX_RE):
+            match = pattern.match(current)
+            if match is None or match.end() == 0:
+                continue
+            rest = current[match.end():]
+            # 「周五前把合同发给张总」里的「周五前」是**截止**，不是「哪天做」
+            # —— 剥掉就剩「前把合同发给张总」（V1.392 第一次跑出来的原话）。
+            if pattern is _DAY_PREFIX_RE and rest.startswith(
+                ("前", "为止", "截止")
+            ):
+                continue
+            candidate = rest.lstrip("，,、：: 　")
+            if len(candidate) >= _MIN_RECURRING_TITLE:
+                current = candidate
+    if current.startswith("的"):
+        return text
+    return current
 
 
 def _strip_recurring_prefix(text: str) -> str:
@@ -125,6 +176,21 @@ def _strip_recurring_prefix(text: str) -> str:
                 if len(candidate) >= _MIN_RECURRING_TITLE:
                     current = candidate
     return current
+
+
+def _drop_remind_words(text: str) -> str:
+    """摘掉标题里那句「提醒我」（V1.391）。
+
+    「明天九点提醒我开始」原来整个进了标题，清单上读作「明天九点提醒我
+    开始」—— 像在念指令，不像一件事。提醒这件事回执另一格已经说过
+    （「明天 09:00 提醒你」），标题里再来一遍就是同一件事说两遍。
+
+    只摘**「提醒我 / 叫我 / 喊我 / 通知我」这一串**，不碰「别忘了我」这类
+    语义还带着东西的说法；摘完太短就退回原样。
+    """
+    cleaned = _INLINE_REMIND_RE.sub("", text)
+    cleaned = re.sub(r"[，,、]\s*[，,、]+", "，", cleaned)
+    return cleaned.strip(" ，,、")
 
 
 def _recurring_phrase(rule: Any, _hhmm: str = "") -> str:
@@ -284,6 +350,11 @@ def capture_task(
 
     # ── 锁外：网络 ────────────────────────────────────────────────────
     resolved_title = title if title is not None else llm.refine_title(text)
+    # 模型的标题偶尔把「提醒我」照抄进来（它读的就是原话）；标题是**事情**，
+    # 提醒另有一格，所以这里再摘一遍（V1.391）。
+    bare_title = _drop_remind_words(resolved_title)
+    if len(bare_title) >= _MIN_RECURRING_TITLE:
+        resolved_title = bare_title
 
     scheduled = parse_date_expr(text, today)
     if scheduled is None and default_day is not None:
@@ -345,7 +416,14 @@ def capture_task(
             # 原话没说哪天（「每天八点提醒我看日报」）：排期就跟着下一次走，
             # 今天已过点就落在明天，别让它挂在今天这一屏上装样子。
             scheduled = reminder.date()
-    elif scheduled is None and task_kind is TaskKind.REMINDER and reminder is not None:
+
+    # 标题开头那串「日子 + 钟点」剥掉（V1.392）：排期与提醒两格已说完。
+    # 周期那一路已经在上面剥过（``_strip_recurring_prefix``），不重复。
+    if spec is None and (scheduled is not None or reminder is not None):
+        bare = _strip_when_prefix(resolved_title)
+        if bare != resolved_title and len(bare) >= _MIN_RECURRING_TITLE:
+            resolved_title = bare
+    if scheduled is None and task_kind is TaskKind.REMINDER and reminder is not None:
         scheduled = reminder.date()
 
     # ── 锁内：角色解析 + 建事务的三条语句 ─────────────────────────────

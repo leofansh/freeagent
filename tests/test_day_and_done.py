@@ -15,6 +15,7 @@ from pathlib import Path
 from freeagent.app import App, build_app
 from freeagent.services.chat import ChatReplyKind
 from freeagent.services.clock import FrozenClock
+from freeagent.services.receipt import speak_day
 
 
 def _app(db: Path) -> App:
@@ -70,7 +71,9 @@ class TestTheFreeSlot:
         try:
             reply = app.chat.respond("后天有空吗")
             assert "今天" not in reply.text.split("空着")[0]
-            assert "12 月 17 日" in reply.text
+            # V1.389：两周之内说人话 —— 问「后天」就答「后天」，不必再让
+            # 老板把「12 月 17 日」换算一遍（原先钉的是那个月日）。
+            assert speak_day(date(2026, 12, 17), app.clock.today()) in reply.text
         finally:
             app.close()
 

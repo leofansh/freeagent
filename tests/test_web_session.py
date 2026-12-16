@@ -145,7 +145,14 @@ def test_make_token_is_not_the_module_token():
     assert len(make_token()) == 43
 
 
-@pytest.mark.parametrize("supplied", [None, "", "wrong", SESSION_TOKEN + "x", SESSION_TOKEN[:-1]])
+@pytest.mark.parametrize(
+    "supplied",
+    [None, "", "wrong", SESSION_TOKEN + "x", SESSION_TOKEN[:-1]],
+    # 显式 id（V1.392）：默认 id 会把**每次随机生成**的令牌拼进去，于是
+    # 两个 pytest 进程收集到的用例名不一样 —— 并行（xdist）当场拒绝启动，
+    # 「不同 worker 收集到不同用例」。确定性是并行跑的前提。
+    ids=["none", "empty", "wrong", "too_long", "too_short"],
+)
 def test_token_rejects_everything_that_is_not_it(supplied):
     """空值一律判否 —— 不做「空值放行」。"""
     assert token_matches(supplied) is False

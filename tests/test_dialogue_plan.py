@@ -21,6 +21,7 @@ from freeagent.app import build_app
 from freeagent.domain import TaskState
 from freeagent.services.clock import FrozenClock
 from freeagent.services.dialogue import MOVES, build_messages, parse_plan
+from freeagent.services.receipt import speak_day
 
 
 class _PlanLLM:
@@ -298,7 +299,8 @@ class TestThroughTheService:
             "when": "2026-12-18", "confidence": 0.9,
         })
         reply = app.chat.respond("改到周五")
-        assert reply.text.index("明天") < reply.text.index("12 月 18 日")
+        new_words = speak_day(date(2026, 12, 18), app.clock.today())
+        assert reply.text.index("明天") < reply.text.index(new_words)
         assert dict(reply.facts)["原来"] == "明天"
 
     def test_it_moves_the_reminder_with_the_day(self, two):

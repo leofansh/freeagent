@@ -45,7 +45,10 @@ _CN_DIGITS = {
 
 _ISO_DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
 _MONTH_DAY_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
-_N_DAYS_RE = re.compile(r"(\d+)\s*天[后之]?后")
+# 「三天后」「3 天后」都算（V1.391）。字符类内联写，因为 ``_NUM`` 在本文件
+# 靠下处才定义，而这条正则要先于它出现。
+_DAYS_CN_CLASS = "0-9〇零一二两三四五六七八九十"
+_N_DAYS_RE = re.compile(rf"([{_DAYS_CN_CLASS}]{{1,3}})\s*天[后之]?后")
 _NEXT_WEEKDAY_RE = re.compile(r"下+周\s*([一二三四五六日天1-7])")
 #: 「上周三」= **上一自然周**的周三（V1.355）。必须排在 ``_THIS_WEEKDAY_RE``
 #: 前面：后者的前瞻只排除「下」，会把「上周三」认成「本周三」—— 那多半
@@ -158,7 +161,11 @@ def parse_date_expr(text: str, today: date) -> date | None:
 
     n_days = _N_DAYS_RE.search(text)
     if n_days:
-        return today + timedelta(days=int(n_days.group(1)))
+        # 「三天后」也是人话（V1.391）：此前只认阿拉伯数字，「三天后跟设计
+        # 对一下方案」被记成「还没排日子」—— 说了日子，秘书不该当没听见。
+        count = _cn_number(n_days.group(1))
+        if count:
+            return today + timedelta(days=count)
 
     # 「下周X」= 下一个自然周里的第 X 天，不是「最近的 X」
     next_weekday = _NEXT_WEEKDAY_RE.search(text)

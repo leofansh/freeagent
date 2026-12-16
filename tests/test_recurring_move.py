@@ -331,3 +331,36 @@ class TestTheWords:
         assert is_recurring_change("改成每周一早上九点")
         assert is_recurring_change("以后每天八点半提醒我")
         assert not is_recurring_change("每天早上八点提醒我看日报")  # 这是新建
+
+class TestTheOnlyCandidateIsNotAlwaysTheOne:
+    """唯一候选 ≠ 就是它（V1.391）。
+
+    真机：「每天八点提醒我看日报」，再说「把设计那个改到十点半」—— 库里只有
+    日报带规则，于是被改成 10:30。用户点的是另一件（没规则的），日报被改，
+    两边都不报错。
+    """
+
+    def test_a_named_other_task_is_not_touched(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "e.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            _daily(app, "看日报", "08:00")
+            app.tasks.create("跟设计对方案", [_role(app)])
+            app.chat.respond("把设计那个改到十点半")
+            daily = [t for t in app.tasks.list_open() if t.title == "看日报"][0]
+            assert daily.reminder_rule is not None
+            assert "08:00" in daily.reminder_rule, daily.reminder_rule
+        finally:
+            app.close()
+
+    def test_without_a_name_the_only_candidate_still_moves(self, tmp_path: Path) -> None:
+        """没有指代名词时单候选照旧能用（「改成十点半」）。"""
+        app = _build(tmp_path / "f.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            _daily(app, "看日报", "08:00")
+            app.chat.respond("改成十点半")
+            daily = [t for t in app.tasks.list_open() if t.title == "看日报"][0]
+            assert daily.reminder_rule is not None
+            assert "10:30" in daily.reminder_rule, daily.reminder_rule
+        finally:
+            app.close()
+
