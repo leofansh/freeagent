@@ -66,6 +66,7 @@ from ..services.mutate import (
 )
 from ..services.away import (
     parse_away,
+    parse_away_broad as _parse_away_broad,
     parse_away_clear as _parse_away_clear,
     parse_away_clear_span as _parse_away_clear_span,
     parse_away_span as _parse_away_span,
@@ -660,7 +661,10 @@ def _span_words(start: date, end: date, today: date) -> str:
     head = speak_day(start, today)
     if start.isocalendar()[:2] == end.isocalendar()[:2]:
         return f"{head}到周{'一二三四五六日'[end.weekday()]}"
-    return f"{head}到{speak_day(end, today)}"
+    tail = speak_day(end, today)
+    # 月日那一头要留空格：「到 1 月 31 日」，挤成「到1 月」像手滑。
+    gap = " " if tail[:1].isdigit() else ""
+    return f"{head}到{gap}{tail}"
 
 
 def _timeline_phrase(record: Any) -> str:
@@ -4166,6 +4170,12 @@ class ChatService:
                 f"记下了：{speak_day(day, today)}不算你不在，那天照常排事。",
             )
         parsed = parse_away(text, today)
+        # 整段先说（V1.426）：「下周我休假」「下个月我休假」单日解不出来
+        # （parse_away 需要具体哪天），此前就掉进记事、被记成一条没排期的
+        # 待办；这里先吃这两种说法，整段的界在回执里明写。
+        broad = _parse_away_broad(text, today)
+        if broad is not None:
+            return self._away_mark_span(broad[0], broad[1], today)
         if parsed is None:
             return None
         # 一段日子先看（V1.424）：「下周三到周五」的**单日**解也解得出来

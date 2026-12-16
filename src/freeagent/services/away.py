@@ -279,6 +279,54 @@ def parse_away_span(text: str, today: date) -> tuple[list[date], str] | None:
     return days, _note_of(raw, hit)
 
 
+def parse_away_broad(text: str, today: date) -> tuple[list[date], str] | None:
+    """「下周我休假」「下个月我休假」—— 整段，不是一天（V1.426）。
+
+    这两句此前被记成**两条没排期的待办**（「下周休假」「下个月休假」）：
+    回执写着「记下了，日子还没排，也没设提醒」，而老板说的是「那一周/
+    那个月别给我排事」—— 与他后来说「下周有空吗」的答案直接打架，且
+    不报错（V1.421 的同一类，只是日子说不全）。
+
+    界**明写**在回执里（「12月1日到12月7日」，下个月则是整月），他一句
+    「不对」就能改 —— 这比猜他指的是哪几天诚实。
+    """
+    raw = (text or "").strip().rstrip("。.!！…")
+    if not raw or any(word in raw for word in _NOT_AWAY_WORDS):
+        return None
+    hit = next((p for p in _AWAY_PHRASES if p in raw), None)
+    if hit is None or "不" + hit in raw:
+        return None
+    head = re.match(r"^(?P<scope>下个月|下下个月|下个星期|下周|这周|本周)", raw)
+    if head is None:
+        return None
+    scope = head.group("scope")
+    # 「下周」后面必须紧跟「我」或直接是说法的起头：「下周三」走 span/单日，
+    # 这里只吃「下周」整段那种说法。
+    rest = raw[head.end():].lstrip()
+    rest = re.sub(r"^我\s*", "", rest)
+    if not rest.startswith(hit):
+        return None
+    if scope in ("下周", "下个星期"):
+        start = today + timedelta(days=7 - today.weekday())
+        end = start + timedelta(days=6)
+    elif scope in ("这周", "本周"):
+        start = today
+        end = today + timedelta(days=6 - today.weekday())
+    elif scope == "下个月":
+        first = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+        nxt = (first + timedelta(days=32)).replace(day=1)
+        start, end = first, nxt - timedelta(days=1)
+    else:  # 下下个月：整月，同样明说
+        first = (today.replace(day=1) + timedelta(days=62)).replace(day=1)
+        nxt = (first + timedelta(days=32)).replace(day=1)
+        start, end = first, nxt - timedelta(days=1)
+    days = (end - start).days + 1
+    if days > _MAX_SPAN_DAYS:
+        # 整月可能是 31 天，正好卡在上限；再长就不认了。
+        return None
+    return [start + timedelta(days=offset) for offset in range(days)], hit
+
+
 def parse_away_clear_span(text: str, today: date) -> tuple[list[date], str] | None:
     """「下周三到周五不出差了」—— 撤掉那一段（V1.424）。
 

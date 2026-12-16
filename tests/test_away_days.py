@@ -51,6 +51,35 @@ class TestTheRecognizer:
         assert parse_away("下周三不出差了", TODAY) is None
 
 
+class TestTheBroad:
+    """整段（V1.426）：「下周我休假」是那一周都不在，不是一条待办。"""
+
+    def test_下周整周(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "f.db")
+        try:
+            reply = app.chat.respond("下周我休假")
+            assert "7 天" in reply.text, reply.text
+            assert "记下了" in reply.text, reply.text
+            assert "日子还没排" not in reply.text, reply.text
+        finally:
+            app.close()
+
+    def test_下个月整月(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "f.db")
+        try:
+            reply = app.chat.respond("下个月我休假")
+            assert "1 月 31 日" in reply.text, reply.text
+            assert "31 天" in reply.text, reply.text
+        finally:
+            app.close()
+
+    def test_下周三不算整段落(self) -> None:
+        # 「下周三」是具体一天，不能被整段那条吃成一周
+        from freeagent.services.away import parse_away_broad
+
+        assert parse_away_broad("下周三我休假", TODAY) is None
+
+
 class TestTheSpan:
     """一段日子（V1.424）：「下周三到周五」是三天，不是一天。"""
 
