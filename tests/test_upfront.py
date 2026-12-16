@@ -118,6 +118,60 @@ class TestWhatItSays:
         assert "判不了" in upfront_line(app)
 
 
+class TestTodayIsDue:
+    """「今天就得交」也算上门候选（V1.404）。
+
+    原来的门槛只到逾期。可「今天要交」有明确的失败时刻：今天不问，
+    明天就晚了 —— 它不是日程提醒，是今天之内必须落到手上的事。
+    """
+
+    def test_a_due_today_still_gets_a_word(self, env) -> None:
+        app, role, _ = env
+        task = app.tasks.create("把报价单发给财务", [role.id])
+        app.tasks.set_due_time(task.id, datetime.combine(TODAY, datetime.min.time()).replace(hour=23, minute=59))
+
+        line = upfront_line(app)
+
+        assert "今天就得交" in line, line
+        assert "把报价单发给财务" in line, line
+
+    def test_a_late_one_says_how_late(self, env) -> None:
+        app, role, _ = env
+        task = app.tasks.create("交季度报表", [role.id])
+        app.tasks.set_due_time(task.id, NOW - timedelta(days=2))
+
+        line = upfront_line(app)
+
+        assert "2 天前交" in line, line
+
+    def test_tomorrows_is_not_today(self, env) -> None:
+        app, role, _ = env
+        task = app.tasks.create("把报价单发给财务", [role.id])
+        app.tasks.set_due_time(task.id, NOW + timedelta(days=1))
+
+        assert upfront_line(app) == ""
+
+    def test_an_overdue_promise_still_wins(self, env) -> None:
+        """两样都有时只说逾期那一类 —— 已经错了的比将错的更要紧。"""
+        app, role, _ = env
+        _promise_overdue(app, role)
+        task = app.tasks.create("把报价单发给财务", [role.id])
+        app.tasks.set_due_time(task.id, NOW)
+
+        line = upfront_line(app)
+
+        assert "件在拖" in line, line
+        assert "今天就得交" not in line, line
+
+    def test_the_due_word_also_burns_today_slot(self, env) -> None:
+        app, role, _ = env
+        task = app.tasks.create("把报价单发给财务", [role.id])
+        app.tasks.set_due_time(task.id, NOW)
+
+        assert upfront_line(app) != ""
+        assert upfront_line(app) == ""
+
+
 class TestOncePerDay:
     def test_second_time_the_same_day_is_silent(self, env) -> None:
         app, role, _ = env

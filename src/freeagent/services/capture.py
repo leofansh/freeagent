@@ -30,11 +30,19 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time as clock_time
 from typing import TYPE_CHECKING, Any
 
 from ..domain import ORIGIN_SELF, TaskKind, WaitingKind, WaitingOn
 from .receipt import recurring_words
+
+#: 「哪天之前得完」的截止词（V1.403）。只有带上它，日期才是**交期**；
+#: 「周五开会」是那天做，不是那天之前得完。
+_DEADLINE_WORDS = ("前", "截止", "为止")
+
+#: 只说了日子没说钟点的交期，落在当天结束前 —— 23:59 是「这一天之内」，
+#: 也是数据库里最不容易跟「下午三点」那种精确时刻混淆的值。
+_DEADLINE_CLOCK = clock_time(23, 59)
 
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
     from ..domain import Task
@@ -435,6 +443,15 @@ def capture_task(
             reminder = parsed_time
         else:
             due = parsed_time
+    if parsed_time is None and rule is None and reminder is None:
+        # 「周五前必须给到他」里没有钟点，只有**交期**（V1.403）。此前它
+        # 只落成排期，于是「今天该做什么」永远看不到它 —— 到周五才发现
+        # 还没动，那时已经晚了。有截止词才是截止：「周五开会」是那天做，
+        # 「周五前给他」是那天之前得完。
+        if any(w in text for w in _DEADLINE_WORDS):
+            day = parse_date_expr(text, today)
+            if day is not None and day >= today:
+                due = datetime.combine(day, _DEADLINE_CLOCK)
     if parsed_time is None and rule is None and reminder is None:
         # 「十分钟后提醒我看日报」（V1.369）。这类句子没有钟点，这里过去
         # 认不出来，于是它落成一条**没有时间的待办**：回执说「还没排日子」，

@@ -17,12 +17,15 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any
 
 __all__ = ["receipt_line", "recurring_words", "speak_day", "space_before"]
 
 _WEEKDAY_WORD = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日"}
+
+#: 「这一天之内」的截止占位（V1.403）：只说日子没说钟点时用它。
+_DAY_END = time(23, 59)
 
 
 def recurring_words(rule: Any) -> str:
@@ -154,7 +157,16 @@ def receipt_line(
         # 知道的是「今天要不要惦记这件事」。
         bits.append("还没排日子，今天不用惦记它")
     if due is not None:
-        bits.append(f"{due:%H:%M} 前截止")
+        # 说得出是哪天（V1.403）：只说「23:59 前截止」在跨天时等于没说日子，
+        # 而 23:59 是我们自己填的「这一天之内」占位 —— 把分钟念出来，用户
+        # 会以为他定了一个精确到分钟的截止。
+        when = speak_day(due.date(), today)
+        if due.time() == _DAY_END:
+            bits.append(f"{when}前得完")
+        elif due.date() != today:
+            bits.append(f"{when} {due:%H:%M} 前截止")
+        else:
+            bits.append(f"{due:%H:%M} 前截止")
     if recurring:
         bits.append(f"{recurring} 提醒你")
     elif reminder is not None:

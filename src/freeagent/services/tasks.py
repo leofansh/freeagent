@@ -69,6 +69,11 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
 _TERMINAL: frozenset[TaskState] = frozenset({TaskState.DONE, TaskState.DROPPED})
 
 #: 会出现在进度摘要里的记录类型。
+#:
+#: **``RESUME`` 不在里面**（V1.401）：它由 ``open_task`` 每轮例行追加，
+#: 一句话问下来能落三四条「恢复上下文」，把尾五行挤成同一件事的复印件。
+#: ``render.py`` 早就只在展示层过滤它（说明早有共识），但摘要是在**拼的
+#: 时候**就写坏的 —— 真机症状：「这条进度」印出五行「恢复上下文」。
 _NOTE_WORTHY: frozenset[RecordType] = frozenset(
     {
         RecordType.NOTE,
@@ -80,7 +85,6 @@ _NOTE_WORTHY: frozenset[RecordType] = frozenset(
         RecordType.ARTIFACT_ACCEPTED,
         RecordType.ROLLOVER,
         RecordType.PAUSE,
-        RecordType.RESUME,
         RecordType.DELEGATION_RESET,
     }
 )

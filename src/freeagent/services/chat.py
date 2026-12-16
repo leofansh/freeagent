@@ -507,6 +507,171 @@ _ARTIFACT_STATUS_LABEL = {
     ArtifactStatus.SUPERSEDED: "被取代",
 }
 
+#: 时间线里**不念**的事件（V1.401）。提醒响过与顺延每天都在发生，
+#: 念出来就是一串噪音；恢复（RESUME）在「进展」一屏里等于没说。
+_TIMELINE_SKIP = (
+    RecordType.REMINDER_FIRED,
+    RecordType.ROLLOVER,
+    RecordType.RESUME,
+    RecordType.DELEGATION_DISPATCHED,
+)
+
+#: 事件 → 一句人话。**只说发生了什么，不搬库里的字段名**。
+_TIMELINE_WORDS = {
+    RecordType.CREATED: "记下",
+    RecordType.PAUSE: "先放下",
+    RecordType.KIND_CHANGE: "改了性质",
+    RecordType.ROLE_CHANGE: "换了归属",
+    RecordType.OCCURRENCE_DONE: "这一轮做完",
+    RecordType.ARTIFACT_CREATED: "出了一稿",
+    RecordType.ARTIFACT_ACCEPTED: "稿子定稿",
+    RecordType.ARTIFACT_SUPERSEDED: "被新稿顶掉",
+}
+
+_ISO_DAY_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+
+#: 记一笔时带的分拣标签 → 一句动作（标签是给我认的，念出来像双冒号）。
+_NOTE_LABELS = {
+    "完成标准": "定了算完的标准：",
+    "意图": "记下这件事想达到什么：",
+    "在等": "记下在等什么：",
+    "进度": "记下进展：",
+}
+
+#: 「到哪一步算完」的收尾词（V1.402）。只有带上其中一个，才当他在说
+#: **完成标准** —— 「做到」这个词本身太常见（「做到一半就下班了」）。
+_STANDARD_TAILS = ("为止", "算完", "算完成", "才算完", "就算完", "算做完")
+
+#: 提取标准时要从前面切掉的引导语（从长到短，先切长的）。
+_STANDARD_LEADS = (
+    "这件事我想做到",
+    "这个我想做到",
+    "这条我想做到",
+    "我想做到",
+    "我要做到",
+    "我想把它做到",
+    "要做到",
+    "做到",
+    "完成标准是",
+    "算完的标准是",
+    "目标是",
+)
+
+
+def _standard_head(text: str) -> str:
+    """标准之前那半句：``把报价单发给财务我想做到财务签收为止`` → ``把报价单发给财务``。
+
+    只用来**定位是哪一条**（标题通常就出现在这半句里），不参与提取标准。
+    """
+    body = text.strip()
+    cut = len(body)
+    for lead in _STANDARD_LEADS:
+        idx = body.find(lead)
+        if 0 <= idx < cut:
+            cut = idx
+    head = body[:cut]
+    for word in ("这件事", "这一件", "这条", "这个", "它"):
+        head = head.replace(word, "")
+    return head.strip(" ，,、。的")
+
+
+def _standard_from(text: str) -> str:
+    """从原话里取出**标准本身**：``这件事我想做到财务签收为止`` → ``财务签收``。
+
+    只切引导语与收尾词，**不改写**：标准是他定的，改一遍就可能是另一件事。
+    """
+    body = text.strip().rstrip("。！!，,、 ")
+    for lead in _STANDARD_LEADS:
+        idx = body.find(lead)
+        if idx >= 0:
+            body = body[idx + len(lead):]
+            break
+    # 先试长的收尾词：「才算完」比「算完」长，先撞「算完」会留下一个「才」。
+    for tail in sorted(_STANDARD_TAILS, key=len, reverse=True):
+        idx = body.find(tail)
+        if idx >= 0:
+            body = body[:idx]
+            break
+    for word in ("这件事", "这一件", "这条", "这个", "它"):
+        body = body.replace(word, "")
+    return body.strip(" ，,、。才就")
+
+
+def _timeline_phrase(record: Any) -> str:
+    """一条记录说一句人话；说不出来就空串（调用方跳过）。"""
+    if record.type is RecordType.STATUS_CHANGE:
+        return _status_phrase(record.content or "")
+    if record.type is RecordType.SCHEDULE_CHANGE:
+        return _schedule_phrase(record.content or "")
+    if record.type is RecordType.NOTE:
+        raw = (record.content or "").strip()
+        # 「完成标准：财务签收」这类是**带标签的记一笔**，标签是给我认的
+        # 分拣键，念出来就是「记了一笔：完成标准：财务签收」（双冒号，
+        # 真机逮到的）。有标签就换成一句动作，没有就照念。
+        label, sep, rest = raw.partition("：")
+        if sep and label in _NOTE_LABELS:
+            return _NOTE_LABELS[label] + (f"「{rest}」" if rest else "")
+        said = _despeak_iso(raw)
+        if not said:
+            return "记了一笔"
+        if len(said) > 40:
+            said = said[:40] + "…"
+        return f"记了一笔：{said}"
+    return _TIMELINE_WORDS.get(record.type, "")
+
+
+def _despeak_iso(text: str) -> str:
+    """把 ``2026-12-22`` 换成 ``12 月 22 日``（V1.401）。
+
+    库里存 ISO 是为了排序，用户读到它只会想「这是什么格式」。
+    """
+
+    def _swap(m: Any) -> str:
+        return f"{int(m.group(2))} 月 {int(m.group(3))} 日"
+
+    return _ISO_DAY_RE.sub(_swap, text)
+
+
+def _drop_routine(note: str) -> str:
+    """从进度摘要里剔掉每轮例行动作（V1.401）。
+
+    摘要是在拼的时候写坏的：``open_task`` 每轮追加一条「恢复上下文」，
+    旧库里的缓存已经全是它。源头（``_NOTE_WORTHY``）已修，这里照顾**已经
+    写脏的那些行** —— 用户不该为一条历史缓存翻库。
+    """
+    keep = [
+        part
+        for part in note.split("；")
+        if part.strip() and "恢复上下文" not in part
+    ]
+    return "；".join(keep)
+
+
+def _schedule_phrase(content: str) -> str:
+    """``排期：未排 → 2026-12-22`` → ``排到 12 月 22 日``；``移出排期（原 …）`` → ``从排期上撤下来``。"""
+    if content.startswith("移出排期"):
+        return "从排期上撤下来"
+    body = content.partition("：")[2] or content
+    _, _, after = body.partition("→")
+    after = after.strip()
+    if not after or after == "未排":
+        return "从排期上撤下来"
+    return f"排到 {_despeak_iso(after)}"
+
+
+def _status_phrase(content: str) -> str:
+    """``待办 → 等待中：等张总回复`` → ``从「待办」变成「等待中」（等张总回复）``。"""
+    body, _, reason = content.partition("：")
+    before, arrow, after = body.partition("→")
+    if not arrow:
+        return "状态变了"
+    said = f"从「{before.strip()}」变成「{after.strip()}」"
+    tail = reason.strip()
+    if tail:
+        said += f"（{tail}）"
+    return said
+
+
 def _pick_by_share(text: str, candidates: Sequence[Any]) -> Any:
     """在**刚摆出来的那几条**里照着说挑一条（V1.399）。
 
@@ -1688,9 +1853,16 @@ class ChatService:
         if move == "due":
             return self._maybe_voice(self._answer_due_for(task), asked=text)
         if move == "progress":
-            return self._maybe_voice(
-                self._answer_progress_for(task), asked=text, hint=self._first_hint(task)
-            )
+            # **有账本就不交模型改写**（V1.401）。真机实测：整段「状态 + 经历」
+            # 交给它说，它压成「还没动，是周五前要办完的」—— 状态说了，
+            # 三条经历一条不剩，而「昨天动了没」正是这句话的问点。
+            # 措辞可以交给模型，**账本不行**：它不是措辞，是条目。
+            # 反过来说，只有一条「记下」时没有账本可丢（那一屏是
+            # 「状态：待办」这种干巴巴的标签），照旧交给它说成人话。
+            reply = self._tag(self._answer_progress_for(task), "progress")
+            if "经历：" in reply.text:
+                return reply
+            return self._maybe_voice(reply, asked=text, hint=self._first_hint(task))
         if move == "why":
             return self._maybe_voice(self._answer_why_for(task), asked=text)
         if move == "complete":
@@ -2137,6 +2309,12 @@ class ChatService:
             return self._answer_remembered()
         if self._is_standing_note(text):
             return self._remember(text)
+        # 「这件事我想做到财务签收为止」= 定完成标准（V1.402）。排在模型之前：
+        # 模型会把它记成一条叫「做到财务签收为止」的待办，或者反问一句
+        # 「是改成等财务签收的状态吗」—— 两者都不落地。
+        standard = self._set_done_standard(text, context_ids)
+        if standard is not None:
+            return standard
         # 「改成每周二早上九点」→「看日报那条」（V1.399）。上一轮是**规则层**
         # 问的「哪一条」，这一句也只有规则层接得住：它没有时间词，模型会把它
         # 当成一次新的改期（真机里日期被挪走、周期没动，回执还说改好了）。
@@ -2665,6 +2843,43 @@ class ChatService:
 
         return re.sub(r"\b(\d{2})-(\d{2}) (\d{2}:\d{2})\b", repl, text)
 
+    def _timeline(self, task: Task) -> list[str]:
+        """这一条**后来怎么了**（V1.401）。
+
+        此前「进展」答的是一屏字段（意图 / 状态 / 完成标准 / 在等 / 下一步）——
+        那是**现在长什么样**，不是**中间发生过什么**。老板隔一晚回来问
+        「昨天那个报价单怎么样了」，要听的是「周三记下、周四挪到期、昨天
+        标了一轮做完」，而不是「状态：进行中」。
+
+        三条克制：
+
+        * 只取**有意义**的事件：提醒响过、顺延到今天这两类每天都在发生，
+          念出来就是一串噪音（与 V1.368 排除 ``RESUME`` 同一条理由）；
+        * 日期一律说人话（``speak_day``），**内容里的 ISO 日期一个字都不念**
+          —— 库里 ``排期：未排 → 2026-12-17`` 这种是给我看的；
+        * 只有一条 ``created`` 时不念：那等于「它还在」，没有信息量。
+        """
+        today = self._clock.today()
+        try:
+            records = self._tasks.records_of(task.id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "【进展】这条的历史读不出来（task=%s）：%s", task.id, exc, exc_info=True
+            )
+            return []
+        lines: list[str] = []
+        for record in records:
+            if record.type in _TIMELINE_SKIP:
+                continue
+            said = _timeline_phrase(record)
+            if not said:
+                continue
+            when = speak_day(record.ts.date(), today)
+            lines.append(f"{when} {said}")
+        if len(lines) < 2:
+            return []
+        return lines[-4:]
+
     def _answer_progress_for(self, task: Task) -> ChatReply:
         view = self._restore.open_task(task.id)
         bits: list[str] = []
@@ -2673,10 +2888,16 @@ class ChatService:
         # V1.337：「｜形状 动作」是领域模型的字段名，用户读它得不到任何东西 ——
         # 状态本身（待办/进行中/等待中）已经把话说完了。
         bits.append(f"状态：{view.task.state.label}")
+        # 先算时间线：有了逐条经历，``progress_note`` 那行就是**同一批记录
+        # 拼成的长句**（还带 ``排期：未排 → 2026-12-22`` 这种内部形状），
+        # 印两遍等于让用户读两遍同一件事（V1.401 由测试逮到）。
+        history = self._timeline(view.task)
         if view.effective_definition_of_done:
             bits.append(f"完成标准：{view.effective_definition_of_done}")
-        if view.progress_note:
-            bits.append(f"进度：{self._human_stamps(view.progress_note)}")
+        if view.progress_note and not history:
+            kept = _drop_routine(view.progress_note)
+            if kept:
+                bits.append(f"进度：{self._human_stamps(kept)}")
         if view.waiting_on is not None:
             bits.append(f"在等：{view.waiting_on.who_or_what}")
         if view.current_artifact is not None:
@@ -2693,9 +2914,12 @@ class ChatService:
             usable = [a for a in view.next_actions if not _is_meta_hint(a)]
             if usable:
                 bits.append("下一步：" + usable[0])
+        body = f"「{view.task.title}」\n" + "\n".join(bits)
+        if history:
+            body += "\n经历：\n" + "\n".join(f"· {line}" for line in history)
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"「{view.task.title}」\n" + "\n".join(bits),
+            body,
             items=(self._detail_item(view.task),),
             # 按钮要能点得回去（V1.342）：原先第二个按钮是 ``/task <id>``——
             # 把命令挂成按钮，等于让用户替我记语法；而点下去它就回一个
@@ -3216,7 +3440,14 @@ class ChatService:
             ("排到", self._day_words(scheduled) if scheduled else "还没排期")
         )
         if captured.due is not None:
-            facts.append(("截止", self._stamp(captured.due)))
+            # 只说了日子没说钟点的交期，钟点是 ``23:59`` 这个占位（V1.403）：
+            # 念出来用户会以为他定了一个精确到分钟的截止，而他说的是「周五前」。
+            due_words = self._day_words(captured.due.date())
+            if captured.due.hour == 23 and captured.due.minute == 59:
+                due_words += "前得完"
+            else:
+                due_words = self._stamp(captured.due) + " 前"
+            facts.append(("截止", due_words))
         if captured.recurring:
             # 重复提醒（V1.358）：说「每天 08:00」，不说「明天 08:00」——
             # 后者会让模型把它说成一次性的，用户第二天等不到就会觉得坏了。
@@ -3320,6 +3551,69 @@ class ChatService:
         if part == "晚上":
             return hour >= 18
         return True
+
+    def _set_done_standard(
+        self, text: str, context_ids: Sequence[str] = ()
+    ) -> ChatReply | None:
+        """「这件事我想做到财务签收为止」= 设完成标准（V1.402）。
+
+        真机里这句话被当成**改状态**反问了一句（「您是想改成等财务签收的
+        状态，还是…」），它既没落库也没回答 —— 而用户要的是「这件事算完」
+        的定义，这是秘书最该记住的一句话之一（``effective_definition_of_done``
+        会出现在之后每一次「到哪一步了」里）。
+
+        排在模型之前：模型只会把它说成一件事（记一条叫「做到财务签收为止」
+        的待办），而「做到什么程度算完」和「要做哪件事」是两回事。
+
+        三条闸：①含「做到…为止 / 算完」这类收尾词；②不是问句；③认得出
+        是哪一条（标题里提到，或上一屏只有一条）。
+        """
+        if not self._looks_like_standard(text):
+            return None
+        # 定位用**标准之前那半句**（V1.403 真机）：整句
+        # 「把报价单发给财务我想做到财务签收为止」比任何标题都长，
+        # `_resolve_task` 认不出来，于是回落给模型 —— 模型新建了一条
+        # 「把报价单发给财务并跟到签收」，而用户以为改的是原来那条。
+        target = self._resolve_task(_standard_head(text)) or self._resolve_task(text)
+        if target is None and len(context_ids) == 1:
+            target = self._tasks.get(context_ids[0]) if context_ids else None
+            if target is not None and not target.is_open:
+                target = None
+        if target is None:
+            return None
+        standard = _standard_from(text)
+        if not standard:
+            return None
+        previous = self._restore.open_task(target.id).effective_definition_of_done
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        try:
+            with lock:
+                after = self._tasks.set_definition_of_done(target.id, standard)
+        except Exception as exc:  # noqa: BLE001 —— 写库失败必须说出来
+            log.warning(
+                "【完成标准】没改成功（task=%s）：%s", target.id, exc, exc_info=True
+            )
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"「{target.title}」的完成标准没改成：{type(exc).__name__}。",
+            )
+        line = f"「{after.title}」算完的标准记下了：做到「{standard}」才算完。"
+        if previous and previous != standard:
+            line += f"（原来是「{previous}」）"
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            line,
+            items=(self._detail_item(after),),
+            task_id=after.id,
+        )
+
+    def _looks_like_standard(self, text: str) -> bool:
+        stripped = text.strip()
+        if not stripped:
+            return False
+        if stripped.endswith(("？", "?", "吗", "呢")):
+            return False
+        return any(w in stripped for w in _STANDARD_TAILS)
 
     def _is_standing_note(self, text: str) -> bool:
         """这句是不是在**交代规矩**（V1.399）。
@@ -3643,7 +3937,16 @@ class ChatService:
             head,
             items=tuple(self._detail_item(task) for task in items),
             generated_at=day.isoformat(),
+            # 「其余」必须进事实表（V1.405）：真机问「明天上午有什么」，
+            # 模板说了两件，模型改写后只剩「先是项目评审会」——它把另一条
+            # 吞了，而事实表里根本没有那一条的名字。**不是它会撒谎，是
+            # 我们没给它原料**（V1.347 同一条：给表，不给一句话）。
             facts=(("哪天", want), ("几件事", f"{len(items)} 件"), lead)
+            + (
+                ()
+                if same_slot
+                else (("其余", "、".join(t.title for t in items[1:]) or "没有"),)
+            )
             + (() if same_slot else self._clash_facts(items)),
         )
 
@@ -3679,6 +3982,38 @@ class ChatService:
         when = speak_day(worst.created_at.date(), today)
         return f"最久的那件「{worst.title}」从{when}就挂着了，{days} 天没动。"
 
+    def _due_soon_line(self, on_screen: Sequence[Any]) -> str:
+        """明天就到期的、今天根本没排在清单里的一件（V1.403）。
+
+        「不漏事」里最贵的一种漏，是**有明确交期、但它今天没排进来**：
+        「周五前给财务」记在库里，今天这屏只列了排今天的，于是它一整天
+        不出现 —— 到周五才想起来，那时已经晚了。
+
+        三条克制（同 :meth:`_stale_line`）：只提一件、只看两天以内、
+        已经排在今天这屏的不提（清单里已经有了，再说一遍是啰嗦）。
+        """
+        from .receipt import speak_day
+
+        today = self._clock.today()
+        shown = {getattr(getattr(s, "task", s), "id", "") for s in on_screen}
+        soon: Any = None
+        gap = 99
+        for task in self._repo.list_open():
+            if task.id in shown:
+                continue
+            due = getattr(task, "due_time", None)
+            if due is None:
+                continue
+            left = (due.date() - today).days
+            if 0 <= left <= 2 and left < gap:
+                soon, gap = task, left
+        if soon is None:
+            return ""
+        when = speak_day(soon.due_time.date(), today)
+        if gap == 0:
+            return f"还有「{soon.title}」今天就要交，它没排在清单里。"
+        return f"另外，「{soon.title}」{when}要交，今天还没排进清单。"
+
     def _answer_today(self) -> ChatReply:
         view = self._today.view()        # 顺延仍在这里触发
         if not view.items:
@@ -3703,9 +4038,16 @@ class ChatService:
                 if extras
                 else ""
             )
+            # 空态也要报「明天就到期的」：这一屏说「没有排进来的事务」是
+            # 真的，但老板听到的是「今天没事」，而明天有一件要交（V1.403）。
+            due_soon = self._due_soon_line(view.items)
+            empty_body = f"{self._day_words(view.day)}没有排进来的事务。{extra}"
+            if due_soon:
+                empty_body += "\n" + due_soon
             return ChatReply(
                 ChatReplyKind.ANSWER,
-                f"{self._day_words(view.day)}没有排进来的事务。{extra}",
+                empty_body,
+                facts=(("快到期", due_soon),) if due_soon else (),
                 suggestions=("我上周完成了什么", "有什么提醒"),
                 generated_at=view.day.isoformat(),
             )
@@ -3749,6 +4091,10 @@ class ChatService:
         if stale:
             head = head + "\n" + stale
             facts = tuple(facts) + (("挂最久的", stale),)
+        due_soon = self._due_soon_line(view.items)
+        if due_soon:
+            head = head + "\n" + due_soon
+            facts = tuple(facts) + (("快到期", due_soon),)
         return ChatReply(
             ChatReplyKind.ANSWER,
             head + "\n（顺序只是启发式提示，不是评分）",

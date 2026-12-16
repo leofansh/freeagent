@@ -25,7 +25,9 @@ V1.300 让终端开工时说一句「N 件在拖 —— 最久的是……」；
 
 1. **零候选不说话**，也**不占坑** —— 早上没事、下午才冒出一件，下午
    那趟仍然要说。
-2. **只报逾期类**（``nudge.targets``），今天到期不是「上门」级别的事。
+2. **逾期类优先，其次才是「今天该交」**（V1.404 扩了一类候选）：等候超时 /
+   承诺过期是「已经错了」，今天到期是「今天结束就错」；两类都值得占掉今天
+   那一次开口，但同一句只说前者 —— 后者只在没有前者时顶上。
 3. **读不出来要说**：统计坏了明说「判不了」，不安静地当成没事。
 4. **装配缺件时安静**：没有 ``clock`` / ``nudge`` 的桩对象（``run-due`` 的
    降级装配就是这么调的）直接返回空串 —— 那不是「今天没在拖的事」，也
@@ -84,6 +86,61 @@ def _delta_clause(now_count: int, prev_count: int | None) -> str:
     return f"，比上次少 {prev_count - now_count} 件"
 
 
+def _due_button(app) -> Any:
+    """今天（或更早）就该交的一件事（V1.404）。
+
+    「上门的门槛」原本只到**逾期**（等候超时 / 承诺过期）。可「今天要交」
+    这一类有明确的失败时刻：今天不问，明天就晚了。所以它不是「日程提醒」
+    —— 它是**今天之内必须落到手上的事**，值得占掉今天那一次开口。
+    逾期未交的也算（`due.date() <= today`）：那条比今天到期更urgent。
+    """
+    tasks = getattr(app, "tasks", None)
+    clock = getattr(app, "clock", None)
+    if tasks is None or clock is None:
+        return None
+    try:
+        today = clock.today()
+        open_tasks = tasks.list_open()
+    except Exception as exc:  # noqa: BLE001 —— 读不出来就不说这一句
+        log.info("【上门】交期读不出来：%s", exc)
+        return None
+    for task in open_tasks:
+        due = getattr(task, "due_time", None)
+        if due is not None and due.date() <= today:
+            return task
+    return None
+
+
+def _claim_today(app, moment) -> bool:
+    """按天占坑：今天还有机会说就不说。返回 ``True`` = 归我了。"""
+    repo = getattr(app, "daily_digests", None)
+    if repo is None:
+        return True
+    key = f"{UPFRONT_KEY_PREFIX}{moment.date().isoformat()}"
+    try:
+        return bool(repo.claim(key, moment))
+    except Exception as exc:  # noqa: BLE001 —— 占不上就别去重，照说
+        log.info("【上门】按天占坑失败（今天可能重复一句）：%s", exc)
+        return True
+
+
+def _say_about_due(app, task, moment) -> str:
+    """今天有东西该交的那一句（V1.404）。只报一件，不排顺序。"""
+    if not _claim_today(app, moment):
+        return ""
+    due = task.due_time
+    late = (moment.date() - due.date()).days
+    if late > 0:
+        return (
+            f"先报一句（今天说这一次）：「{task.title}」本来就该在 "
+            f"{late} 天前交，现在还没交 —— 今天先处理它。"
+        )
+    return (
+        f"先报一句（今天说这一次）：「{task.title}」今天就得交，还没交。"
+        "（明细：/today）"
+    )
+
+
 def upfront_line(app) -> str:
     """今天这一句「上门汇报」；不该说（没在拖 / 今天已经说过）时返回空串。"""
     # 装配缺件时安静：``run_due`` 会被只带一半服务的桩调用（测试与降级装配
@@ -104,7 +161,12 @@ def upfront_line(app) -> str:
         log.info("【上门】跟进候选读不出来：%s", exc)
         return "先报一句：跟进情况这次判不了（读不出来，统计出错），/today 可手动看。"
     if not targets:
-        return ""
+        # 没有逾期件，但今天有东西该交（V1.404）：那同样不该等被问。
+        # 仍然**零候选不说话、也不占坑** —— 这条只是把候选扩了一类。
+        due = _due_button(app)
+        if due is None:
+            return ""
+        return _say_about_due(app, due, moment)
 
     # 占坑在「决定要说」之后、算细节之前：算细节失败也照说一句「判不了」，
     # 否则统计坏掉的那天会每开一次终端就重复一次错误。
