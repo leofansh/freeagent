@@ -80,6 +80,12 @@ RESUME = "resume"
 #: 「先放下了：「跟张总对预算」」。事一个字没变，却被挪出了「今天要做的」——
 #: 秘书**替他改了主意**。用户说的是「别叫我了」，不是「不办了」。
 UNREMIND = "unremind"
+#: 「报价单那事做到一半了」—— **报进展**（V1.420）。
+#:
+#: 不是完成、不是放下、不是改期：那几个都改的是「它在哪一列」，而报进展
+#: 改的是「它走到哪儿了」。此前这句话掉进澄清（「你是想让我记下来，还是
+#: 想查它现在的进展？」）—— 一句话里事和进展都有，反问等于没听见。
+NOTE = "note"
 
 #: 等候类声明（V1.381）。真机原话「张总那边我等他回复」被答成「张总那边
 #: 还有 1 件」—— 那是在念清单，而老板是在**交代状态**：这件事推不动了，
@@ -216,6 +222,8 @@ class Mutation:
     #: 动几条要看上一屏是不是正好摆着那些件（见 ``chat.mutate``），
     #: 这里只把「这是一批」这件事带上来。
     bulk: bool = False
+    #: 记进进展笔记的那句话（只有 ``NOTE`` 用，V1.420）。
+    content: str = ""
 
     @property
     def needs_when(self) -> bool:
@@ -306,6 +314,55 @@ def _wait_who(raw: str) -> str:
                 continue
             return name
     return ""
+
+
+#: 「X 做到一半了」「X 卡在法务」——**报进展**（V1.420）。
+#:
+#: 老板随时会顺口交代一句进展，秘书的活是**记在案**，不是反问「你是想
+#: 记下来还是查进展」。真机原话「报价单那事做到一半了」此前被答成这句
+#: 反问 —— 一句话里既有事也有进展，没有任何歧义。
+#:
+#: 认的是**整句**（``match`` 不是 ``search``）、且进展词必须是句尾：认宽了
+#: 会把「把报价单做到一半发出去」这种记事抢走。问句（含「进度/多少/吗」）
+#: 一律不认 —— 那是查，不是报。
+_PROGRESS_TAIL_RE = re.compile(
+    r"^(?P<target>.+?)\s*(?:那事|这事|这件事|那件事|那个|这个)?\s*"
+    r"(?P<what>做到一半了?|做了一半了?|弄了一半了?|写了?一半了?"
+    r"|推进到(?P<to1>.{1,20})|进行到(?P<to2>.{1,20})|走到(?P<to3>.{1,20})"
+    r"|卡在(?P<at>.{1,20})|卡住了|遇到(?:了点)?问题|有进展了?|出结果了?)$"
+)
+
+
+def plan_progress(text: str) -> Mutation | None:
+    """这句话是不是在**报某一条的进展**？是就返回 ``NOTE`` 计划。
+
+    只认句尾那几种说法（见 ``_PROGRESS_TAIL_RE``），认不出就 ``None`` ——
+    上层还有记事、查询、澄清三条路，这里多认一句就是把话改成了我的事。
+    """
+    raw = (text or "").strip().rstrip("。.!！…")
+    if not raw:
+        return None
+    if any(word in raw for word in _QUESTION_WORDS):
+        return None
+    match = _PROGRESS_TAIL_RE.match(raw)
+    if match is None:
+        return None
+    target = (match.group("target") or "").strip()
+    what = (match.group("what") or "").strip()
+    if len(target) < 2 or not what:
+        return None
+    detail = ""
+    for key in ("to1", "to2", "to3", "at"):
+        detail = (match.group(key) or "").strip()
+        if detail:
+            break
+    content = what if not detail else f"{what[: what.index(detail)]}{detail}"
+    return Mutation(
+        NOTE,
+        keywords=target.lstrip(_LEADING_FILLER),
+        source=raw,
+        content=content.strip(),
+    )
 
 
 def plan_mutation(text: str, today: date) -> Mutation | None:

@@ -120,15 +120,31 @@ def brief_line(app) -> str:
     try:
         view = app.today.view()
         extras: list[str] = []
+        # 今天人在不在（V1.425）：晨报每天都一样的话，出差那天最该说的
+        # 那句（「你今天在外地」）反而永远不说。空的一天也破例说这一句 ——
+        # 它是**事实**，不是提醒，静默契约管的是「没有到期就别叫我」。
+        away_note = ""
+        away = getattr(app, "away", None)
+        if away is not None:
+            try:
+                found = away.on(view.day)
+            except Exception as exc:  # noqa: BLE001 —— 晨报不为读这张表陪葬
+                log.info("【晨报】今天在不在读不出来：%s", exc)
+                found = None
+            if found is not None:
+                away_note = found.note
         if view.unscheduled_count:
             extras.append(f"另有 {view.unscheduled_count} 条没排期")
         if view.future_count:
             when = f"，最早 {view.earliest_future}" if view.earliest_future else ""
             extras.append(f"{view.future_count} 条排在后面{when}")
         if not view.items and not extras:
+            if away_note:
+                return f"今天 · {view.day} · 你在「{away_note}」，这天不给你排事"
             return ""
         tail = "；" + "；".join(extras) if extras else ""
-        return f"今天 · {view.day} · {len(view.items)} 件事{tail}"
+        away_part = f"；你在「{away_note}」" if away_note else ""
+        return f"今天 · {view.day} · {len(view.items)} 件事{tail}{away_part}"
     except Exception as exc:  # noqa: BLE001
         log.info("【晨报】今天视图读不出来：%s", exc)
         return "今天：读不出来（今天视图查询失败），/today 可手动看"

@@ -16,6 +16,7 @@ from typing import Any
 from . import subject
 from .config import Config, load_config
 from .services.artifacts import ArtifactService
+from .services.away import AwayRepo, AwayService
 from .services.approval import ApprovalStore
 from .services.capability import CapabilityRouter, CapabilityView
 from .services.care import CareService
@@ -141,6 +142,9 @@ class App:
     #: 安静窗口（9.8）。``None`` = 不启用。与 ``energy_windows`` **并列而不嵌套**——
     #: 见 :class:`~freeagent.config.Config` 与设计文档 9.8 的「为什么不复用」。
     quiet_hours: QuietHours | None = None
+    #: 「哪天不在」（V1.421）：出差 / 请假。空闲回答与记事回执都读它 ——
+    #: ``None`` = 没注入（老测试），答案形状与从前一致。
+    away: AwayService | None = None
     config: Config | None = None
     #: 视觉能力。**没配 Key 时是 None** —— 那就是「没有这个能力」，
     #: 不是「有个能力返回失败」。界面据此直接说清原因，不假装试过了。
@@ -398,6 +402,9 @@ def build_app(
     #: 「这一次延后到什么时候」（V1.365）。与去重令牌表分开：那张回答
     #: 「送没送过」，这张回答「他要晚点再看」。
     reminder_snooze_repo = ReminderSnoozeRepo(conn)
+    #: 「哪天不在」（V1.421，表 away_days）：出差 / 请假是**日子的属性**，
+    #: 不是一件事 —— 记成待办会让那天凭空多一件、还会算进逾期。
+    away_service = AwayService(AwayRepo(conn), the_clock)
     care_repo = CareRepo(conn)
     decision_repo = DecisionLogRepo(conn)
     #: 工作台每一轮（21.4 / V1.115）。它**只在这里建一次**：服务层拿它
@@ -557,6 +564,9 @@ def build_app(
         # 「我该先做哪件」（V1.376）：顺序来自参谋层（承诺逾期 > 等候超时 >
         # 今天排期），不在这里另排一遍 —— 那是第三套口径。
         advisor=advisor_service,
+        # 「哪天不在」（V1.421）：空闲回答与记事回执都要认它 —— 否则
+        # 「下周三你在上海出差」这句话在屏上是「那天空着」。
+        away=away_service,
     )
     vision = (
         vision if vision is not None else build_vision_provider(the_config)
@@ -592,6 +602,7 @@ def build_app(
         record_repo=record_repo,
         artifact_repo=artifact_repo,
         daily_digests=daily_digest_repo,
+        away=away_service,
         scorecard_repo=scorecard_repo,
         corrections=correction_ledger,
         standing=standing_service,

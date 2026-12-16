@@ -62,6 +62,13 @@ from ..services.mutate import (
     is_delete_request,
     pick_target,
     plan_mutation,
+    plan_progress,
+)
+from ..services.away import (
+    parse_away,
+    parse_away_clear as _parse_away_clear,
+    parse_away_clear_span as _parse_away_clear_span,
+    parse_away_span as _parse_away_span,
 )
 from ..services.dialogue import (
     VIEW_PHRASE,
@@ -638,6 +645,22 @@ def _quote_said(text: str) -> str:
     if len(body) <= _RETRO_QUOTE:
         return body
     return body[:_RETRO_QUOTE] + "…"
+
+
+def _span_words(start: date, end: date, today: date) -> str:
+    """「下周三到周五」—— 同一周里第二头只说星期，不重复「下周」（V1.424）。
+
+    ``speak_day`` 是按「离今天几天」说话的，两头各说一遍就成了
+    「下周三**到下周五**」：那是两个星期，不是一段。
+    """
+    from .receipt import speak_day
+
+    if start == end:
+        return speak_day(start, today)
+    head = speak_day(start, today)
+    if start.isocalendar()[:2] == end.isocalendar()[:2]:
+        return f"{head}到周{'一二三四五六日'[end.weekday()]}"
+    return f"{head}到{speak_day(end, today)}"
 
 
 def _timeline_phrase(record: Any) -> str:
@@ -1556,6 +1579,7 @@ class ChatService:
         lock=None,
         advisor=None,
         memory=None,
+        away=None,
     ) -> None:
         self._view_routing = view_routing
         self._intent_routing = intent_routing
@@ -1593,6 +1617,10 @@ class ChatService:
         #: （Web / 飞书 / 终端）一个字都读不到 —— 于是「记住」这件事在
         #: 产品里等于不存在。默认 ``None`` = 不注入，既有测试照旧通过。
         self._memory = memory
+
+        #: 「哪天不在」（V1.421）：出差 / 请假那几天。不注入就当作「哪天都在」，
+        #: 既有测试照旧通过 —— 但生产装配一定有它（见 ``app.build_app``）。
+        self._away = away
 
         #: 上一句问了「改成…哪一条」，这一句该把**那个改**补上（V1.399）。
         #:
@@ -2534,6 +2562,17 @@ class ChatService:
         standard = self._set_done_standard(text, context_ids)
         if standard is not None:
             return standard
+        # 「报价单那事做到一半了」= 报进展（V1.420）。同样排在模型之前：
+        # 模型会把它读成一次含糊的表态，回一句「是想记下来还是查进展」。
+        progress = self._note_progress(text, context_ids)
+        if progress is not None:
+            return progress
+        # 「下周三我在上海出差」= 那天不在，不是一条待办（V1.421）。
+        # 同样排在模型之前：模型会把它记成一条叫「在上海出差」的事务，
+        # 而老板的意思是「那天别给我排事」。
+        away = self._away_move(text)
+        if away is not None:
+            return away
         # 「改成每周二早上九点」→「看日报那条」（V1.399）。上一轮是**规则层**
         # 问的「哪一条」，这一句也只有规则层接得住：它没有时间词，模型会把它
         # 当成一次新的改期（真机里日期被挪走、周期没动，回执还说改好了）。
@@ -3644,6 +3683,10 @@ class ChatService:
             recurring=getattr(captured, "recurring", None),
             clash_title=(clash.title or "") if clash is not None else "",
         )
+        if scheduled is not None:
+            away_note = self._away_on(scheduled)
+            if away_note is not None:
+                text += f"\n那天你在「{away_note}」，要不要换个日子？"
         return self._maybe_voice(
             ChatReply(
                 ChatReplyKind.RECORDED,
@@ -3873,6 +3916,12 @@ class ChatService:
             )
         if clash is not None:
             facts.append(("同刻还有", f"「{clash.title}」"))
+        # 那天他不在（V1.421）：不拦着记事（事情该记还得记），但要说出来 ——
+        # 否则「下周三 10:00 跟张总对预算」会安静地落进一个他在上海的日子。
+        if scheduled is not None:
+            away_note = self._away_on(scheduled)
+            if away_note is not None:
+                facts.append(("那天你不在", away_note))
         return tuple(facts)
 
     def _day_words(self, when) -> str:
@@ -4008,6 +4057,239 @@ class ChatService:
         return ChatReply(
             ChatReplyKind.RECORDED,
             line,
+            items=(self._detail_item(after),),
+            task_id=after.id,
+        )
+
+    def _away_on(self, day) -> str | None:
+        """那天他在不在（V1.421）。读不出来就说「不知道」，不假称空着。"""
+        away = self._away
+        if away is None:
+            return None
+        try:
+            hit = away.on(day)
+        except Exception as exc:  # noqa: BLE001 —— 读失败要留痕，但不改答案形状
+            log.warning("【不在】读不出来（%s）：%s", day, exc, exc_info=True)
+            return None
+        return None if hit is None else hit.note
+
+    def _away_phrase(self, aways: Sequence, today) -> str:
+        """把「哪几天不在」说成一句（V1.424）：连着的同一件事合成一段。
+
+        一天一行那五天出差就会念成「周三「北京出差」、周四「北京出差」…」，
+        听着像五趟差 —— 而他说的是一趟。
+        """
+        parts: list[str] = []
+        run_start = None
+        run_note = ""
+        prev = None
+        for item in aways:
+            if run_start is not None and item.day == prev + timedelta(days=1) and item.note == run_note:
+                prev = item.day
+                continue
+            if run_start is not None:
+                parts.append(self._away_one(run_start, prev, run_note, today))
+            run_start, run_note, prev = item.day, item.note, item.day
+        if run_start is not None and prev is not None:
+            parts.append(self._away_one(run_start, prev, run_note, today))
+        return "、".join(parts)
+
+    @staticmethod
+    def _away_one(start, end, note: str, today) -> str:
+        return f"{_span_words(start, end, today)}「{note}」"
+
+    def _away_between(self, start, end) -> list:
+        """这一段时间里他哪几天不在（V1.422）。读不出来就当没有，不编。"""
+        away = self._away
+        if away is None:
+            return []
+        try:
+            return list(away.between(start, end))
+        except Exception as exc:  # noqa: BLE001 —— 读失败留痕，答案形状不变
+            log.warning("【不在】这一周读不出来：%s", exc, exc_info=True)
+            return []
+
+    def _away_move(self, text: str) -> ChatReply | None:
+        """「下周三我在上海出差」= 那天不在；「下周三不出差了」= 撤掉（V1.421）。
+
+        为什么要一道闸：这句话此前被记成**一条待办**（「在上海出差」），
+        于是那天屏上凭空多一件、「有空吗」答成「排着 1 件」、到了那天还
+        开始算逾期 —— 三层症状，一层比一层难发现。
+
+        撤掉那一半同样要有：「不」紧挨着说法时不是「不在」，是「不用记了」。
+        没有这道闸，改口会被读成又出一次差，而那几天从此再也排不进事。
+        """
+        if self._away is None:
+            return None
+        today = self._clock.today()
+        # 一段日子先认（V1.424）：「下周三到周五」不是下周三那一天。
+        cleared_span = _parse_away_clear_span(text, today)
+        if cleared_span is not None:
+            days, note = cleared_span
+            lock = self._lock if self._lock is not None else _NULL_LOCK
+            gone = 0
+            try:
+                with lock:
+                    for day in days:
+                        gone += 1 if self._away.clear(day) else 0
+            except Exception as exc:  # noqa: BLE001 —— 撤不掉必须说出来
+                log.warning("【不在】这一段没撤掉：%s", exc, exc_info=True)
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    f"这几天的「{note}」没撤掉：{type(exc).__name__}。",
+                )
+            if not gone:
+                return None
+            return ChatReply(
+                ChatReplyKind.RECORDED,
+                f"记下了：{_span_words(days[0], days[-1], today)}"
+                f"（{len(days)} 天）不算你不在，照常排事。",
+            )
+        cleared = _parse_away_clear(text, today)
+        if cleared is not None:
+            day, note = cleared
+            try:
+                lock = self._lock if self._lock is not None else _NULL_LOCK
+                with lock:
+                    gone = self._away.clear(day)
+            except Exception as exc:  # noqa: BLE001 —— 撤不掉必须说出来
+                log.warning("【不在】没撤掉（%s）：%s", day, exc, exc_info=True)
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    f"{speak_day(day, today)}的「{note}」没撤掉："
+                    f"{type(exc).__name__}。",
+                )
+            if not gone:
+                return None
+            return ChatReply(
+                ChatReplyKind.RECORDED,
+                f"记下了：{speak_day(day, today)}不算你不在，那天照常排事。",
+            )
+        parsed = parse_away(text, today)
+        if parsed is None:
+            return None
+        # 一段日子先看（V1.424）：「下周三到周五」的**单日**解也解得出来
+        # （解成下周三），所以必须排在单日之前，否则三天被记成一天。
+        span = _parse_away_span(text, today)
+        if span is not None:
+            return self._away_mark_span(span[0], span[1], today)
+        day, note = parsed
+        try:
+            lock = self._lock if self._lock is not None else _NULL_LOCK
+            with lock:
+                self._away.mark(day, note)
+        except Exception as exc:  # noqa: BLE001 —— 记不上必须说出来
+            log.warning("【不在】没记上（%s）：%s", day, exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"{speak_day(day, today)}「{note}」没记上：{type(exc).__name__}。",
+            )
+        # 那天已经排了事（V1.423）：「记下你不在」之后必须说清**那天有东西**
+        # —— 否则他整句话的重点（那天本来排着两件事）一个字都没被听到，
+        # 到了那天才发现两件事撞在出差日上。
+        on_day: list[Task] = []
+        try:
+            on_day = [t for t in self._repo.list_open() if t.scheduled_for == day]
+        except Exception as exc:  # noqa: BLE001 —— 查不动就说查不动，别猜「没有」
+            log.warning("【不在】那天有没有排事查不出来（%s）：%s", day, exc, exc_info=True)
+        body = f"记下了：{speak_day(day, today)}你在「{note}」，那天我不给你排事。"
+        if on_day:
+            names = "、".join(f"「{t.title}」" for t in on_day[:3])
+            more = f"等 {len(on_day)} 件" if len(on_day) > 3 else ""
+            body += (
+                f"\n可那天已经排着{names}{more} —— 要不要我挪开？"
+                "说一句「把 X 挪到周四」这样的就行。"
+            )
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            body,
+            suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
+
+    def _away_mark_span(self, days: list, note: str, today) -> ChatReply:
+        """一段时间都不在（V1.424）：一天一行写下去，已有的排期一次报清。"""
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        try:
+            with lock:
+                for day in days:
+                    self._away.mark(day, note)
+        except Exception as exc:  # noqa: BLE001 —— 记不上必须说出来
+            log.warning("【不在】这一段没记上：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"这段「{note}」没记上：{type(exc).__name__}。",
+            )
+        clash: list[Task] = []
+        try:
+            clash = [t for t in self._repo.list_open() if t.scheduled_for in set(days)]
+        except Exception as exc:  # noqa: BLE001 —— 查不动就说查不动，别猜「没有」
+            log.warning("【不在】这几天有没有排事查不出来：%s", exc, exc_info=True)
+        span = _span_words(days[0], days[-1], today)
+        body = (
+            f"记下了：{span}（{len(days)} 天）你在「{note}」，"
+            "这几天我不给你排事。"
+        )
+        if clash:
+            names = "、".join(f"「{t.title}」" for t in clash[:3])
+            more = f"等 {len(clash)} 件" if len(clash) > 3 else ""
+            body += (
+                f"\n可这几天已经排着{names}{more} —— 要不要我挪开？"
+                "说一句「把 X 挪到某一日」这样的就行。"
+            )
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            body,
+            suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
+
+    def _note_progress(
+        self, text: str, context_ids: Sequence[str] = ()
+    ) -> ChatReply | None:
+        """「报价单那事做到一半了」= 记进展（V1.420）。
+
+        真机里这句话被答成一句反问（「你是想让我记下来，还是想查它现在的
+        进展？」）—— 一句话里事和进展都说了，没有歧义，反问等于没听见。
+        秘书该做的是**记在案**：往后「报价单到哪一步了」就有东西可答。
+
+        三条闸，缺一条就 ``None``（让它掉回记事/查询/澄清洗三选一）：
+        ①句尾是进展说法（``mutate.plan_progress`` 的封闭集）；
+        ②认得出是哪一条（标题里的词）；
+        ③那条还活着。
+
+        认不出是哪一条时**不猜**，也**不退到「上一屏只有一条」**：把进展
+        记到别的事上比没记更糟 —— 那条事会带着别人的进度前进，而回执
+        念的还是它自己的名字。
+        """
+        plan = plan_progress(text)
+        if plan is None:
+            return None
+        # **只按名字找，不拿「上一屏只有一条」去凑**（V1.420 真机）。
+        # 第一版在这里退到「上一屏只有一条就用它」，真机立刻撞出来：
+        # 上一屏只有「把报价单发给财务」，而他说的是「报销那事做到一半了」
+        # —— 进展被记到了报价单上，回执还理直气壮念了那条的名字。
+        # 名字说不上的进展，宁可问一句，也不能挂到别人的账上。
+        target = self._resolve_task(plan.keywords) if plan.keywords else None
+        if target is None:
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                f"「{plan.keywords}」我没对上号 —— 手上没有叫这个名字的。"
+                f"是哪一条？说个全名，我把「{plan.content}」记到那条上。",
+            )
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        try:
+            with lock:
+                after = self._tasks.note(target.id, plan.content)
+        except Exception as exc:  # noqa: BLE001 —— 写不进去必须说出来
+            log.warning(
+                "【进展】没记上（task=%s）：%s", target.id, exc, exc_info=True
+            )
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"「{target.title}」的进展没记上：{type(exc).__name__}。",
+            )
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            f"记下了：「{after.title}」—— {plan.content}。",
             items=(self._detail_item(after),),
             task_id=after.id,
         )
@@ -4268,20 +4550,32 @@ class ChatService:
             )
         )
         want = self._day_words(day) + part
+        # 「哪天有什么」这一屏也要说清那天在不在（V1.422）：屏上写着
+        # 「明天没有排进来的事务」，人读到的是「明天没事」，而他明天在
+        # 上海出差 —— 两句话都对，但只有一句是他要的。
+        away_note = self._away_on(day)
         if not items:
             if loose_when:
                 tail = "那天另有只排了日子、没给钟点的：" + "、".join(
                     f"「{t.title}」" for t in loose_when
                 )
+                head_text = f"{want}没有排进来的事。{tail}"
+                if away_note is not None:
+                    head_text += f"那天你在「{away_note}」。"
                 return ChatReply(
                     ChatReplyKind.ANSWER,
-                    f"{want}没有排进来的事。{tail}",
+                    head_text,
                     items=tuple(self._detail_item(t) for t in loose_when),
                     generated_at=day.isoformat(),
                 )
+            empty_text = (
+                f"{want}没有排进来的事务。"
+                if away_note is None
+                else f"{want}你在「{away_note}」，没有排进来的事务。"
+            )
             return ChatReply(
                 ChatReplyKind.ANSWER,
-                f"{want}没有排进来的事务。",
+                empty_text,
                 generated_at=day.isoformat(),
             )
         clocked = [
@@ -4483,6 +4777,11 @@ class ChatService:
                 empty_body += "\n" + due_soon
             if overdue:
                 empty_body += "\n" + overdue
+            # 今天人在不在（V1.422）：这一屏是每天第一句，最该先说这个 ——
+            # 「今天没有排进来的事务」在出差那天是实话，但不是他要的答案。
+            away_note = self._away_on(view.day)
+            if away_note is not None:
+                empty_body = f"{self._day_words(view.day)}你在「{away_note}」。\n" + empty_body
             return ChatReply(
                 ChatReplyKind.ANSWER,
                 empty_body,
@@ -4540,6 +4839,10 @@ class ChatService:
         if overdue:
             head = head + "\n" + overdue
             facts = tuple(facts) + (("已逾期", overdue),)
+        away_note = self._away_on(view.day)
+        if away_note is not None:
+            head = head + f"\n（今天你在「{away_note}」，上面这些要不要挪开？）"
+            facts = tuple(facts) + (("今天不在", away_note),)
         return ChatReply(
             ChatReplyKind.ANSWER,
             head + "\n（顺序只是启发式提示，不是评分）",
@@ -5865,11 +6168,33 @@ class ChatService:
         tail = ""
         if loose:
             tail = "\n另外「" + "」「".join(t.title for t in loose[:3]) + "」名字里说了下周，还没定日子。"
+        # 这一周他哪天不在（V1.422）：清单只写着「那天有几件」，
+        # 而他很可能会照着这张单一格一格往里塞事。
+        _away = self._away_between(start, end)
+        if _away:
+            tail += "\n不在的日子：" + self._away_phrase(_away, today)
         if not tasks:
+            # 空清单也要把事实交出去（V1.422 真机）：没有 facts 时措辞层
+            # 会把「不在的日子」读成「定了一件事：下周三去上海出差」——
+            # 「不在」这个词一旦被读成排进去的事，整段总结就反了。
+            empty_facts: list[tuple[str, str]] = [
+                ("下周" if next_week else "这周", f"{self._day_words(start)} 到 {self._day_words(end)}"),
+                ("几件", "0 件"),
+            ]
+            if _away:
+                empty_facts.append(
+                    (
+                        "不在的日子",
+                        self._away_phrase(_away, today) + "（那几天不排事）",
+                    )
+                )
+            if loose:
+                empty_facts.append(("名字里说下周但没定日子", "、".join(t.title for t in loose[:3])))
             return ChatReply(
                 ChatReplyKind.ANSWER,
                 f"{head}{empty}{tail}",
                 suggestions=("全部未结束的事", "今天该做什么"),
+                facts=tuple(empty_facts),
             )
         lines = []
         for i, task in enumerate(tasks, 1):
@@ -5886,6 +6211,13 @@ class ChatService:
             if task.due_time is not None and task.due_time.date() != task.scheduled_for:
                 when += f"，截止{self._day_words(task.due_time.date())}"
             facts.append((f"第 {i} 件", f"{when}　{task.title}"))
+        if _away:
+            facts.append(
+                (
+                    "不在的日子",
+                    self._away_phrase(_away, today) + "（那几天不排事）",
+                )
+            )
         return ChatReply(
             ChatReplyKind.ANSWER,
             f"{head}有 {len(tasks)} 件：\n" + "\n".join(lines) + tail,
@@ -6097,6 +6429,18 @@ class ChatService:
             f"· {(t.reminder_time or t.due_time):%H:%M}　{t.title}" for t in hits
         ]
         if not hits and not untimed:
+            # 「那天我不在」比「空着」是更该说的一句（V1.421）：空着听起来
+            # 可以往里塞事，而他那天在出差 —— 同一个问题两个不同的答案。
+            away = self._away_on(day)
+            if away is not None:
+                return self._tag(
+                    ChatReply(
+                        ChatReplyKind.ANSWER,
+                        f"{when_words}你在「{away}」，那天我不给你排事。",
+                        suggestions=("今天该做什么", "这周我得盯哪几件事"),
+                    ),
+                    "free",
+                )
             return self._tag(
                 ChatReply(
                     ChatReplyKind.ANSWER,
@@ -6121,11 +6465,21 @@ class ChatService:
         clash = self._clash_line(hits)
         if clash:
             body += "\n" + clash
+        # 那天他不在这件事，**有没有别的事都要说**（V1.421）：出差那天
+        # 排着两件，比「那天空着」更需要他知道。
+        away_note = self._away_on(day)
+        if away_note is not None:
+            line = f"那天你在「{away_note}」，我不给你排事。"
+            # 正文还空着时这句要自己带日子，否则「那天」指不回哪一天。
+            body = (body + "\n" + line) if body else when_words + line
         if untimed:
-            tail = "那天还有只排了日子、没给钟点的：" + "、".join(
+            # 「那天还有只排了日子…」只在正文已经说过那天时才顺；正文是空的
+            # （一件带钟点的都没有）时，这句话得自己成句 —— 否则读起来是
+            # 「下周三另有那天还有只排了日子…」（V1.421 真机）。
+            tail = "只排了日子、没给钟点的：" + "、".join(
                 f"「{t.title}」" for t in untimed
             )
-            body = (body + "\n" + tail) if body else f"{when_words}另有{tail}"
+            body = (body + "\n那天还有" + tail) if body else f"{when_words}另有{tail}"
         return self._tag(
             ChatReply(
                 ChatReplyKind.ANSWER,
@@ -6159,11 +6513,19 @@ class ChatService:
             if on_day:
                 busy.append((day, on_day))
         span = f"{self._day_words(start)}到{' ' if self._day_words(end)[:1].isdigit() else ''}{self._day_words(end)}"
+        # 这一周有哪几天他不在（V1.422）：「空出来」不等于「能排事」——
+        # 出差那几天确实是空的，但往那儿排事就是白排。
+        away_days = self._away_between(start, end)
+        away_tail = ""
+        if away_days:
+            away_tail = "\n不在的日子（那几天不排事）：" + self._away_phrase(
+                away_days, today
+            )
         if not busy:
             return self._tag(
                 ChatReply(
                     ChatReplyKind.ANSWER,
-                    f"{span_label}（{span}）天天都空着，哪天都行。",
+                    f"{span_label}（{span}）天天都空着，哪天都行。{away_tail}",
                     suggestions=("今天该做什么", "下周有什么安排"),
                 ),
                 "free",
@@ -6187,6 +6549,8 @@ class ChatService:
         )
         if free_days:
             body += f"\n另外 {free_days} 天是空的。"
+        if away_tail:
+            body += away_tail
         return self._tag(
             ChatReply(
                 ChatReplyKind.ANSWER,

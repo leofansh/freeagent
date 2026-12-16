@@ -194,6 +194,7 @@ class TestMigration:
         # v54（V1.312）：standing_orders 加 last_fingerprint / same_streak。
         # v53（V1.310）：standing_orders 加 last_report（交出去的账要能回看）。
         # v56（V1.365）：reminder_snoozes（这一次延后到什么时候）。
-        assert SCHEMA_VERSION == 56
+        # v57（V1.421）：away_days（哪天不在 —— 出差请假是日子的属性）。
+        assert SCHEMA_VERSION == 57
 
 

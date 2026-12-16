@@ -131,7 +131,7 @@ __all__ = [
 #:      「判错」：字段被改不等于我判错了（需求会变、人会改口），屏上只敢说
 #:      「你改过我 N 次」。append-only，old_value 存全文 —— 只存 diff 没法
 #:      回答「当初记的是什么」。
-SCHEMA_VERSION = 56
+SCHEMA_VERSION = 57
 
 #: 按版本递增的迁移。**这里是「库的形状」唯一的写入口**：
 #: 新库也是从 v1 基线开始、逐版本重放这一串（见 :data:`_SCHEMA` 的注释），
@@ -990,6 +990,26 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
         " REFERENCES tasks(id) ON DELETE CASCADE, "
         "until TEXT NOT NULL, "
         "set_at TEXT NOT NULL)",
+    ),
+    (
+        "56 → 57：away_days（哪一天不在，V1.421）",
+        # 「下周三我在上海出差」此前被记成**一条待办**，叫「在上海出差」，
+        # 还归进了脉络 —— 而老板说的是「那天别给我排事」。两类信息混在
+        # 一张 tasks 表里的症状是：那天明明是空的，屏上却有一件事；而
+        # 问他「明天有空吗」时，这件事又被当成 occupier 报成「排着 1 件」。
+        #
+        # 为什么是一张表而不是 tasks 加一列：不可用是**日子的属性**，不是
+        # 某件事的属性。同一句话「我在出差」可能横跨好几天，而事务的主键
+        # 是「一件事」。一列挂在事务上就变成「哪件事让你不在」，读起来别扭，
+        # 而且没法表达「那天就是不在、没有别的事」。
+        #
+        # 只存 `day`（主键，一天一行）+ `note`（人话，如「上海出差」）：
+        # 不要 half-day / 时段 —— 现在没有任何一问需要它，加进去就变成
+        # 「先存着将来用」的那种列，而将来真需要时它的语义八成会变。
+        "CREATE TABLE IF NOT EXISTS away_days ("
+        "day TEXT PRIMARY KEY NOT NULL, "
+        "note TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)",
     ),
 )
 
