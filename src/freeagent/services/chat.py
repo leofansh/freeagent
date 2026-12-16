@@ -344,6 +344,16 @@ _ALL_WORDS = (
     # 「还剩 / 剩下」问的是**总量**，不是今天（V1.383）。这四句原先全靠
     # 「现在」被今天接住，而「现在」本身不是日期词。
     "还剩", "剩下", "攒了", "总共", "一共",
+    # 计数疑问（「几件 / 几个 / 几条」）就是问**总量**（V1.387）。
+    # 为什么敢放在这张表里：`_view` 的判定顺序是 week → today → all，
+    # 而「张总那边有几件」更早被 `_answer_mention` 接走 —— 每一格更具体的
+    # 视图都排在它前面，所以这几句不会被抢。
+    #
+    # 为什么要加：「还有几个没弄完」原先全靠模型判意图，而真模型上它**两次
+    # 两个结果**（一次答对三件，一次判成问等候、答「没有卡住的事」）。范围
+    # 由规则兜住比交给偶发判对可靠 —— 模型该管的是措辞，不是「问的是哪个范围」。
+    # 刻意不收「几天」：那是问空档（「这周还剩几天能安排事」），另有路径。
+    "几件", "几个", "几条",
     # 「手头」要配着「还有/有什么/哪些」才算总数（V1.383）：「手头这周的
     # 事」问的是范围，成对判断才不会把它也拉进全部视图。
     "手头还有", "手头有什么", "手头有哪些",
@@ -687,6 +697,22 @@ def _shares_enough(title: str, text: str) -> bool:
     if run < 2:
         return False
     return run * 2 >= len(title) or run >= 4
+
+
+def _day_then_title(day: str, title: str) -> str:
+    """清单一行：日期 + 标题。**标题里已经有这个日期说法时不再重复**（V1.388）。
+
+    真机原话：
+
+        · 明天　明天上午十点与张总碰头聊合同和报价
+
+    同一个日子说两遍，读起来像机器抄库。用户原话的标题本身常带「明天」
+    （标题是照着他的说法留的，这是对的），而前面那一列是给人扫时间用的
+    —— 重复一遍不增加信息，只增加噪声。日期**不在**标题里时照旧前置。
+    """
+    if day and day in title:
+        return f"· {title}"
+    return f"· {day}　{title}"
 
 
 def _drops_the_recurrence(spoken: str, facts) -> bool:
@@ -2673,7 +2699,7 @@ class ChatService:
         lines, facts = [], []
         for index, one in enumerate(captures, 1):
             when = self._when_words(one, today)
-            lines.append(f"· {when}　{one.task.title}")
+            lines.append(_day_then_title(when, one.task.title))
             facts.append((f"第 {index} 件", f"{one.task.title}｜{when}"))
         roles = "、".join(self._role_names(captures[0].task))
         if roles:
@@ -2824,11 +2850,34 @@ class ChatService:
         )
 
     def _answer_waiting(self) -> ChatReply:
+        """「我在等什么」——**空结果不许说成「没事了」**（V1.387）。
+
+        真机撞到的原话：「还有几个没弄完」被模型判成了问等候，于是答
+        「现在没有卡住的事」，而库里明摆着三件没做。那句话在**没有人等我
+        回话**这个范围内是真的，但它读出来是「全部办完了」—— 老板会以为
+        今天可以收工。判错意图是偶发的（重跑同一句就对了），所以修法不能
+        只靠把路由管严：**这一屏自己要说清自己的范围**。
+
+        改成两句：先说「没有人在等我回话」，再把**手上还剩几件**摆出来。
+        前一句是它的答案，后一句是它答不了的那个更大范围 —— 少了后者，
+        这个视图的空结果就是一句会骗人的话。
+        """
         waiting = [t for t in self._repo.list_all() if t.state.value == "blocked"]
         if not waiting:
+            mine = [t for t in self._repo.list_all()
+                    if t.state.value not in ("done", "dropped")]
+            if not mine:
+                return ChatReply(
+                    ChatReplyKind.ANSWER, "现在没有卡住的事，手上也是空的。",
+                    suggestions=("今天该做什么",),
+                )
+            head = (
+                f"没有谁在等你回话 —— 都在你自己手上，{len(mine)} 件。"
+            )
             return ChatReply(
-                ChatReplyKind.ANSWER, "现在没有卡住的事。",
-                suggestions=("今天该做什么",),
+                ChatReplyKind.ANSWER,
+                head + "\n（这几件不需要等别人，到点我提醒你。）",
+                suggestions=("今天该做什么", "全部未结束的事"),
             )
         items = tuple(self._detail_item(t, self._waiting_text(t)) for t in waiting)
         # V1.337：原话是「1 件在等别人/别的东西：」—— 那个斜杠是**代码里的
@@ -3442,7 +3491,7 @@ class ChatService:
             when = f"{moment:%H:%M}" if moment is not None else ""
             if not when and task.scheduled_for:
                 when = speak_day(task.scheduled_for, self._clock.today())
-            lines.append(f"· {when}　{task.title}" if when else f"· {task.title}")
+            lines.append(_day_then_title(when, task.title))
         head = f"有 {len(late)} 件该动还没动："
         return ChatReply(
             ChatReplyKind.ANSWER,
@@ -3934,7 +3983,7 @@ class ChatService:
                 if task.scheduled_for
                 else "还没排期"
             )
-            lines.append(f"· {day}　{task.title}")
+            lines.append(_day_then_title(day, task.title))
         return ChatReply(
             ChatReplyKind.ANSWER,
             f"还没结束的有 {len(items)} 件：\n" + "\n".join(lines),
@@ -4159,7 +4208,7 @@ class ChatService:
                 if task.scheduled_for
                 else "还没排日子"
             )
-            lines.append(f"· {day}　{task.title}")
+            lines.append(_day_then_title(day, task.title))
         heading = (
             f"{subject}那边还有 {len(open_tasks)} 件："
             if found.group(2) == "那边"
