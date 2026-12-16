@@ -1008,7 +1008,26 @@ _FIRST_WORDS = (
     "哪件急",
     "哪个急",
     "先办哪",
+    # V1.448：「这两件事哪件更急」也是同一句 —— 只是问的时候带了「更」。
+    # 此前它落到澄清卡（「我没把握 —— 你是要记一件事，还是想看点什么？」），
+    # 而库里明明排得出先后。判据一律带「更」，裸「急」不收：「这事更急了」
+    # 是交代状态，不是来问顺序。
+    "哪件更急",
+    "哪个更急",
+    "谁更急",
+    "更急一些",
+    "更要紧",
+    "先动哪",
 )
+
+#: 「上次跟张总说的那件事是什么」—— 回指 + 说/聊/提 + 问「什么」（V1.449）。
+#: 三件必须同时满足，缺一条就交回别的路由：多认一句就会把「上次说的那件
+#: 事我办完了」这类**交代状态**吞成一次查询。
+_RECALL_STARTS = ("上次", "上回", "之前", "那天", "那次", "前几天", "昨天", "刚才")
+#: 问在**句尾**（「…说了什么」「…说什么了」「…聊的啥」）。带不带那个
+#: 「了」都要认 —— 真机上人嘴里说的就是「那天跟张总说什么了」。
+_RECALL_ASK_RE = re.compile(r"(?:什么|啥|哪些|哪件|哪几件|哪几樣)了?[？?]?$")
+_RECALL_WHO_RE = re.compile(r"(?:跟|和|对|与)([\u4e00-\u9fff]{1,6}?)(?:说|聊|提)")
 
 #: 「帮我准备 / 替我写 / 给我订」—— 这类话要的是**她去做**（V1.381）。
 #:
@@ -1675,6 +1694,7 @@ class ChatService:
         advisor=None,
         memory=None,
         away=None,
+        conversations=None,
     ) -> None:
         self._view_routing = view_routing
         self._intent_routing = intent_routing
@@ -1700,6 +1720,9 @@ class ChatService:
 
         #: 写库用的锁（与 ``Repl`` / 飞书共用同一把）。见 :data:`_NULL_LOCK`。
         self._lock = lock
+        #: 对话流水（V1.449）—— 只为「上次跟张总说的那件事是什么」这类
+        #: **翻自己原话**的问题。没注入时那条路一律闭嘴（既有测试照旧）。
+        self._conversations = conversations
 
         #: 综合参谋（V1.376）：「我该先做哪件」要的不只是今天那一条，还要
         #: 我欠出去的承诺有没有逾期。没注入时退回到今天视图的第一条 ——
@@ -2636,6 +2659,13 @@ class ChatService:
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
+        # 「上次跟张总说的那件事是什么」（V1.449）：答案在流水里，不在印象里
+        # —— 交给模型，它会编一句像那么回事的话。放在 ``_answer_mention``
+        # 之后：那句里有「张总」，先让「按人问清单」那一路有机会（它认的是
+        # 「X 那边…」，与本句不重），本句排在它后面只补它答不了的那一类。
+        said = self._answer_what_said(stripped)
+        if said is not None:
+            return said
         # 「明天上午有空吗」（V1.373）：问的是**那一天排着什么**，而排期在库里。
         free = self._answer_free(stripped)
         if free is not None:
@@ -6057,6 +6087,66 @@ class ChatService:
             "\n".join([head, *lines]),
             items=tuple(self._detail_item(t) for t in late[:8]),
             suggestions=("今天该做什么", "我该先做哪件"),
+        )
+
+    def _answer_what_said(self, text: str) -> ChatReply | None:
+        """「上次跟张总说的那件事是什么」—— 翻自己的流水，不靠印象（V1.449）。
+
+        真机：「上次跟张总说的那件事是什么」落到澄清卡（「我没把握 —— 你是
+        要记一件事，还是想看点什么？」）。这句话问的是**我说过的原话**，
+        而那本账就在 ``conversation_turns`` 里 —— 让她猜，她会编出一句
+        「像那么回事」的话；那是这本仓最不能出的错。
+
+        判据三件一起满足才认：
+        ① 句首就是「上次 / 上回 / 之前 / 那天 / 前几天 / 昨天」这类回指；
+        ② 有「说 / 聊 / 提」；
+        ③ 问的是「什么 / 啥 / 哪些 / 哪件」。
+        缺一条就交回别的路由 —— 「上次说的那件事我办完了」是交代状态，
+        不是来查账，多认一句就会把一句正事吞成一次查询。
+        """
+        if self._conversations is None:
+            return None
+        stripped = text.strip().rstrip("。！!")
+        if not stripped.startswith(_RECALL_STARTS):
+            return None
+        if not any(w in stripped for w in ("说", "聊", "提")):
+            return None
+        if _RECALL_ASK_RE.search(stripped) is None:
+            return None
+        found = _RECALL_WHO_RE.search(stripped)
+        if found is None:
+            return None
+        who = found.group(1).strip()
+        if not who or who in ("这个", "那个", "他", "她", "我"):
+            return None
+        hits = self._conversations.said_before(who)
+        if not hits:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"最近这些天我没找到跟「{who}」有关的原话 —— 我只答得出流水里"
+                "真记着的，编不出来。",
+                suggestions=("今天该做什么", "我在等什么"),
+            )
+        from .receipt import speak_day
+
+        today = self._clock.today()
+        lines: list[str] = []
+        for turn in hits:
+            day = date.fromisoformat(turn.created_at[:10])
+            said = turn.text.strip().replace("\n", " ")
+            if len(said) > 60:
+                said = said[:60] + "…"
+            lines.append(f"· {speak_day(day, today)}：「{said}」")
+        if len(lines) == 1:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"跟「{who}」有关的，{lines[0][2:]}。",
+                suggestions=("今天该做什么", f"{who}那边有什么要跟的"),
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"跟「{who}」有关的原话，最近有这几句：\n" + "\n".join(lines),
+            suggestions=("今天该做什么", f"{who}那边有什么要跟的"),
         )
 
     def _answer_first(self) -> ChatReply | None:

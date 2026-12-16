@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - 只给类型用
@@ -304,6 +304,36 @@ class ConversationLog:
             (conversation_id, day_text, max(1, int(limit))),
         ).fetchall()
         return tuple(Turn(*row) for row in reversed(rows))
+
+    def said_before(
+        self, keyword: str, *, days: int = 45, limit: int = 5
+    ) -> tuple[Turn, ...]:
+        """**我说过哪些带这个词的原话** —— 「上次跟张总说的那件事是什么」（V1.449）。
+
+        与 :meth:`recent` 差在两处：**跨全部会话**读（「上次说的话」不限于
+        当前这一条线，换个话题再问也是同一件事），且只取 ``role='user'``
+        —— 问她「上次我怎么说的」，答案在自己嘴里，不在她那句回执里。
+
+        ``days`` 是硬边界：本仓的流水会一直长下去，而「上次」在老板嘴里
+        从来不是三个月前。窗口之外的**不编、也不假装没有**（调用方把它
+        说成「最近 N 天里没有」）。
+
+        按时间倒序返回，``limit`` 取最近的几条：同一件事反复交代过三次时，
+        最近那次才是他现在要接的那一句。
+        """
+        keyword = (keyword or "").strip()
+        if not keyword:
+            return ()
+        since = self._clock.now() - timedelta(days=max(1, int(days)))
+        rows = self._conn.execute(
+            "SELECT seq, conversation_id, role, text, created_at"
+            " FROM conversation_turns"
+            " WHERE role = 'user' AND text LIKE ?"
+            "   AND created_at >= ?"
+            " ORDER BY created_at DESC, seq DESC LIMIT ?",
+            (f"%{keyword}%", since.isoformat(timespec="seconds"), max(1, int(limit))),
+        ).fetchall()
+        return tuple(Turn(*row) for row in rows)
 
     def list_recent(
         self, *, limit: int = 20, include_archived: bool = False

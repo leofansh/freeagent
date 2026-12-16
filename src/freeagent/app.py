@@ -533,6 +533,9 @@ def build_app(
     # 飞书桥接是另一个进程。这把锁只管进程内不交错 —— 跨进程仍靠 SQLite
     # 自己，这一点没被这里假装解决。
     the_lock = threading.RLock()
+    # 流水在 ``ChatService`` 之前建（V1.449）：「上次跟张总说的那件事是什么」
+    # 要翻它 —— 这句的答案只在这本账里，晚建一步就传不进去。
+    conversation_log = ConversationLog(conn, the_clock)
     chat_service = ChatService(
         task_service, task_repo, role_service, restore_service,
         today_service, the_clock, the_llm,
@@ -567,11 +570,12 @@ def build_app(
         # 「哪天不在」（V1.421）：空闲回答与记事回执都要认它 —— 否则
         # 「下周三你在上海出差」这句话在屏上是「那天空着」。
         away=away_service,
+        # 「上次跟张总说的那件事是什么」（V1.449）：只读流水，不写。
+        conversations=conversation_log,
     )
     vision = (
         vision if vision is not None else build_vision_provider(the_config)
     )
-    conversation_log = ConversationLog(conn, the_clock)
 
     return App(
         conn=conn,
