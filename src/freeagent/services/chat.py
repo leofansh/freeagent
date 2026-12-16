@@ -2569,6 +2569,17 @@ class ChatService:
             waited = self.mutate(stripped, context_ids=context_ids)
             if waited.kind is not ChatReplyKind.CANNOT:
                 return waited
+            if wait_plan.action == WAIT and not self._tasks.list_open():
+                # 空库里说「等他们回话」**不是在改哪一条，是在交代一件新事**
+                # （V1.441）。此前这句得到的是「没找到你说的那一条 —— 现在
+                # 没有未结束的事」：他刚说完一件事，回答却是「没有事」。
+                #
+                # 修正放在**这里**而不是 ``mutate`` 内部：``mutate`` 的契约是
+                # 「改已有的一条」，让它自己长出一条新事务，就等于同一句话
+                # 在「有没有可指的那条」上有两个写入口。记事仍只有 ``_record``
+                # 一处。判据只放开 WAIT —— 「把周报标完成」在空库上还该说
+                # 「没找到」，那是对已有工作的声称，不能凭空落一条已完成的事。
+                return self._record(stripped, kind=TaskKind.WAIT)
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -3741,8 +3752,19 @@ class ChatService:
         return replace(reply, route=route, inferred=inferred)
 
     # -- 记事 ---------------------------------------------------------------- #
-    def _record(self, text: str, also: Sequence[str] = ()) -> ChatReply:
-        """记一件事。``also`` 是**同一句话里的另外几件**（V1.352）。"""
+    def _record(
+        self,
+        text: str,
+        also: Sequence[str] = (),
+        *,
+        kind: TaskKind | None = None,
+    ) -> ChatReply:
+        """记一件事。``also`` 是**同一句话里的另外几件**（V1.352）。
+
+        ``kind`` 由调用方指定形状（V1.441）：给定时**不再问模型**。这条口子
+        只给「这句话本身已经说明了它是什么」的情形用 —— 比如「等他们回话」
+        就是我们刚刚认出来的等候，没必要再让模型猜一遍，猜反了会落成待办。
+        """
         if also:
             # 主句只留**第一件**：模型把第二件的原话给了，可主句仍是整句，
             # 于是第一件的标题变成「…，下午三点把材料发给财务」—— 两件都记了，
@@ -3783,7 +3805,10 @@ class ChatService:
         today = self._clock.today()
         # classify 给的是字符串枚举，create 要 TaskKind —— 这里显式转换，
         # 不让类型不匹配溜到仓储层才炸
-        kind = TaskKind(self._llm.classify(text, []).kind)
+        if kind is None:
+            kind = TaskKind(self._llm.classify(text, []).kind)
+        else:
+            kind = TaskKind(kind)
         # 落库与终端/飞书**同一个**函数（V1.237）：同一句话在哪个入口说，
         # 都该落成同一条事务 —— 此前这里只填 reminder_time，而 ``Repl._create``
         # 会填 due_time / intent / waiting_on，两边回执却都说「已记下」。

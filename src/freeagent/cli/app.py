@@ -1230,6 +1230,36 @@ class Repl:
             else ()
         )
 
+    def _adopt_role_clarify(self, reply, text: str) -> bool:
+        """模型那条路的「放到哪条脉络？」要接成终端自己的待答（V1.441）。
+
+        ``plan_reply`` 里也有一份「这句话该记成一条、但归属定不下来」的追问
+        （``ChatService._record`` 发出来的）。Web 存得住这条上下文（V1.331），
+        终端与飞书存不住 —— 于是同一句追问在两个入口的结果不同：
+
+        - Web：下一句「工作项目A」被当成答案，记下那条；
+        - 终端：``_pending`` 是空的，下一句被当成**提问**，回
+          「「工作项目A」下没有未结束的事务。」—— 他说的是答案，得到的是
+          关于这个答案的统计。用户会以为那句话没记上。
+
+        判据只看形状：``CLARIFY`` 且给的选项全是**已存在的脉络名**。这就是
+        那道追问的定义，不靠中文措辞匹配。
+        """
+        if reply.kind is not ChatReplyKind.CLARIFY:
+            return False
+        names = tuple(reply.suggestions)
+        if not names:
+            return False
+        existing = {r.name for r in self.app.roles.list_roles()}
+        if not set(names) <= existing:
+            return False
+        result = self.app.llm.classify(
+            text, [RoleHint(r.name, r.note) for r in self.app.roles.list_roles()]
+        )
+        self._pending = _Pending(text, result.kind, ())
+        self._say(f"{reply.text}（直接回角色名，或 /skip 跳过）")
+        return True
+
     def _natural(self, text: str) -> bool:
         # 「昨天我们说到哪儿了」（V1.406）**排在模型之前**：模型会把它判成
         # show 或 record，判完就再也到不了 ChatService 的那道闸 —— 于是飞书
@@ -1326,6 +1356,8 @@ class Repl:
             speaker=self._speaker(), named_ids=self._named_items,
         )
         if planned is not None:
+            if self._adopt_role_clarify(planned, text):
+                return True
             self._take_reply(planned)
             return True
 
@@ -1750,6 +1782,11 @@ class Repl:
             # 用户真要补自会用 /steps、/draft 或再补一句。**默认安静记下**。
             if captured.waiting_on is not None:
                 self._say(f"  在等：{captured.waiting_on.who_or_what}")
+                # 跟进时刻要说出来（V1.441）：等候自己不会进「今天」那一屏，
+                # 全靠这个时刻到点问一句。不说，就是替他定了规矩又瞒着他。
+                follow = getattr(captured.waiting_on, "follow_up_at", None)
+                if follow is not None:
+                    self._say(f"  {follow:%Y-%m-%d %H:%M} 我问你一句")
             if reminder is not None:
                 self._say(f"  提醒时间：{reminder:%Y-%m-%d %H:%M}")
             if due is not None:

@@ -146,15 +146,27 @@ def receipt_line(
     if waiting_on is not None:
         who = getattr(waiting_on, "who_or_what", "") or ""
         bits.append(f"在等 {who}".strip())
+        # 等候**必须有跟进时刻**，而且要说出来（V1.441）：该看 / 催办 / 今日
+        # 提示三处的判据都是「跟进时刻已过」，所以一条没有跟进时刻的等候
+        # 记进库之后**再也不会出现**。默认两天后问一句 —— 但不说出来，就成
+        # 了替他做主且不告诉他。
+        follow = getattr(waiting_on, "follow_up_at", None)
+        if follow is not None:
+            when = speak_day(follow.date(), today)
+            bits.append(f"{when} {follow:%H:%M} 我问你一句".lstrip())
     # 提醒就落在排期那一天时，「排到 X，X 10:00 提醒你」是同一个日子说两遍
     # （V1.389）。只说提醒那一句 —— 它把日子和钟点一起说清了。
     day_said_elsewhere = reminder is not None and scheduled == reminder.date()
     if scheduled is not None and not day_said_elsewhere:
         bits.append(_scheduled_phrase(scheduled, today))
-    elif scheduled is None:
+    elif scheduled is None and waiting_on is None:
         # 必须明说：不说的话用户记完再问「今天该做什么」看不到它，会再记一遍。
         # 说人话（V1.367）：「这一屏」是界面里的词，老板不看界面结构，他要
         # 知道的是「今天要不要惦记这件事」。
+        #
+        # 等候不说这句（V1.441）：「在等财务，后天九点我问你一句，还没排日子，
+        # 今天不用惦记它」—— 后半句和前半句互相打脸。等候不是「没排期」，
+        # 是**卡在别人手上**，它本来就不该进今天的排期。
         bits.append("还没排日子，今天不用惦记它")
     if due is not None:
         # 说得出是哪天（V1.403）：只说「23:59 前截止」在跨天时等于没说日子，

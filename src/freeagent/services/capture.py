@@ -196,6 +196,23 @@ def guess_wait_target(text: str) -> str:
     return "对方"
 
 
+#: 等候默认多久问一句（V1.441）。
+#:
+#: 「把报价单发给财务了，等他们回话」原先落成的等候**没有跟进时刻**，而
+#: 该看 / 催办 / 今日提示三处的判据都是「``follow_up_at`` 已过」—— 于是这条
+#: 事记进库之后**再也不出现**，只有用户自己想起、并且手敲一次 ``/followup``
+#: 才会回来。秘书不会这样：他说「我在等你」的时候，默认两天后会问一句。
+_WAIT_FOLLOW_UP_DAYS = 2
+#: 问的钟点。九点是他开始干活的时候，不是半夜。
+_WAIT_FOLLOW_UP_HOUR = 9
+
+
+def _default_follow_up(now: datetime) -> datetime:
+    """等候的默认跟进时刻：两天后的上午九点。"""
+    day = now.date() + timedelta(days=_WAIT_FOLLOW_UP_DAYS)
+    return datetime.combine(day, clock_time(_WAIT_FOLLOW_UP_HOUR, 0))
+
+
 #: 「每天 / 每周三」和「早上八点」这类**时间前缀**（V1.358）。
 #: 剥掉它们，标题才是事情本身：「每天早上八点提醒我看日报」→「看日报」。
 #: 不剥的话每一屏都是「每天 … 提醒你喝水」—— 日期已经在「提醒」那一格说过了。
@@ -643,6 +660,7 @@ def capture_task(
             kind=WaitingKind.PERSON,
             who_or_what=guess_wait_target(text),
             since=clock.now(),
+            follow_up_at=_default_follow_up(clock.now()),
         )
 
     # 重复提醒（V1.358）：「每天早上八点提醒我看日报」若只说成一次性提醒，
