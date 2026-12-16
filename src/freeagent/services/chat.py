@@ -467,6 +467,30 @@ _CHASE_RE = re.compile(
 #: 裸「催得紧」后面紧跟的字常常是口气词，取出来是空名或错名。
 _CHASE_WHO_RE = re.compile(r"([\u4e00-\u9fff]{2,4}?)那边")
 
+#: 「这个合同签了没有」—— 问的是**已在办的那一条现在到哪儿了**（V1.451）。
+#:
+#: 真机里这句被**当成一件事记了下来**（库里多出一条叫「这个合同签了没有」
+#: 的待办）。问句落库是最坏的一种错：他没交代任何事，明天那一屏却多出一条
+#: 谁的不知道的活，而真那条（合同）一个字没动。
+_STATE_ASK_RE = re.compile(
+    r"(.{2,12}?)("
+    r"签了没有|签了吗|签没签|"
+    r"批了没有|批了吗|批没批|"
+    r"定了没有|定了吗|定了没|"
+    r"做完了没有|做完了吗|做完没|"
+    r"弄完了没有|弄完了吗|弄完没|"
+    r"办好了没有|办好了吗|办好没|"
+    r"搞定了没有|搞定了吗|搞定没|"
+    r"完成了没有|完成了吗|"
+    r"回话了没有|回话了吗|回复了没有|回复了吗"
+    r")\s*[？?]?$"
+)
+
+#: 「我今天做了几件事」—— 数**标过完成的事务**（V1.451）。
+#: 与「做了几次」（``_answer_done_count``）不是一件事：那是次数（周期件
+#: 一天做三回算三回），这是件数。
+_DONE_TASKS_RE = re.compile(r"(?:做了|干了|完成|办完|搞定)(?:几件|几)件?事")
+
 #: 「明天上午有空吗」这类问空档的说法（V1.373）。判的是「哪天 + 空不空」，
 #: 而不是「有什么」—— 后者的答案是清单，前者的答案是「有没有」。
 _FREE_MARKS = ("有空", "有安排", "有没有安排", "忙不忙", "排满", "有没有事", "闲着", "得空")
@@ -2678,6 +2702,15 @@ class ChatService:
         chase = self._answer_chase_his(stripped)
         if chase is not None:
             return chase
+        # 「这个合同签了没有」「我今天做了几件事」（V1.451）：两句话都在**问**，
+        # 此前都被当成一件事记进库 —— 问句落库是最坏的一种错（他没交代什么，
+        # 库里多出一条不知道是谁的活，而真那条一个字没动）。排在记事之前。
+        state_ask = self._answer_state_ask(stripped)
+        if state_ask is not None:
+            return state_ask
+        done_tasks = self._answer_done_tasks(stripped)
+        if done_tasks is not None:
+            return done_tasks
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -6217,6 +6250,128 @@ class ChatService:
             f"{who}那边挂着 {len(mine)} 件：\n" + "\n".join(rows) + f"\n{ask}",
             items=tuple(self._detail_item(t) for t in mine[:3]),
             suggestions=(f"催一下{who}", "今天该做什么"),
+        )
+
+    def _answer_state_ask(self, text: str) -> ChatReply | None:
+        """「这个合同签了没有」—— 问的是**已在办的那一条到哪儿了**（V1.451）。
+
+        真机里这句被当成一件事记了下来：库里多出一条叫「这个合同签了没有」
+        的待办。问句落库是最坏的一种错 —— 他没交代任何事，明天那一屏却多
+        出一条不知道是谁的活，而真那条（合同）一个字没动。
+
+        三档回答，**都不改库**：
+        ① 挑得出一条 → 说它现在什么状态、什么时候到期；
+        ② 挑不出但库里有已完成/已放弃的 → 「那条已经办完了」；
+        ③ 一条都对不上 → 「我这儿没有跟「X」有关的事在办」，并给出处。
+        """
+        found = _STATE_ASK_RE.search(text.strip())
+        if found is None:
+            return None
+        subject = found.group(1).strip()
+        ask = found.group(2)
+        # 去掉没信息量的前缀：「这个合同」→「合同」；但「跟张总的合同」得留着。
+        subject = re.sub(r"^(?:这个|那个|上次那个|上次的|刚才那个)", "", subject)
+        # 句尾的「那件事 / 这个事」不带着问 ——「张三那件事批了吗」问的是张三。
+        subject = re.sub(r"(?:那|这)(?:件事|个事|件)$", "", subject)
+        subject = subject.strip("的，, ")
+        if len(subject) < 2 or subject in _NOT_A_PERSON:
+            return None
+        opened = [
+            t for t in self._repo.list_open() if _shares_enough(subject, t.title)
+        ]
+        from .receipt import speak_day
+
+        today = self._clock.today()
+        if opened:
+            task = opened[0]
+            # 「回话了吗 / 回复了吗」归**回音**那条线（V1.439/V1.442）：同一句
+            # 问句问的是别人动没动，答「还没标完成」是另一件事。这里只借路，
+            # 不另写一套口径 —— 那句「还没回音，从今早等到现在」已经钉住过。
+            if any(w in ask for w in ("回话", "回复")):
+                heard = self._answer_hear_back(subject, opened)
+                if heard is not None:
+                    return heard
+            when = ""
+            if task.scheduled_for is not None:
+                when = f"排在{speak_day(task.scheduled_for, today)}"
+            if task.due_time is not None:
+                when += f"（{task.due_time:%m-%d %H:%M} 到期）" if when else (
+                    f"{task.due_time:%m-%d %H:%M} 到期"
+                )
+            # 「签了没有 / 回话了没有」问的是**别人动没动**，那属于等候，不是
+            # 「我还没开始」——同一句回执两套话。
+            if any(w in ask for w in ("回话", "回复", "批")):
+                head = (
+                    f"「{task.title}」还没有回音 —— 状态是{task.state.label}"
+                    + (f"，{when}" if when else "")
+                    + "。有回音了说一声，我把这条收掉。"
+                )
+            else:
+                head = (
+                    f"「{task.title}」还没标完成 —— 状态是{task.state.label}"
+                    + (f"，{when}" if when else "")
+                    + "。做完了说一声，我记一笔。"
+                )
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                head,
+                items=(self._detail_item(task),),
+                suggestions=("今天该做什么", "还有几件没做完"),
+            )
+        closed = [
+            t
+            for t in self._repo.list_all()
+            if _shares_enough(subject, t.title) and not t.is_open
+        ]
+        if closed:
+            task = closed[0]
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"「{task.title}」已经{task.state.label}了"
+                + (
+                    f"（{speak_day(task.completed_at.date(), today)}）"
+                    if task.completed_at is not None
+                    else ""
+                )
+                + "。",
+                suggestions=("今天该做什么",),
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"我这儿没有跟「{subject}」有关的事在办 —— 要是另一件我没记下来的，"
+            "说一句我就记上。",
+            suggestions=("记一件事", "全部未结束的事"),
+        )
+
+    def _answer_done_tasks(self, text: str) -> ChatReply | None:
+        """「我今天做了几件事」—— 数**标过完成的事务**（V1.451）。
+
+        「做了几次」与「做了几件事」不是一件事：前者数次数（周期件一天做三回
+        算三回），后者数件数。真机里这句落到「放到哪条脉络？」—— 问成绩的人
+        被问「这是什么事」。
+        """
+        if _DONE_TASKS_RE.search(text) is None or "几次" in text:
+            return None
+        start, end, label = self._count_window(text)
+        stop = end if end is not None else self._clock.now()
+        done = [
+            t
+            for t in self._repo.list_all()
+            if t.completed_at is not None and start <= t.completed_at < stop
+        ]
+        if not done:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{label}还没有标完成的事。",
+                suggestions=("今天该做什么", "还有几件没做完"),
+            )
+        done.sort(key=lambda t: t.completed_at)
+        lines = [f"· {t.title}（{t.completed_at:%H:%M}）" for t in done[:8]]
+        more = "" if len(done) <= 8 else f"\n另有 {len(done) - 8} 件没列出来。"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{label}标完了 {len(done)} 件：\n" + "\n".join(lines) + more,
+            suggestions=("今天该做什么", "还有几件没做完"),
         )
 
     def _answer_first(self) -> ChatReply | None:
