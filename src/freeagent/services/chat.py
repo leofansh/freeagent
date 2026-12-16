@@ -459,6 +459,33 @@ _AWAY_ASK_RE = re.compile(
     r"|(?:我)?(?:下周|这周|本周).{0,4}(?:哪天|哪几天)(?:我)?不在"
 )
 
+#: 「把周报改成等张总回话」（V1.457）：带改口框架的才算**显式改状态**，
+#: 其余「等 X 回话」都是新交代一件在等的事。
+_WAIT_REFRAME_RE = re.compile(
+    r"把|改成|改到|标成|标记|设为|设成|放下|放着|搁下|挂起|暂停|先放"
+)
+
+#: 「这周还剩什么事没做完」（V1.457）。真机把它答成「本周没有已结束的事务」
+#: —— 「剩」与「做了」是两个相反的格子，答反了不报错。
+_REMAIN_RE = re.compile(
+    r"(?:还剩|剩下|还有|剩)(?:哪些|什么|几)?(?:事|活|件)"
+    r"|(?:没做完|没办完|没干完|未完成|没结束)(?:的|哪些|什么)?"
+)
+
+#: 「还剩几件」「总共还有几条」= **问总量**，不按窗口切（V1.387 已有一条
+#: 路在答它）。V1.457 的 `_answer_remaining` 必须跳过这一类 —— 否则一句问
+#: 总数的话被答成「未来七天还剩 2 件」。
+_REMAIN_COUNT_RE = re.compile(r"(?:几|多少)(?:件|条|样|个|桩)")
+
+#: 说清了哪段日子才算「剩」的范围；没窗口的那一类（「手头还有哪些事」）
+#: 问的是总量，交给既有那条（V1.387）。
+_REMAIN_WINDOW_RE = re.compile(
+    r"这周|本周|下周|下个星期|这个星期|这礼拜|今天|明天|昨天|上周|这个月|本月"
+)
+
+#: 「没做完」这半截本身就带范围暗示（手上还没结束的），不必再要窗口词。
+_REMAIN_UNDONE_RE = re.compile(r"没做完|没办完|没干完|未完成|没结束")
+
 #: 「出差这几天有什么事要我跟进」（V1.456）：窗口是**出差那几天**，
 #: 不是「未来七天」—— 他问的是那趟差。
 _TRIP_ASK_RE = re.compile(
@@ -2794,6 +2821,11 @@ class ChatService:
         trip = self._answer_trip(stripped)
         if trip is not None:
             return trip
+        # 「这周还剩什么事没做完」（V1.457）：真机答成「本周没有已结束的事务」
+        # —— 答的是相反的格子。排在「做了什么」那条之前。
+        remain = self._answer_remaining(stripped)
+        if remain is not None:
+            return remain
         chase_list = self._answer_chase_list(stripped)
         if chase_list is not None:
             return chase_list
@@ -6683,6 +6715,77 @@ class ChatService:
             suggestions=("这周我得盯哪几件事", "有哪些事拖太久了"),
         )
 
+    def _answer_remaining(self, text: str) -> ChatReply | None:
+        """「这周还剩什么事没做完」—— 数**没结束**的，不是已结束的（V1.457）。
+
+        真机把这句答成「本周没有已结束的事务」：`结束` 那个词把句子送进了
+        「做了什么」的格子，而「剩」与「做了」是相反的两件事 —— 答反了
+        不抛异常、不写日志，用户只看到一句与自己无关的答复。
+        """
+        if _REMAIN_RE.search(text) is None:
+            return None
+        # ③ **没有窗口就不接**：「手头还有哪些事」问的是总量（那条路数全部，
+        #    V1.387）；这里默认窗口是「未来七天」，接过来就把一句问总数的话
+        #    变成一个有范围的答复，还少念几件。只有说清了哪段日子（或说
+        #    「没做完」）才由这里答。
+        if _REMAIN_WINDOW_RE.search(text) is None and _REMAIN_UNDONE_RE.search(text) is None:
+            return None
+        # ① 计数疑问（「还剩几件」「总共还有几条」）走既有那条按总量答的路
+        #    （V1.387）—— 它数的是**全部**，不按窗口切；这里接会答成「未来
+        #    七天还剩 2 件」，把一句问总数的话变成一个范围。
+        if _REMAIN_COUNT_RE.search(text) is not None:
+            return None
+        # ② 「今天没做完的都挪到明天」（V1.418）里也有「没做完」，但那是**要
+        #    动库**的句子 —— 判据直接用 `plan_mutation`，不另写一套动词表。
+        from ..services.mutate import plan_mutation
+
+        if plan_mutation(text, self._clock.today()) is not None:
+            return None
+        today = self._clock.today()
+        start, end, label = self._day_window(text)
+        try:
+            opened = [t for t in self._repo.list_open()]
+        except Exception as exc:  # noqa: BLE001 —— 读不动就说读不动
+            log.warning("【剩】读不出来：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"没读出来手上还剩什么：{type(exc).__name__}。",
+            )
+        inside = [
+            t
+            for t in opened
+            if t.scheduled_for is not None and start <= t.scheduled_for <= end
+        ]
+        unscheduled = [t for t in opened if t.scheduled_for is None]
+        inside.sort(key=lambda t: (t.scheduled_for, t.due_time or datetime.max))
+        if not inside and not unscheduled:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{label}手上没有剩的了 —— 都清完了。",
+                suggestions=("今天该做什么", "有什么提醒"),
+            )
+        lines = [
+            f"· {t.scheduled_for:%m-%d}　"
+            + (f"{t.due_time:%H:%M} " if t.due_time is not None else "")
+            + t.title
+            for t in inside
+        ]
+        head = (
+            f"{label}还剩 {len(inside)} 件：\n" + "\n".join(lines)
+            if inside
+            else f"{label}没有排着日子的事"
+        )
+        if unscheduled:
+            names = "、".join(f"「{t.title}」" for t in unscheduled[:4])
+            more = f" 等 {len(unscheduled)} 件" if len(unscheduled) > 4 else ""
+            head += f"\n另有{names}{more}还没排日子。"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            head,
+            items=tuple(self._detail_item(t) for t in inside[:6]),
+            suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
+
     def _day_window(self, text: str):
         """这句话问的是哪一段日子（V1.456）。默认**未来七天**并带上标签。"""
         today = self._clock.today()
@@ -8460,6 +8563,19 @@ class ChatService:
             )
         if target is None:
             return self._which_one(candidates, plan)
+        if (
+            plan.action == WAIT
+            and target.kind is not TaskKind.WAIT
+            and not _WAIT_REFRAME_RE.search(text)
+        ):
+            # 「等张总回话说合同条款能不能改」（V1.457）：关键词「合同」命中了
+            # 那条「跟张总过一下合同」，于是**一条正在办的事被改成等候中** ——
+            # 排期和截止还在，状态却变成「球在对方手里」，回执写着「挪进等候
+            # 了」。他说的是**新的一件在等**，不是把旧那件挂起。
+            #
+            # 判据只放开「没有改口框架」的说法：带「把/改成/标成/设为」的仍是
+            # 显式改状态（「把周报改成等张总回话」），那条照旧动原条。
+            return self._record(text, kind=TaskKind.WAIT)
         # 只说了钟点也算说了时间（V1.391）：「改到十点半」不是「没说哪天」，
         # 它指的是这条本来就排着的那天改成 10:30，由 ``apply_mutation``
         # 只动钟点。真没给时间才问。
