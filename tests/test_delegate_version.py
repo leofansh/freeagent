@@ -176,3 +176,27 @@ class TestControlGroup:
 
         monkeypatch.setattr(subprocess, "run", _run)
         assert dl.detect_opencode_version("opencode") is None
+
+    def test_missing_binary_is_not_reported_as_an_error(
+        self, monkeypatch, caplog
+    ) -> None:
+        """没装 opencode 是**正常条件**，不是「出错了」（V1.433）。
+
+        原先这一格落进 ``except OSError``，每次都喷一整段 traceback：
+        读的人以为坏了，事实只是这台机器没装。仍然记录（不静默），
+        但记成一句说得清的话，级别在 WARNING 以下。
+        """
+        import logging
+        import subprocess
+
+        def _run(argv, **kw):
+            raise FileNotFoundError("opencode")
+
+        monkeypatch.setattr(subprocess, "run", _run)
+        with caplog.at_level(logging.INFO, logger=dl.log.name):
+            assert dl.detect_opencode_version("opencode") is None
+        noisy = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not noisy, [r.getMessage() for r in noisy]
+        assert any("跳过版本探测" in r.getMessage() for r in caplog.records), (
+            [r.getMessage() for r in caplog.records]
+        )

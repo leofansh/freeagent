@@ -66,3 +66,16 @@ tools/pack/.cache/
 
 # 意图路由探针离线复测落盘的统计快照（tools/probe_intent_routing.py 写，测试不读）。
 intent_routing_probe.json
+
+# 开发期跑全量 / 启实例时重定向的输出（V1.433 补）。这些文件放在仓库根，
+# 每次跑都换一个版本号后缀，`git status` 里越堆越长，而它们只是**这一次
+# 运行**的日志：留一份能查，但谁也不该提交。**只忽略带版本号的形状**，
+# 不忽略所有 .txt/.json —— 那会顺手把将来真该提交的文件藏起来。
+.pytest_*.err
+.pytest_par_*.txt
+.pytest_par_*.log
+.pytest_full_*.err
+web_v*.err
+web_v*.log
+.eval_v*.json
+.probe*.txt

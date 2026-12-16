@@ -206,8 +206,21 @@ def _detect_major_by_version_flag(command: str) -> int | None:
             timeout=20,
             shell=False,
         )
+    except FileNotFoundError:
+        # **「没装」不是异常**（V1.433）。原先这一格落进下面的 ``OSError``
+        # 分支，于是每次 ``build_app`` 都在控制台喷一整段 traceback：
+        # 读的人以为是坏了，而事实只是这台机器没装 opencode（派发能力本来
+        # 就不可用）。仍然记录，只是记成一句说得清的话 —— 不静默，也不
+        # 用栈冒充信息。
+        log.info("本机没有 %s，跳过版本探测（派发能力不可用）", command)
+        return None
     except (OSError, _sp.TimeoutExpired) as exc:
-        log.warning("【_detect_major_by_version_flag】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
+        log.warning(
+            "【_detect_major_by_version_flag】出错了（%s）：%s",
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
         return None
     return parse_major_version(f"{proc.stdout or ''}\n{proc.stderr or ''}")
 
