@@ -529,6 +529,24 @@ def delete_target_hint(text: str) -> Mutation:
     )
 
 
+#: 人名后缀（V1.453）。判据刻意窄：只有**带称谓的那几个字**才算名字 ——
+#: 裸两字词（「合同」「材料」）太宽，认成名字就会把别人的事改了。
+_PERSON_TAIL = ("总", "董", "经理", "总监", "老师", "主任", "先生", "女士")
+
+
+def _person_words(text: str) -> list[str]:
+    """从一句话里取出「带称谓的人名」（V1.453）。只给 :func:`pick_target` 兜底用。"""
+    found = re.findall(
+        r"[\u4e00-\u9fff]{1,2}(?:" + "|".join(_PERSON_TAIL) + r")", text
+    )
+    # 同一个人在一句里出现两次（「张总说……张总」）只算一次，且长的排前面。
+    seen: list[str] = []
+    for word in sorted(set(found), key=len, reverse=True):
+        if not any(word in kept for kept in seen):
+            seen.append(word)
+    return seen
+
+
 def pick_target(
     mutation: Mutation,
     *,
@@ -562,6 +580,19 @@ def pick_target(
         if not hits:
             # 退一步：任一词命中。用户说得比标题简略是常态（「周报」）。
             hits = [t for t in open_tasks if any(w in t.title for w in words)]
+    # **退第二步：认人**（V1.453）。真机「张总说明天来不了，改到后天」：
+    # 关键词是整句「张总说明天来不了」，标题里当然没有那一串，于是答成
+    # 「没找到你说的那一条」—— 而库里只有一条跟张总有关的事。
+    #
+    # 只在上面两轮**全空**时才认人：名字是比整句更稳的那一半，但它也比
+    # 「周报」这类名词宽，能先命中名词就该让名词先说话。**必须唯一** ——
+    # 同一个人名下两件事时不许猜（改期是动库，猜错比多问一句贵）。
+    if not hits:
+        named = _person_words(mutation.source or "")
+        if named:
+            picked = [t for t in open_tasks if any(w in t.title for w in named)]
+            if len(picked) == 1:
+                return picked[0], ()
     if len(hits) == 1:
         return hits[0], ()
     if mutation.deictic:
