@@ -8856,17 +8856,20 @@ class ChatService:
     def _move_all(self, plan: Mutation, text: str) -> ChatReply:
         """「今天没做完的都挪到明天」—— 一批的改期（V1.418）。
 
-        只挪**今天及以前**还没结束的那些：他说的是「今天没做完的」，明天以后
-        的事本来就不该动。日期没给的（「都往后挪」）不猜，问一句。
+        动哪一批看他说的是哪一天（V1.460）：「明天的事都挪到后天」动的是
+        **明天那一批**；只说「都挪到明天」才是「今天及以前还没结束的」。
+        日期没给的（「都往后挪」）不猜，问一句。
         """
         from .receipt import speak_day
 
         today = self._clock.today()
+        scope = plan.from_day if plan.from_day is not None else today
+        scope_words = "今天" if scope == today else speak_day(scope, today)
         if plan.when is None:
             return ChatReply(
                 ChatReplyKind.CLARIFY,
-                "都挪到哪天？说个日子就行（明天 / 下周一）。",
-                suggestions=("都挪到明天",),
+                f"{scope_words}那批挪到哪天？说个日子就行（明天 / 下周一）。",
+                suggestions=(f"把{scope_words}的事都挪到明天",),
             )
         if plan.when < today:
             return ChatReply(
@@ -8874,16 +8877,30 @@ class ChatService:
                 f"{speak_day(plan.when, today)}已经过了，不能挪到那天。",
                 suggestions=("都挪到明天",),
             )
+        if plan.when == scope:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"挪到{speak_day(plan.when, today)}和原来同一天 —— 没动。",
+                suggestions=(f"{speak_day(plan.when, today)}该做什么",),
+            )
         lock = self._lock if self._lock is not None else _NULL_LOCK
-        targets = [
-            t
-            for t in self._tasks.list_open()
-            if t.scheduled_for is not None and t.scheduled_for <= today
-        ]
+        if scope == today:
+            targets = [
+                t
+                for t in self._tasks.list_open()
+                if t.scheduled_for is not None and t.scheduled_for <= today
+            ]
+        else:
+            targets = [
+                t
+                for t in self._tasks.list_open()
+                if t.scheduled_for is not None and t.scheduled_for == scope
+            ]
         if not targets:
             return ChatReply(
                 ChatReplyKind.ANSWER,
-                f"今天没有没做完的事 —— 不用挪。{speak_day(plan.when, today)}照旧。",
+                f"{scope_words}没有排着的事 —— 不用挪。"
+                f"{speak_day(plan.when, today)}照旧。",
                 suggestions=("明天该做什么",),
             )
         moved: list[Task] = []
@@ -8901,9 +8918,11 @@ class ChatService:
         titles = "、".join(f"「{t.title}」" for t in moved[:3])
         if len(moved) > 3:
             titles += f" 等 {len(moved)} 件"
+        how = "按一天算，" if plan.shifted else ""
         return ChatReply(
             ChatReplyKind.RECORDED,
-            f"今天没做完的 {len(moved)} 件都挪到{words}了：{titles}。",
+            f"{scope_words}的 {len(moved)} 件都挪到{words}了{how and '（' + how.rstrip('，') + '）'}"
+            f"：{titles}。",
             items=tuple(self._detail_item(t) for t in moved[:8]),
             suggestions=(f"{words}该做什么", "今天该做什么"),
             facts=(("挪到", words), ("挪了几件", str(len(moved)))),

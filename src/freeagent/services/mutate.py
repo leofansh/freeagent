@@ -174,14 +174,39 @@ _DELETE_RE = re.compile("|".join(_DELETE_WORDS))
 #: 能回答它** —— 「都挪到明天」落到逐条改期，`pick_target` 挑一条，剩下的
 #: 留在原地，而回执只报了一条，看着像全挪了。
 _BULK_RESCHEDULE_RE = re.compile(
-    r"(?:都|全部|全都|统统|一律)(?:挪|改|推|顺延|放|排)"
+    r"(?:都|全部|全都|统统|一律)\s*(?:往后|向后)?\s*(?:挪|改|推|顺延|放|排)"
     r"|(?:没做完的|剩下的|今天没弄完的|今天没做完的|今天没办的)(?:也)?(?:都|全部)?"
     r"(?:挪|改|推|顺延|放到|排到)"
+    # 「明天的事往后推一推」—— 说的是**哪一天的那批**（V1.460）。此前这条
+    # 落不进来，于是「帮我把明天的事往后推一推」被当成记事/澄清。
+    r"|(?P<bday>今天|明天|后天|大后天|本周末|这周末|下周[一二三四五六日天]"
+    r"|本周[一二三四五六日天]|这周|本周|下周|周[一二三四五六日天])\s*的?\s*"
+    r"(?:事|事情|安排|活|活儿|那些事|那些安排)(?:也|都|全部)?\s*"
+    r"(?:往后|向后|整体)?\s*(?:挪|改|推|顺延|放|排)"
 )
+
+#: 一批改期说的是**哪一天**的那批（V1.460）。此前 `_move_all` 一律按
+#: 「今天还没结束的」，于是「明天的事都挪到后天」答「今天没有没做完的事 ——
+#: 不用挪」：它动了错的那一批，而且回执听上去像做完了。
+_BULK_DAY_RE = re.compile(
+    r"(?P<day>今天|明天|后天|大后天|本周末|这周末|下周[一二三四五六日天]"
+    r"|本周[一二三四五六日天]|这周|本周|下周|周[一二三四五六日天])\s*的?\s*"
+    r"(?:事|事情|安排|活|活儿|那些事|那些安排)"
+)
+
+#: 「整体推迟一天 / 往后挪两天」—— 没给绝对日子时按**天数**算（V1.460）。
+#: 认不出天数就是 `None`，上层问一句，不替他把「推一推」当成一天。
+_BULK_SHIFT_RE = re.compile(
+    r"(?:往后|向后|后移|整体)?\s*(?:推|挪|延后|顺延|推迟)\s*"
+    r"(?P<n>一|1|两|2|三|3|几)\s*(?:天|个工作日)"
+    r"|(?:往后|向后|后移)\s*(?:推|挪)\s*(?:一推|一挪|一下)?"
+)
+_CN_SHIFT = {"一": 1, "1": 1, "两": 2, "2": 2, "三": 3, "3": 3, "几": 2}
 
 #: 改期。日期由 `parse_date_expr` 抽 —— 与记事的解析**同一份**。
 _RESCHEDULE_RE = re.compile(
-    r"(改到|改在|推迟到|推到|挪到|延到|顺延到|改期到|放到|排到|推迟|延后)"
+    r"(改到|改在|推迟到|推到|挪到|延到|顺延到|改期到|放到|排到|推迟|延后"
+    r"|往后推|往后挪|向后推|后移)"
 )
 
 #: 指代：**强**的那几个说得清是「某一条事务」（这条 / 这件 / 上一条）；
@@ -240,6 +265,14 @@ class Mutation:
     bulk: bool = False
     #: 记进进展笔记的那句话（只有 ``NOTE`` 用，V1.420）。
     content: str = ""
+    #: 一批改期动的是**哪一天**的那批（V1.460；``None`` = 今天及以前）。
+    #:
+    #: 「明天的事都挪到后天」与「今天没做完的都挪到明天」是两批不同的件。
+    #: 此前只有后者，前者会挪错人 —— 而且挪的是别的日子，用户还以为挪对了。
+    from_day: date | None = None
+    #: 目标日子是**按天数推出来的**（「整体推迟一天」），不是他说的某一天（V1.460）。
+    #: 回执要写明「按一天算」—— 估了不说，与猜错一样难发现。
+    shifted: bool = False
 
     @property
     def needs_when(self) -> bool:
@@ -357,6 +390,34 @@ _PROGRESS_TIME_WORDS = (
 )
 
 
+def parse_bulk_day(text: str, today: date) -> date | None:
+    """「明天的事都挪到后天」里的那个**明天**（V1.460）。没说日子返回 ``None``。"""
+    from ..cli.parse import parse_date_expr
+
+    match = _BULK_DAY_RE.search(text or "")
+    if match is None:
+        return None
+    day = (match.group("day") or "").strip()
+    if not day:
+        return None
+    return parse_date_expr(day, today)
+
+
+def parse_bulk_shift(text: str) -> int | None:
+    """「整体推迟一天 / 往后挪两天」里的天数（V1.460）。认不出返回 ``None``。
+
+    「往后推一推」这类**没说几天**的按一天算（``_CN_SHIFT`` 之外的默认值），
+    回执里要写出来「按一天算」—— 秘书可以估，但不能估了不说。
+    """
+    match = _BULK_SHIFT_RE.search(text or "")
+    if match is None:
+        return None
+    token = (match.group("n") or "").strip()
+    if not token:
+        return 1
+    return _CN_SHIFT.get(token)
+
+
 def plan_progress(text: str) -> Mutation | None:
     """这句话是不是在**报某一条的进展**？是就返回 ``NOTE`` 计划。
 
@@ -415,18 +476,32 @@ def plan_mutation(text: str, today: date) -> Mutation | None:
 
     if _BULK_RESCHEDULE_RE.search(raw) and _RESCHEDULE_RE.search(raw):
         # 「都挪到明天」是一批（V1.418）：与「都做完了」一样**不带目标**，
-        # 动哪几条由上层按「今天还没结束的那些」决定。放在逐条改期之前 ——
-        # 「都挪到明天」逐条看就是「挪到明天」，只会挪一条。
+        # 动哪几条由上层按下面那两种说法决定 —— 给了日子就动那一天的那批，
+        # 否则按「今天还没结束的那些」。放在逐条改期之前 ——「都挪到明天」
+        # 逐条看就是「挪到明天」，只会挪一条。
         from ..cli.parse import parse_date_expr as _parse_day
 
+        from_day = parse_bulk_day(raw, today)
+        # 先把「明天的事」这半截摘掉再去抽目标日子：整句里两个日子都在，
+        # `parse_date_expr` 按词表顺序取第一个，会把目标日子认成来源日子。
+        rest = _BULK_DAY_RE.sub(" ", raw)
+        when = _parse_day(rest, today)
+        shifted = False
+        if when is None:
+            shift = parse_bulk_shift(raw)
+            if shift and from_day is not None:
+                when = from_day + timedelta(days=shift)
+                shifted = True
         return Mutation(
             RESCHEDULE,
-            when=_parse_day(raw, today),
+            when=when,
             ordinal=ordinal,
             deictic=deictic,
             keywords=_strip_words(raw, _BULK_RESCHEDULE_RE),
             source=raw,
             bulk=True,
+            from_day=from_day,
+            shifted=shifted,
         )
     if _RESCHEDULE_RE.search(raw):
         from ..cli.parse import parse_date_expr
