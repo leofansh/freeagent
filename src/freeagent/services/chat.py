@@ -478,6 +478,14 @@ _CASE_SUBJECT_RE = re.compile(
     r"到什么程度|到哪一步(?:了)?|进展(?:如何|怎么样|呢)|如何了)"
 )
 
+#: 「有什么我忘了交代的」「有没有漏掉的」（V1.461）。判据两头都要有：
+#: 一头是疑问词（什么/哪些/啥），一头是「漏了」类说法 —— 「我忘了交代张总
+#: 改期」只有后者，那是在**交代一件真事**，抢过来就等于没记。
+_FORGOT_RE = re.compile(
+    r"(?:什么|哪些|啥)[^。！？!?]{0,8}忘了(?:交代|交办|嘱咐|安排|说|提)"
+    r"|忘了(?:交代|交办|嘱咐)?(?:什么|哪些|啥)"
+)
+
 #: 主语是**时间范围**时不是「那件事怎么样了」（「这周怎么样了」是周回顾）。
 _CASE_STOP_SUBJECTS = frozenset(
     {"这周", "本周", "上周", "下周", "今天", "明天", "这个月", "本月", "最近", "这"}
@@ -2857,6 +2865,11 @@ class ChatService:
         case_ask = self._answer_case_ask(stripped)
         if case_ask is not None:
             return case_ask
+        # 「有什么我忘了交代的」（V1.461）：问的是**我欠着的那些**。此前落
+        # 澄清卡，等于把一句秘书该答的话变成让他再解释一遍。
+        forgot = self._answer_forgot(stripped)
+        if forgot is not None:
+            return forgot
         chase_list = self._answer_chase_list(stripped)
         if chase_list is not None:
             return chase_list
@@ -6907,6 +6920,63 @@ class ChatService:
             f"「{task.title}」—— {'，'.join(bits)}。" + latest,
             items=(self._detail_item(task),),
             suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
+
+    def _answer_forgot(self, text: str) -> ChatReply | None:
+        """「有什么我忘了交代的」—— 答**我这儿还欠着的那几件**（V1.461）。
+
+        秘书被问这句，能答的只有三格：还在等别人回话的、还没排日子的、今明
+        两天到期却没设提醒的。此前这句落澄清卡（「你是要记一件事，还是想看
+        点什么」）—— 把一个秘书该答的问题变成让他解释自己。
+        """
+        if _FORGOT_RE.search(text) is None:
+            return None
+        today = self._clock.today()
+        tomorrow = today + timedelta(days=1)
+        try:
+            opened = self._repo.list_open()
+        except Exception as exc:  # noqa: BLE001 —— 读不动就说读不动
+            log.warning("【忘】读不出来：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"没读出来手上还有什么：{type(exc).__name__}。",
+            )
+        waiting = [t for t in opened if t.waiting_on is not None]
+        loose = [t for t in opened if t.scheduled_for is None]
+        bare = [
+            t
+            for t in opened
+            if t.scheduled_for in (today, tomorrow) and t.reminder_time is None
+        ]
+        if not (waiting or loose or bare):
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "没有漏下的 —— 手上的都排了日子、也有人盯着。",
+                suggestions=("今天该做什么", "这周我得盯哪几件事"),
+            )
+        blocks: list[str] = []
+        if waiting:
+            who = "、".join(
+                sorted({t.waiting_on.who_or_what for t in waiting if t.waiting_on})
+            )
+            names = "、".join(f"「{t.title}」" for t in waiting[:3])
+            more = f" 等 {len(waiting)} 件" if len(waiting) > 3 else ""
+            blocks.append(f"· 还在等{who}回话：{names}{more}")
+        if loose:
+            names = "、".join(f"「{t.title}」" for t in loose[:3])
+            more = f" 等 {len(loose)} 件" if len(loose) > 3 else ""
+            blocks.append(f"· 还没排日子：{names}{more}")
+        if bare:
+            names = "、".join(f"「{t.title}」" for t in bare[:3])
+            more = f" 等 {len(bare)} 件" if len(bare) > 3 else ""
+            blocks.append(f"· 今明两天到期、没设提醒：{names}{more}")
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            "这几件是悬着的：\n" + "\n".join(blocks),
+            items=tuple(
+                self._detail_item(t) for t in (waiting + loose + bare)[:6]
+            ),
+            suggestions=("今天该做什么", "还有几件没做完"),
         )
 
     def _answer_stuck(self, text: str) -> ChatReply | None:
