@@ -286,6 +286,33 @@ def _strip_recurring_prefix(text: str) -> str:
     return current
 
 
+#: 「地点在他办公室」这种**显式**地点的说法（V1.428）。
+_PLACE_RE = re.compile(
+    r"(?:地点|地址|会议室)\s*(?:在|是|定在|设在)\s*(?P<at>[^，,。；;]{2,20})"
+)
+
+#: 地点那格最长留多少字：再长就不是地点，是一句话。
+_MAX_PLACE = 20
+
+
+def _fold_place(title: str, spoken: str) -> tuple[str, str]:
+    """把「地点在 X」并进标题（V1.428）。返回 ``(标题, 地点)``，没有就是空串。
+
+    只认**显式**那一种写法（``地点 / 会议室`` + ``在 / 是 / 定在``）：
+    其余「在哪儿」的说法（「在电话里」「在会上」）都不是地点，从句子里
+    猜会把整句读歪。地点已经在标题里就不重复加。
+    """
+    match = _PLACE_RE.search(spoken or "")
+    if match is None:
+        return title, ""
+    place = match.group("at").strip(" ，,。、")
+    if not place or len(place) > _MAX_PLACE:
+        return title, ""
+    if place in title:
+        return title, place
+    return f"{title}（{place}）", place
+
+
 def _drop_remind_words(text: str) -> str:
     """摘掉标题里那句「提醒我」（V1.391）。
 
@@ -548,6 +575,12 @@ def capture_task(
     bare_title = _drop_remind_words(resolved_title)
     if len(bare_title) >= _MIN_RECURRING_TITLE:
         resolved_title = bare_title
+    # 「地点在他办公室」这一句要跟着事情走（V1.428）：真机原话
+    # 「下周二上午十点和张总开会，地点在他办公室」—— 记下来的标题只有
+    # 「和张总开会」，地点整个丢了，那天到了楼下还得回头翻微信。
+    # 只认**显式**的「地点/会议室 + 在/是/定在」：这条形没有歧义；
+    # 从句子里猜「在哪儿」会猜错（「在电话里」「在会上」都不是地点）。
+    resolved_title, place = _fold_place(resolved_title, spoken)
 
     scheduled = parse_date_expr(text, today)
     if scheduled is None and default_day is not None:
