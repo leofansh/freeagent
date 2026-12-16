@@ -377,6 +377,11 @@ _HEARD_RE = re.compile(
 _NOT_A_PERSON = frozenset(
     {"他们", "对方", "那边", "刚才", "今天", "明天", "已经", "刚刚", "这个", "那个"}
 )
+#: 「催一下 X / 追一下 X」—— 催的是**已经在等的那件事**（V1.440）。
+_NUDGE_RE = re.compile(
+    r"(?:催|追|问)(?:一下|一催|问)?\s*([\u4e00-\u9fff]{2,4}?)(?:那边|他们|一下)?\s*"
+    r"(?:吧|呀|啊)?\s*$"
+)
 #: 剥掉日子与「前/截止」这类壳之后，一句话还剩几个实在的字（V1.439）。
 #: 用来分开「他周五前给」（复述回音，只有一个动词）与「他周五前把合同
 #: 寄过来」（一件新的事，得记）。
@@ -2714,6 +2719,12 @@ class ChatService:
         heard = self._hear_back(text)
         if heard is not None:
             return heard
+        # 「帮我催一下财务」= 催那条正在等的事（V1.440），不是新记一条
+        # 「催财务」。它排在模型之前：模型会把它记成一条没日子没提醒的
+        # 待办，而库里本来就有答案 —— 在等的是哪一条。
+        nudge = self._nudge(text)
+        if nudge is not None:
+            return nudge
         # 「下周三我在上海出差」= 那天不在，不是一条待办（V1.421）。
         # 同样排在模型之前：模型会把它记成一条叫「在上海出差」的事务，
         # 而老板的意思是「那天别给我排事」。
@@ -6863,6 +6874,58 @@ class ChatService:
                 "wait",
             )
         return None
+
+    def _nudge(self, text: str) -> ChatReply | None:
+        """「帮我催一下财务」——**催的是那条正在等的事**，不是新记一条（V1.440）。
+
+        真机：清单里已经有「报价单已发财务，等回话」（等候），说一句
+        「帮我催一下财务」，库里于是多了一条叫「催财务」的待办 —— 没有
+        日子、没有提醒，明天也不会响；而真正在等的那条还静静挂着。
+        「催」这个动作落在谁身上，库里本来就有答案。
+
+        克制的两条：①只有在**真有那条等候**时才接管（没有就交回记事那条
+        路，「下周三记得催张总签合同」是另一件事）；②不自己定时刻 ——
+        什么时候催是他的事，这里只把那条摆出来，并给两个按得下去的选择。
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        found = _NUDGE_RE.search(raw)
+        if found is None:
+            return None
+        who = found.group(1) or ""
+        waits = [t for t in self._tasks.list_open() if t.kind is TaskKind.WAIT]
+        if not waits:
+            return None
+        hit = None
+        if who:
+            hit = next(
+                (
+                    t
+                    for t in waits
+                    if who in t.title
+                    or (t.waiting_on is not None and who in t.waiting_on.who_or_what)
+                ),
+                None,
+            )
+        elif len(waits) == 1:
+            hit = waits[0]
+        if hit is None:
+            return None
+        target = who or (
+            hit.waiting_on.who_or_what if hit.waiting_on is not None else "对方"
+        )
+        return self._tag(
+            ChatReply(
+                ChatReplyKind.ANSWER,
+                f"在等的那条是「{hit.title}」—— 还没排催它的时候。"
+                f"要我现在定个点提醒你催{target}吗？",
+                items=(self._detail_item(hit),),
+                suggestions=(f"半小时后提醒我催{target}", f"今天下午三点提醒我催{target}"),
+                task_id=hit.id,
+            ),
+            "wait",
+        )
 
     def _answer_mention(self, text: str) -> ChatReply | None:
         """「张总那边有什么要跟的」「合同的事到哪一步了」（V1.372）。
