@@ -209,7 +209,9 @@ class RecurringSpec(NamedTuple):
     weekdays: tuple[int, ...]
 
 
-def parse_recurrence(text: str, today: date) -> RecurringSpec | None:
+def parse_recurrence(
+    text: str, today: date, *, require_intent: bool = True
+) -> RecurringSpec | None:
     """从原话里认出「每天 / 每周X」，外加钟点（V1.358）。
 
     「每天早上八点提醒我看日报」如果说不出这件事有重复，它就会落成**一次
@@ -224,8 +226,13 @@ def parse_recurrence(text: str, today: date) -> RecurringSpec | None:
       把这个钟点说出来，用户才有机会纠。
     * 认不出就返回 ``None``，绝不猜。「经常」「老是」不是周期；
       「我每天都在写周报」这种**陈述**也不算 —— 要有提醒意图词。
+
+    ``require_intent=False``（V1.399）只给「换周期」那条路用：他说的
+    「改成每周二早上九点」是在改**已有的**那条提醒，句子里自然没有
+    「提醒我」这几个字；把它当成「没有意图」就只能在反问之后无从落库，
+    真机里于是被下一句当成改期、把日子挪走而周期没动。
     """
-    if not any(w in text for w in _REMIND_WORDS):
+    if require_intent and not any(w in text for w in _REMIND_WORDS):
         return None
     workday = _WORKDAY_RE.search(text)
     weekly = _EVERY_WEEK_RE.search(text)
@@ -260,7 +267,14 @@ def parse_recurrence(text: str, today: date) -> RecurringSpec | None:
 
 
 _STOP_WORDS = ("不用", "不要", "别再", "别", "取消", "停掉", "停了", "停", "撤", "关掉", "去掉")
-_CHANGE_WORDS = ("改成", "改到", "改为", "换成", "变成", "以后")
+_CHANGE_WORDS = ("改成", "改到", "改为", "换成", "变成", "调成")
+#: 「改**那一条**」得先指得出那一条（V1.399 真机）。
+#:
+#: 「以后」原先在这张改动词表里，于是「以后每天下午三点提醒我喝水」被当成
+#: 「改周会的钟点」—— 回执说「「每周一早上九点提醒开周会」以后每天 15:00
+#: 提醒你」，而用户要的是一条新的。判据改成：有改动词，或者「以后」+ 指代。
+#: 只有「以后」而不指谁 = 交代一条新的，那条路归 capture。
+_POINTER_WORDS = ("这条", "那条", "这个", "那个", "刚才那", "刚才那个")
 
 
 def has_period_word(text: str) -> bool:
@@ -290,7 +304,11 @@ def is_recurring_change(text: str) -> bool:
     """
     if not has_period_word(text):
         return False
-    return any(w in text for w in _CHANGE_WORDS)
+    if any(w in text for w in _CHANGE_WORDS):
+        return True
+    # 「以后」单独出现只说明他交代的是**往后一直这样**，不代表要动库里那条；
+    # 得再有一个指代词，才够得着「改那一条」（V1.399）。
+    return "以后" in text and any(w in text for w in _POINTER_WORDS)
 
 
 def parse_time_expr(text: str, day: date) -> datetime | None:

@@ -387,6 +387,32 @@ _MENTION_RE = re.compile(r"^(.{2,10}?)(那边|的事|这个事|那件事)")
 #: 而不是「有什么」—— 后者的答案是清单，前者的答案是「有没有」。
 _FREE_MARKS = ("有空", "有安排", "有没有安排", "忙不忙", "排满", "有没有事", "闲着", "得空")
 
+#: 改期是**动手**，不是问（V1.398）。
+#:
+#: 「换成周四呢」真机实测被答成「周四这边我手上没有排定的事……要挪的话你
+#: 说一声」—— 周四明明压着两件。它含「周四」又含「呢」，于是被当成查询
+#: 日期；把改期动词先排掉，这句话才回到「改期」那条路上。
+_RESCHEDULE_WORDS = ("改成", "换成", "改到", "挪到", "推到", "改期", "往后挪", "提前到")
+
+#: 两种记忆会被当成「他定过的规矩」注入每一轮（V1.399）。
+#:
+#: 只取这两类：``约定``（「报价单一律发给财务」）与 ``偏好``（「张总的事先看」）。
+#: ``修正`` 是纠错台账、``目标`` 是成长线 —— 它们不是「怎么办事」的规矩，
+#: 每一轮都念一遍会让模型把我的人生规划当成操作指令。
+_RULE_KINDS = ("约定", "偏好")
+
+#: 「以后…」这类**交代规矩**的说法（V1.399）。
+#:
+#: 判据收得很紧，因为紧邻着三条会动库的路：记事（「记一下：明天…」）、
+#: 周期提醒（「以后每天三点提醒我」）、改期。误把前两者当规矩存下来，
+#: 症状是「说了一件事，得到一句『记下了』，第二天它没提醒你」。
+_STANDING_LEADS = ("记住", "记个规矩", "记一下这个规矩", "以后", "往后", "今后")
+#: 含这些词就是**周期提醒**，不是规矩 —— 交给 capture / recurring 那条路。
+_STANDING_NOT = ("提醒", "叫我", "通知我", "每天", "每周", "每月", "每天早上", "每天下午")
+#: 「你记住了什么」的几种问法。
+_STANDING_ASKS = ("记住了什么", "记得什么", "记住了哪些", "记了哪些", "有哪些规矩",
+                  "什么规矩", "定过什么")
+
 #: 只读优先路由的长度上限。
 #:
 #: 「你能做什么」的结构。**不是词表** —— 词表被下一种说法击穿
@@ -480,6 +506,55 @@ _ARTIFACT_STATUS_LABEL = {
     ArtifactStatus.ACCEPTED: "已采纳",
     ArtifactStatus.SUPERSEDED: "被取代",
 }
+
+def _pick_by_share(text: str, candidates: Sequence[Any]) -> Any:
+    """在**刚摆出来的那几条**里照着说挑一条（V1.399）。
+
+    与 :func:`_shares_enough` 判的不是同一件事：那个问「够不够指名道姓」
+    （用在「随便一句话里提到哪条」），这里的前提是**用户正在回答「哪一条」**
+    —— 候选就是刚才反问里那几条，所以该问的是「共享得最多的是谁」。
+
+    真机踩到的正是这个差：标题带壳（「每天八点半提醒看日报」）时
+    ``_shares_enough`` 要求「共享 ≥ 一半标题」或「连续 4 字」，而用户
+    只会说「看日报那条」（3 字）—— 于是明明只剩两条可选，还是认不出，
+    这一句就落到模型手里，被当成一句新的改期。
+
+    仍然要求**唯一最大**、且至少两个字相同；否则宁可再问一次。
+    """
+    best = 0
+    winners: list[Any] = []
+    for task in candidates:
+        run = _longest_shared_run(getattr(task, "title", "") or "", text)
+        if run > best:
+            best, winners = run, [task]
+        elif run == best and run > 0:
+            winners.append(task)
+    if best < 2 or len(winners) != 1:
+        return None
+    return winners[0]
+
+
+def _recurring_phrase(spec: Any) -> str:
+    """把 ``RecurringSpec`` 说成人话（V1.399）：「每周二早上九点」。
+
+    只在**反问**里用（「改成…是哪一条」），不参与落库 —— 落库仍走
+    ``_change_ruled`` 里那一份 ``RecurrenceRule``。说不出来时不造词。
+    """
+    from .recurrence import RecurrenceRule, local_zone_name
+    from .receipt import recurring_words
+
+    try:
+        rule = RecurrenceRule(
+            kind=spec.kind,
+            time=spec.time,
+            timezone=local_zone_name(),
+            weekdays=spec.weekdays,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("【换周期】这句话里的节奏说不出来：%s", exc, exc_info=True)
+        return "那个节奏"
+    return recurring_words(rule)
+
 
 def _strip_also(text: str, also: Sequence[str]) -> str:
     """主句里去掉「另外那几件」的原话（V1.352）。
@@ -1172,6 +1247,7 @@ class ChatService:
         capability_router: CapabilityRouter | None = None,
         lock=None,
         advisor=None,
+        memory=None,
     ) -> None:
         self._view_routing = view_routing
         self._intent_routing = intent_routing
@@ -1202,6 +1278,25 @@ class ChatService:
         #: 我欠出去的承诺有没有逾期。没注入时退回到今天视图的第一条 ——
         #: 每个既有测试因此照旧通过（不注入就没有那条更准的顺序）。
         self._advisor = advisor
+
+        #: 记忆（V1.399）：「以后报价单一律发给财务」这类他**定过的规矩**。
+        #:
+        #: 此前记忆只挂在 ``/ask`` 那条路上（``core_block``），而对话主路
+        #: （Web / 飞书 / 终端）一个字都读不到 —— 于是「记住」这件事在
+        #: 产品里等于不存在。默认 ``None`` = 不注入，既有测试照旧通过。
+        self._memory = memory
+
+        #: 上一句问了「改成…哪一条」，这一句该把**那个改**补上（V1.399）。
+        #:
+        #: 真机实测：库里有「喝水」「看日报」两条周期，用户说「改成每周二早上
+        #: 九点」，规则层两条都像，于是反问「哪一条」；他答「看日报那条」——
+        #: 那句里没有任何时间词，可模型把它当成一句新的改期，把 ``scheduled_for``
+        #: 挪到了下周二，而周期规则一个字没动。回执说「改到下周二」，库里的
+        #: 节奏仍是每天 08:30 —— 半截改，两边都不报错。
+        #:
+        #: 所以「改哪条周期」这个意图得留在**规则层**：它看得见库，也看得见
+        #: 自己刚才问的是什么。只在**紧接的下一句**有效，用过即清。
+        self._rule_spec_pending: Any = None
 
         #: 「我刚问过他这句是不是要记的事，他说了『记一件事』/『说完整些』」
         #: 的一次性许可（V1.333）。见 :meth:`_ask_for_the_thing_itself`。
@@ -1349,6 +1444,18 @@ class ChatService:
                     Check("吞了被问的那天", not _drops_the_day(asked, spoken, source_text)),
                     Check("吞了重复规则", not _drops_the_recurrence(spoken, reply.facts)),
                     Check("吞了钟点", not _drops_the_time(spoken, reply.facts)),
+                    # 同刻没有先后（V1.398 真机）：「后天两件，先把报价单发给财务」
+                    # —— 两件都在 15:00，「先」是凭空排出来的顺序。
+                    # 判据只认事实表里的「都在」那一格（= **全部**件同刻）：
+                    # 「09:00 一件 + 10:00 两件」是有先后的，那种日子说
+                    # 「头一件」完全正确 —— 拿「同刻还有」当判据会把对的打回。
+                    Check(
+                        "同刻却排了先后",
+                        not (
+                            any(label == "都在" for label, _ in (reply.facts or ()))
+                            and any(w in spoken for w in ("先", "头一件", "第一件", "优先"))
+                        ),
+                    ),
                     Check("把一句话排成了列表", not _is_a_list(spoken)),
                     Check(
                         "把做过的事说成问句",
@@ -1423,10 +1530,18 @@ class ChatService:
 
         open_tasks = list(self._tasks.list_open())
         try:
-            role_names = [r.name for r in self._roles.list_all()]
+            # 方法名是 ``list_roles``（V1.398 真机抓到：这里写着 ``list_all``，
+            # 于是每一轮都 AttributeError 被下面那条 log 接住 —— 日志里堆满
+            # 「读角色清单失败」，而模型侧从此一个角色名都看不到，两边都不报错）。
+            role_names = [r.name for r in self._roles.list_roles()]
         except Exception:  # noqa: BLE001
             log.warning("读角色清单失败，这一轮不给它角色名", exc_info=True)
             role_names = []
+        # 他定过的规矩（V1.399）。读不出来也**要留下痕迹**：规矩读不到时
+        # 模型会按自己的理解办事，而用户以为它记着 —— 这正是「静默」的形状。
+        rules: list[str] = []
+        # 最近五条（新的更相关）；限条数是为了别让十年的规矩吃掉上下文。
+        rules = [entry.content for entry in self._rules()][-5:]
         on_screen = [t for t in (self._repo.get(i) for i in context_ids) if t is not None]
         # 「最近提到过的事」与「刚看到的那一屏」是两份（V1.351）。前者跨过
         # 一屏空白仍然有效：问一句「今天该做什么」（今天没排事）之后再说
@@ -1451,6 +1566,7 @@ class ChatService:
             speaker=speaker,
             on_screen=on_screen,
             named=named,
+            rules=rules,
         )
         try:
             payload = llm.plan_turn(system, user)
@@ -1517,6 +1633,12 @@ class ChatService:
         # 安排」被回一句「我没把握」。真机第一跑就是这样：模型明明选了
         # today，只因 confidence 打了 0.3，用户看到的是问句。
         if move in VIEW_PHRASE:
+            # 改期被模型判成了「看清单」（V1.398 真机：「换成周四呢」→
+            # 答成「明天三件」）。改期是动手，可这句话里既没说是哪一条、
+            # 也没说要挪到哪天，所以不硬做 —— 问一句，并把手上还开着的
+            # 前几条摆成按钮，他点一下就能接着说。
+            if any(w in text for w in _RESCHEDULE_WORDS):
+                return self._reschedule_ask(text)
             # 「每天X点提醒我…」不是查提醒列表（V1.358）。实测：「每天提醒我
             # 喝水」被裁决成 ``view=reminders``，回答是「接下来没有到点的
             # 提醒」—— 用户交代了一件事，得到的却是一句「没有」。这句型的
@@ -1528,10 +1650,17 @@ class ChatService:
             # 自带「做」字 —— 拿它去过那道闸必然被挡回来，症状就是
             # 模型明明选了 today、用户看到的却是「我没把握」。
             # 这里已经由模型判过「这是查询」，不需要再猜一次。
+            # 用**用户原话**渲染，不用 ``VIEW_PHRASE[move]``（V1.398）。
+            # 那一句套话把限定词全丢了：真机问「明天下午有什么」，模型
+            # 判对 tomorrow，渲染却按「明天有什么安排」算 —— 上午三件被
+            # 说成「下午三件」。模型选的是**哪张表**，限定词在句子里。
             reply = (
                 self._answer_review()
                 if move == "week" and _is_review_ask(text)
-                else self._answer(VIEW_PHRASE[move], "")
+                else (
+                    self._dispatch_route(move, text)
+                    or self._answer(VIEW_PHRASE[move], "")
+                )
             )
             if not reply.inferred:
                 # 事实由 ``_answer`` 算好，说法交给模型（V1.343）。
@@ -1994,6 +2123,29 @@ class ChatService:
         # 两个闸（这里与 :meth:`plan_reply`）是同一份判据、同一个函数。
         # 删除闸在 ``plan_reply`` 里，且排在模型之前，这里不重复一遍 ——
         # 下面规则链里那道仍留着（模型没说话时也要拦住）。
+        # 交代规矩（V1.399）：**排在模型之前**。它是一次写库，而模型面对
+        # 「以后报价单一律发给财务」很可能选 record —— 那会记成一条永远不
+        # 完成的待办，而用户以为定下了规矩。读规矩（「你记住了什么」）与
+        # 删规矩排在写规矩前面：先说「忘掉第 2 条」是列举之后的动作，
+        # 判据里也有「忘/删/去掉」，不能让「记住」那条先吃掉。
+        forgotten = self._forget_note(text)
+        if forgotten is not None:
+            return forgotten
+        if any(w in text for w in _STANDING_ASKS) and any(
+            w in text for w in ("记", "规", "定")
+        ):
+            return self._answer_remembered()
+        if self._is_standing_note(text):
+            return self._remember(text)
+        # 「改成每周二早上九点」→「看日报那条」（V1.399）。上一轮是**规则层**
+        # 问的「哪一条」，这一句也只有规则层接得住：它没有时间词，模型会把它
+        # 当成一次新的改期（真机里日期被挪走、周期没动，回执还说改好了）。
+        # 所以这条待答必须排在模型**之前**；用不上就随 :meth:`recurring_move`
+        # 清掉 —— 它只活一轮。
+        if self._rule_spec_pending is not None:
+            settled = self.recurring_move(text.strip(), context_ids=context_ids)
+            if settled is not None:
+                return settled
         planned = self.plan_reply(
             text,
             context_ids=context_ids,
@@ -2653,10 +2805,20 @@ class ChatService:
             # ``_TODAY_WORDS`` 抢走，问明天答今天。
             return self._tag(
                 self._answer_on_day(
-                    self._clock.today() + timedelta(days=1)
+                    self._clock.today() + timedelta(days=1),
+                    self._part_of(text),
                 ),
                 "tomorrow",
             )
+        # 「后天呢」「周四呢」「12 月 18 号有什么」—— 句子里点了具体日子，
+        # 就该答那一天（V1.398）。此前「后天呢」落到 all 视图：把别的五件
+        # 一起念了出来，**问一天答一库**，而屏幕上看不出答错了。
+        if not any(w in text for w in _RESCHEDULE_WORDS) and any(
+            a in text for a in _TOMORROW_ASKS
+        ):
+            named = self._answer_named_day(text)
+            if named is not None:
+                return self._tag(named, "day")
         if any(w in text for w in _TODAY_WORDS):
             return self._tag(self._answer_today(), "today")
         if any(w in text for w in _ALL_WORDS):
@@ -2704,11 +2866,22 @@ class ChatService:
 
     def _dispatch_route(self, name: str, text: str) -> ChatReply | None:
         """按名字渲染一个视图。**满足不了就返回 ``None``**，不硬来。"""
+        # 句子里点了具体某一天（后天 / 周四 / 12 月 18 号）就答那一天，
+        # 哪怕模型把它判成了 all / tomorrow（V1.398）。真机「后天呢」被
+        # 判成 all，于是把另外五件也念了一遍 —— 模型选对了「要看清单」，
+        # 错的是「哪一天」，而那一天在句子里写得明明白白。
+        if name in ("today", "tomorrow", "all"):
+            named = self._answer_named_day(text)
+            if named is not None:
+                return self._tag(named, "day")
         if name == "today":
             return self._tag(self._answer_today(), "today")
         if name == "tomorrow":
             return self._tag(
-                self._answer_on_day(self._clock.today() + timedelta(days=1)),
+                self._answer_on_day(
+                    self._clock.today() + timedelta(days=1),
+                    self._part_of(text),
+                ),
                 "tomorrow",
             )
         if name == "week":
@@ -3123,18 +3296,271 @@ class ChatService:
             ),
         )
 
-    def _answer_on_day(self, day: date) -> ChatReply:
+    @staticmethod
+    def _part_of(text: str) -> str:
+        """这句话指的是哪一段（上午/下午/晚上），没说就空串。
+
+        **一处判据**（V1.398）：`_answer_free` 与 `_answer_on_day` 两处都要用，
+        各写一份就会出现「问下午答全天」——那个 bug 不抛异常，只是答错。
+        """
+        if "上午" in text or "早上" in text:
+            return "上午"
+        if "下午" in text:
+            return "下午"
+        if "晚上" in text:
+            return "晚上"
+        return ""
+
+    @staticmethod
+    def _in_part(hour: int, part: str) -> bool:
+        if part == "上午":
+            return hour < 12
+        if part == "下午":
+            return 12 <= hour < 18
+        if part == "晚上":
+            return hour >= 18
+        return True
+
+    def _is_standing_note(self, text: str) -> bool:
+        """这句是不是在**交代规矩**（V1.399）。
+
+        三条闸，收得紧：①必须是陈述（问句不是交代）；②不能带周期提醒词
+        （「以后每天三点提醒我」是提醒，不是规矩）；③必须以引导词开头。
+        第三闸刻意不用「包含」——「记一下：明天十点跟张总对预算」里也有
+        「记一下」，那是记事，包含匹配会把它存成一条规矩（静默改错人）。
+        """
+        stripped = text.strip()
+        if not stripped:
+            return False
+        if stripped.endswith("？") or stripped.endswith("?") or stripped.endswith("呢"):
+            return False
+        if any(w in stripped for w in _STANDING_NOT):
+            return False
+        return any(stripped.startswith(w) for w in _STANDING_LEADS)
+
+    def _rule_kind(self, content: str) -> str:
+        """这条规矩算「约定」还是「偏好」。
+
+        判据只有一组词，**不猜**：分不清就按约定（约定进的是「怎么办事」，
+        比偏好更接近交代规矩的本意）。
+        """
+        if any(w in content for w in ("优先", "先看", "先做", "最要紧", "最重要")):
+            return "偏好"
+        if any(w in content for w in ("别", "不要", "不许", "少发", "少写")):
+            return "偏好"
+        return "约定"
+
+    def _remember(self, text: str) -> ChatReply:
+        """记住一条规矩（V1.399）。
+
+        存的是**原话**（去掉引导词之后），不重写成「机器句子」：规矩是他
+        说的，改一遍就可能是另一件事，而这条会进每一轮的提示 —— 改错的
+        代价不是一次回答，是往后每一句都歪。
+        """
+        if self._memory is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这条我记不下来：这一路的记忆没接上。",
+                suggestions=("今天该做什么",),
+            )
+        content = text.strip()
+        for lead in _STANDING_LEADS:
+            if content.startswith(lead):
+                content = content[len(lead):]
+                break
+        content = content.strip("，。：、,.: 　")
+        if not content:
+            return self._clarify(text)
+        try:
+            existing = [
+                entry for entry in self._memory.list_all()
+                if entry.kind in _RULE_KINDS and entry.content.strip() == content
+            ]
+            if existing:
+                return ChatReply(
+                    ChatReplyKind.ANSWER,
+                    f"这条早就记着了：{content}。",
+                    suggestions=("你记住了什么",),
+                )
+            entry = self._memory.add(content, kind=self._rule_kind(content),
+                                     source_ref="chat")
+        except Exception as exc:  # noqa: BLE001 —— 记不上就说记不上
+            log.warning("【记规矩】写不进去：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"这条没记上（{type(exc).__name__}），再试一次或者换个说法。",
+                suggestions=("今天该做什么",),
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"记下了：{entry.content}。往后记事和安排我照这个来。",
+            suggestions=("你记住了什么",),
+        )
+
+    def _rules(self) -> list:
+        """他定过的规矩，**老的在前**（V1.399）。
+
+        顺序不是装饰：列举与删除共用这份列表，而序号要靠它。``list_all``
+        给的是最新在前 —— 直接拿来编号，新记一条就会把「第 2 条」挤到后面，
+        用户照着刚才的序号说「忘掉第 2 条」，删掉的是别人那条，且不报错。
+
+        次序**只来自**库里的那份排序（插入序，老的在前）：不再按
+        ``(created_at, id)`` 重排 —— 同一秒里说了两条（真机连说两句、
+        测试里时钟冻住）created_at 完全相同，id 是 uuid，谁先谁后随机，
+        序号就跟着飘（V1.399 被 ``test_forgetting_uses_the_same_numbering``
+        抓到：列第 1 条是报价单，删掉的却是张总那条）。
+        """
+        if self._memory is None:
+            return []
+        try:
+            entries = [
+                entry for entry in self._memory.list_oldest_first()
+                if entry.kind in _RULE_KINDS
+            ]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【记规矩】读不出来：%s", exc, exc_info=True)
+            return []
+        return entries
+
+    def _answer_remembered(self) -> ChatReply:
+        """「你记住了什么」（V1.399）。**一份计算**：列与删都走 :meth:`_rules`。"""
+        entries = self._rules()
+        if not entries:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "还没定过规矩。说一句「以后…」我就记下来，比如「以后报价单一律发给财务」。",
+                suggestions=("今天该做什么",),
+            )
+        lines = [
+            f"{index}. {entry.content}" for index, entry in enumerate(entries, start=1)
+        ]
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"你定过的规矩（{len(entries)} 条）：\n" + "\n".join(lines),
+            suggestions=("今天该做什么",),
+        )
+
+    def _forget_note(self, text: str) -> ChatReply | None:
+        """「忘掉第 2 条」（V1.399）。
+
+        序号必须是**同一份计算**：与 :meth:`_answer_remembered` 共用
+        :meth:`_rules`。两处各算一次，症状是照着序号说过去、删掉的是别人那条，
+        而且不报错（V1.243 的老坑，同一类）。
+        """
+        m = re.search(r"第\s*(\d+)\s*条", text)
+        if m is None:
+            return None
+        # 「忘掉第 2 条**事务**」说的是事务，不是规矩。两种序号都在用，
+        # 短语里带这些词就交回下游（那里有自己的两段确认）。
+        if any(w in text for w in ("事务", "事项", "任务", "脉络", "角色")):
+            return None
+        if not any(w in text for w in ("忘", "删掉", "去掉", "不要了", "撤销")):
+            return None
+        entries = self._rules()
+        index = int(m.group(1))
+        if not entries or index < 1 or index > len(entries):
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "没有这一条。说「你记住了什么」我把现在的规矩列出来。",
+                suggestions=("你记住了什么",),
+            )
+        target = entries[index - 1]
+        if self._memory is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这条删不掉：这一路的记忆没接上。",
+                suggestions=("今天该做什么",),
+            )
+        try:
+            self._memory.delete(target.id, via="chat")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【记规矩】删不掉：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"这条没删掉（{type(exc).__name__}），再试一次。",
+                suggestions=("你记住了什么",),
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"忘掉了：{target.content}。往后不再照这条来。",
+            suggestions=("你记住了什么",),
+        )
+
+    def _reschedule_ask(self, text: str) -> ChatReply:
+        """「换成周四呢」—— 问清要挪哪一条（V1.398）。
+
+        不猜：改错一条比多问一句贵得多（§〇.9.3 代价不对称）。句子里若
+        说了哪一天，就把它说出来，省得他再打一遍日子。
+        """
+        from ..cli.parse import parse_date_expr
+
+        when = parse_date_expr(text, self._clock.today())
+        target = f"到{self._day_words(when)}" if when is not None else ""
+        open_tasks = list(self._tasks.list_open())[:3]
+        picks = tuple(
+            f"把「{t.title}」改{target}" if target else f"把「{t.title}」改期"
+            for t in open_tasks
+        )
+        body = f"要改哪一条？说清哪一件、挪{target or '到哪天'}，我就给你改。"
+        if open_tasks:
+            body += "手上还开着的：" + "、".join(f"「{t.title}」" for t in open_tasks)
+        return ChatReply(
+            ChatReplyKind.CLARIFY,
+            body,
+            items=tuple(self._detail_item(t) for t in open_tasks),
+            suggestions=picks or ("今天该做什么",),
+        )
+
+    def _answer_named_day(self, text: str) -> ChatReply | None:
+        """句子里点了**具体某一天**（后天 / 周四 / 12 月 18 号）就答那一天。
+
+        V1.398 真机：「后天呢」被 all 视图接走，把另外五件也念了一遍 ——
+        问一天答一库，而屏幕上完全看不出答错了（清单里确实有那两件）。
+        解析不出日子就返回 ``None``，交回原来的路由（不猜）。
+
+        今天留给 ``_answer_today``：那里含着逾期顺延与提示信号，是「先动
+        哪个」的答案，隔一天要的只是清点。
+        """
+        from ..cli.parse import parse_date_expr
+
+        # 改期是**动手**（V1.398）：真机「换成周四呢」被这里当查询，答成
+        # 「明天三件」—— 周四压着两件，而它说的是明天。判据放在本函数里，
+        # 两个调用点（规则链 + dispatch）就都受保护，不会一处挡一处漏。
+        if any(w in text for w in _RESCHEDULE_WORDS):
+            return None
+        today = self._clock.today()
+        day = parse_date_expr(text, today)
+        if day is None or day == today:
+            return None
+        return self._answer_on_day(day, self._part_of(text))
+
+    def _answer_on_day(self, day: date, part: str = "") -> ChatReply:
         """按**某一天**列清单（V1.393）。
 
         只做一件事：把排在那一天的还没结束的事务摆出来。**不排序、不算分**
         —— 排序只属于「今天」（那里的顺序含着逾期顺延与提示信号，用户要的
         是「先动哪个」）。隔一天问「有什么」，要的是清点，不是建议。
+
+        ``part`` 非空时只答那一段（V1.398）：真机问「那下午呢」，此前把
+        上午的三件全套到下午头上，还重复了 10:00 的撞车句 —— 每个字都对，
+        合起来是假的。
         """
         items = [
             task
             for task in self._tasks.list_open()
             if getattr(task, "scheduled_for", None) == day
         ]
+        if part:
+            # 只说了日子的那种排期分不到某一段里，单独说一句，不硬塞。
+            loose_when = [t for t in items if (t.due_time or t.reminder_time) is None]
+            items = [
+                t
+                for t in items
+                if (t.due_time or t.reminder_time) is not None
+                and self._in_part((t.due_time or t.reminder_time).hour, part)
+            ]
+        else:
+            loose_when = []
         items.sort(
             key=lambda task: (
                 (task.due_time or task.reminder_time) is None,
@@ -3142,8 +3568,18 @@ class ChatService:
                 task.title or "",
             )
         )
-        want = self._day_words(day)
+        want = self._day_words(day) + part
         if not items:
+            if loose_when:
+                tail = "那天另有只排了日子、没给钟点的：" + "、".join(
+                    f"「{t.title}」" for t in loose_when
+                )
+                return ChatReply(
+                    ChatReplyKind.ANSWER,
+                    f"{want}没有排进来的事。{tail}",
+                    items=tuple(self._detail_item(t) for t in loose_when),
+                    generated_at=day.isoformat(),
+                )
             return ChatReply(
                 ChatReplyKind.ANSWER,
                 f"{want}没有排进来的事务。",
@@ -3154,8 +3590,25 @@ class ChatService:
             for task in items
             if (task.due_time or task.reminder_time) is not None
         ]
+        # 全部压在同一刻：只说一次「都在 15:00」，**不排先后**（V1.398 真机）。
+        # 「15:00 A、15:00 B」读起来像两件事各占一个下午；而它们其实撞在
+        # 同一个点。判据来自数据本身（钟点只有一个），不是从措辞里猜。
+        slots = {
+            (task.due_time or task.reminder_time)
+            for task in items
+            if (task.due_time or task.reminder_time) is not None
+        }
+        same_slot = len(slots) == 1 and all(
+            (task.due_time or task.reminder_time) is not None for task in items
+        )
         if len(items) == 1:
             head = f"{want}就一件：{clocked[0] if clocked else items[0].title}。"
+        elif same_slot:
+            head = (
+                f"{want}有 {len(items)} 件，都在 {next(iter(slots)):%H:%M}："
+                + "、".join(task.title for task in items)
+                + "。"
+            )
         else:
             # 一句话说完，**不排成 1. 2.**（V1.393 真机返修）：数字列表是目录，
             # 而条目本来就在气泡下面摆着 —— 再说一遍就是两份清单（V1.350
@@ -3166,21 +3619,65 @@ class ChatService:
                 f"{(t.due_time or t.reminder_time):%H:%M} {t.title}" for t in ordered
             ] + [t.title for t in loose]
             head = f"{want}有 {len(items)} 件：" + "、".join(parts) + "。"
-        clash = self._clash_line(items)
+        if part:
+            # 问「明天下午」而下午只有一件：光列那件等于让他自己算剩下的时间。
+            # **不说「几点到几点都空」** —— 库里没有时长，那会变成编。
+            head += f"{part}就这 {len(items)} 件，其余时间没排。"
+        # 全部压在同一刻时撞车句不必再补（V1.398 真机）：正文已经说了
+        # 「都在 15:00」，再说一遍「那个点你已经有 A 和 B」只是念两次。
+        # 事实表里的「第一件」也换成「都在」—— 同刻没有先后。
+        clash = "" if same_slot else self._clash_line(items)
         if clash:
             head += clash
+        lead = (
+            (
+                "都在",
+                f"{next(iter(slots)):%H:%M} "
+                + "、".join(task.title for task in items),
+            )
+            if same_slot
+            else ("这一件" if len(items) == 1 else "第一件", items[0].title)
+        )
         return ChatReply(
             ChatReplyKind.ANSWER,
             head,
             items=tuple(self._detail_item(task) for task in items),
             generated_at=day.isoformat(),
-            facts=(
-                ("哪天", want),
-                ("几件事", f"{len(items)} 件"),
-                ("这一件" if len(items) == 1 else "第一件", items[0].title),
-            )
-            + self._clash_facts(items),
+            facts=(("哪天", want), ("几件事", f"{len(items)} 件"), lead)
+            + (() if same_slot else self._clash_facts(items)),
         )
+
+    def _stale_line(self, tasks: Sequence[Any]) -> str:
+        """今天这屏里，哪件已经挂了好几天（V1.400）。
+
+        秘书会提一句「这件从上周三就压着了」，列表机不会 —— 老板最能感知
+        的不是排序分数，是**它记得这件事放多久了**。只提一件、只提 ≥3 天的：
+        两天以内还在正常节奏里，天天念就是催命。
+
+        「挂了几天」用的是这条事务**被记下来**的那天，不是它排的日子 ——
+        排期只说明打算哪天做，不说明这件事已经等了多久。
+        """
+        from .receipt import speak_day
+
+        today = self._clock.today()
+        worst: Any = None
+        days = 0
+        for scored in tasks:
+            task = getattr(scored, "task", scored)
+            created = getattr(task, "created_at", None)
+            if created is None:
+                log.warning(
+                    "【今天】这条没有 created_at，挂多久算不出来（task=%s）",
+                    getattr(task, "id", "?"),
+                )
+                continue
+            span = (today - created.date()).days
+            if span > days:
+                worst, days = task, span
+        if worst is None or days < 3:
+            return ""
+        when = speak_day(worst.created_at.date(), today)
+        return f"最久的那件「{worst.title}」从{when}就挂着了，{days} 天没动。"
 
     def _answer_today(self) -> ChatReply:
         view = self._today.view()        # 顺延仍在这里触发
@@ -3248,6 +3745,10 @@ class ChatService:
                 ("第一件为什么在前", items[0].reasons[0] if items[0].reasons else ""),
                 ("其余", "、".join(it.title for it in items[1:]) or "没有"),
             )
+        stale = self._stale_line(view.items)
+        if stale:
+            head = head + "\n" + stale
+            facts = tuple(facts) + (("挂最久的", stale),)
         return ChatReply(
             ChatReplyKind.ANSWER,
             head + "\n（顺序只是启发式提示，不是评分）",
@@ -3375,6 +3876,10 @@ class ChatService:
         )
 
         stripped = text.strip()
+        # 上一句问过「改成…哪一条」的意图只活这一轮：本句要么认出那条线，
+        # 要么本句不是在回答它 —— 留着会让十句之后一句名词短语突然改周期。
+        pending = self._rule_spec_pending
+        self._rule_spec_pending = None
         if not stripped:
             return None
         stopping = is_recurring_stop(stripped)
@@ -3390,7 +3895,20 @@ class ChatService:
             not (stopping or changing or timing) and is_recurring_skip(stripped)
         )
         if not (stopping or changing or timing or skipping):
-            return None
+            if pending is None:
+                return None
+            # 他回的是「看日报那条」—— 上一句问的是「改成…哪一条」。**这句
+            # 没有时间词**，交给模型就会被当成一句新的改期（真机里就是这么
+            # 把日期挪走、周期没动的）。定不到就不猜。
+            ruled = [t for t in self._tasks.list_open() if self._rule_words(t)]
+            target = self._locate_named(stripped, context_ids, ruled)
+            if target is None:
+                # 候选就在刚才那句反问里，所以按「共享得最多」挑，而不是按
+                # 「够不够指名道姓」（真机标题带壳，后者永远够不着）。
+                target = _pick_by_share(stripped, ruled)
+            if target is None:
+                return None
+            return self._change_ruled(target, pending, self._rule_words(target) or "")
         if skipping:
             # 跳过的对象是「下一次」，所以候选集是**有提醒时间**的，不只是
             # 带规则的：一次性提醒也该能被跳过。
@@ -3405,11 +3923,28 @@ class ChatService:
             ruled = self._narrow_by_period(stripped, ruled)
         target = self._locate_named(stripped, context_ids, ruled)
         if target is None:
+            if changing:
+                # 「改成每周二早上九点」——**两条都像**时要问，但问的是「改成
+                # 什么」已经说了，只差「哪一条」。把那个 spec 留在规则层：
+                # 模型看不见库，也就接不住紧接着的「看日报那条」（V1.399 真机
+                # 里它把日期挪走了、周期没动）。
+                spec = parse_recurrence(
+                    stripped, self._clock.today(), require_intent=False
+                )
+                if spec is not None and ruled:
+                    self._rule_spec_pending = spec
+                    return ChatReply(
+                        ChatReplyKind.CLARIFY,
+                        f"改成{_recurring_phrase(spec)}，是哪一条？",
+                        suggestions=tuple(t.title or "" for t in ruled if t.title),
+                    )
             return None
         old = self._rule_words(target) or ""
         if stopping:
             return self._stop_ruled(target, old)
-        spec = parse_recurrence(stripped, self._clock.today())
+        spec = parse_recurrence(
+                    stripped, self._clock.today(), require_intent=False
+                )
         if spec is None:
             if timing:
                 return self._retime_ruled(target, old, stripped)
@@ -3603,6 +4138,7 @@ class ChatService:
         lock = self._lock if self._lock is not None else _NULL_LOCK
         with lock:
             after = self._tasks.set_reminder_rule(task.id, rule)
+            after = self._align_next_day(after)
         line = f"「{after.title}」以后{recurring_words(rule)} 提醒你"
         if old:
             line += f"（原来{old}）"
@@ -3614,6 +4150,29 @@ class ChatService:
             items=(self._detail_item(after),),
             task_id=after.id,
         )
+
+    def _align_next_day(self, task: Task) -> Task:
+        """换了节奏，``scheduled_for`` 也得跟着挪到下一次（V1.399）。
+
+        真机实测：「每天八点半提醒看日报」改成「每周二 09:00」之后，
+        ``reminder_time`` 已经落到下周二，而 ``scheduled_for`` 还停在明天 ——
+        于是问「明天有什么」仍把它算进去，答「明天两件」而明天只有一件。
+        **一件事在屏上算哪天，看的是 ``scheduled_for``**，两者不同步就是
+        同一件东西两个说法，且两边都不报错。
+        """
+        when = task.reminder_time
+        if when is None or task.scheduled_for == when.date():
+            return task
+        try:
+            return self._tasks.schedule(task.id, when.date())
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "【换周期】下一次的日子没同步过去（task=%s）：%s",
+                task.id,
+                exc,
+                exc_info=True,
+            )
+            return task
 
     def _retime_ruled(self, task: Task, old: str, text: str) -> ChatReply | None:
         """只把钟点换掉，周期原样留着（V1.360）。
@@ -3648,6 +4207,7 @@ class ChatService:
         lock = self._lock if self._lock is not None else _NULL_LOCK
         with lock:
             after = self._tasks.set_reminder_rule(task.id, new_rule)
+            after = self._align_next_day(after)
         line = f"「{after.title}」的提醒从 {old} 改成 {recurring_words(new_rule)}"
         if after.reminder_time is not None:
             line += self._next_phrase(after.reminder_time)
@@ -4536,13 +5096,7 @@ class ChatService:
         day = parse_date_expr(text, today)
         if day is None:
             return None
-        part = ""
-        if "上午" in text or "早上" in text:
-            part = "上午"
-        elif "下午" in text:
-            part = "下午"
-        elif "晚上" in text:
-            part = "晚上"
+        part = self._part_of(text)
 
         on_that_day = [t for t in self._repo.list_open() if t.scheduled_for == day]
         timed: list[tuple[int, Task]] = []
@@ -4554,16 +5108,11 @@ class ChatService:
             else:
                 timed.append((when.hour, task))
 
-        def in_part(hour: int) -> bool:
-            if part == "上午":
-                return hour < 12
-            if part == "下午":
-                return 12 <= hour < 18
-            if part == "晚上":
-                return hour >= 18
-            return True
-
-        hits = [t for h, t in sorted(timed, key=lambda p: p[0]) if in_part(h)]
+        hits = [
+            t
+            for h, t in sorted(timed, key=lambda p: p[0])
+            if self._in_part(h, part)
+        ]
         when_words = speak_day(day, today) + (part or "")
         lines = [
             f"· {(t.reminder_time or t.due_time):%H:%M}　{t.title}" for t in hits
@@ -4585,6 +5134,11 @@ class ChatService:
         if hits and not part:
             last_hour = max(hour for hour, _ in timed)
             body += f"\n{last_hour:02d}:00 以后没有排进来的事。"
+        # 问「明天下午有空吗」而下午只有一件时，光列那件等于让他自己算
+        # 「剩下的时间呢」。给一句真话：这一段里只有这几件（V1.398）。
+        # **不说「几点到几点都空」** —— 库里没有时长，那会变成编。
+        if hits and part:
+            body += f"\n{part}就这 {len(hits)} 件，其余时间没排。"
         clash = self._clash_line(hits)
         if clash:
             body += "\n" + clash

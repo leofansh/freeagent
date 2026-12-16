@@ -728,6 +728,25 @@ class MemoryService:
             ).fetchall()
         return [self._row_to_entry(r) for r in rows]
 
+    def list_oldest_first(self, *, limit: int = 100) -> list[MemoryEntry]:
+        """按**插入序**（老的在前）列出（V1.399）。
+
+        ``list_all`` 的「同刻兜底用 id」是给展示用的 —— 谁先谁后不影响
+        「有哪些记忆」。但「第 N 条」是一种**指代**：同一秒里记下两条
+        （真机连说两句、测试里时钟冻住），``id DESC`` 会让第 1 条和第 2 条
+        每次查询都可能换位，于是用户照着刚看到的序号删，删掉的是别人
+        那条，且不报错。
+
+        rowid 就是插入序，稳定；memory 本来就是 rowid 表。**不是**另立
+        一段排序逻辑 —— 只是把「指代」需要的那一种次序说出来。
+        """
+        rows = self._conn.execute(
+            "SELECT id, scope, kind, content, source_ref, created_at, updated_at"
+            " FROM memory ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [self._row_to_entry(r) for r in rows]
+
     def conventions(
         self, role_ids: tuple[str, ...] = (), *, limit: int = 3,
         consumer: str = "",

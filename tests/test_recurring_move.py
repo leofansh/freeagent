@@ -329,8 +329,139 @@ class TestTheWords:
 
     def test_change_sentences(self) -> None:
         assert is_recurring_change("改成每周一早上九点")
-        assert is_recurring_change("以后每天八点半提醒我")
+        assert is_recurring_change("以后这条每天八点半提醒我")
         assert not is_recurring_change("每天早上八点提醒我看日报")  # 这是新建
+
+    def test_a_fresh_rhythm_is_not_a_change(self) -> None:
+        """「以后每天下午三点提醒我喝水」是交代一条新的，不是改那条周会（V1.399）。
+
+        真机实测：库里有「每周一早上九点提醒开周会」，这句话被 ``recurring_move``
+        认成「换规则」，于是把**周会**改成每天 15:00，喝水一个字都没落地 ——
+        而回执说得头头是道。根因是 ``_CHANGE_WORDS`` 里有「以后」：新建与改旧
+        共用同一个引导词，词面上分不开。
+        """
+        assert not is_recurring_change("以后每天下午三点提醒我喝水")
+        assert not is_recurring_change("以后每周一早上九点提醒我开周会")
+
+class TestTheChangeThatWaitsForItsSubject:
+    """「改成每周二早上九点」+「看日报那条」= 一件，不是两件（V1.399）。
+
+    真机实测：库里有两条周期（喝水、看日报），第一句按设计反问「哪一条」，
+    第二句「看日报那条」里**没有时间词**，于是模型把它当成一句新的改期，
+    把 ``scheduled_for`` 挪到了下周二，而周期规则一个字没动 —— 回执说
+    「改到下周二」，库里仍是每天 08:30。半截改，两边都不报错。
+
+    「改哪条周期」这个意图只能留在**看得见库**的那一层。它只活一轮：
+    紧接着的下一句没有认出那条线，就作废。
+    """
+
+    def test_the_question_keeps_the_new_rhythm(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "w.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            _daily(app, "提醒喝水", "15:00")
+            _daily(app, "提醒看日报", "08:30")
+            reply = app.chat.respond("改成每周二早上九点")
+            assert "是哪一条" in reply.text, reply.text
+            assert "每周二" in reply.text, "反问里要把刚才那个节奏说出来"
+            # 一条都不许动。
+            for task in app.tasks.list_open():
+                assert task.reminder_rule and "daily" in task.reminder_rule
+        finally:
+            app.close()
+
+    def test_the_next_sentence_lands_the_change(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "x.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            _daily(app, "提醒喝水", "15:00")
+            _daily(app, "提醒看日报", "08:30")
+            app.chat.respond("改成每周二早上九点")
+            reply = app.chat.respond("看日报那条")
+
+            daily = [t for t in app.tasks.list_open() if t.title == "提醒看日报"][0]
+            rule = parse_rule(daily.reminder_rule or "")
+            assert rule is not None and rule.kind == "weekly", daily.reminder_rule
+            assert rule.weekdays == (2,), rule.weekdays
+            assert rule.time.startswith("09:00"), rule.time
+            assert daily.scheduled_for == date(2026, 12, 22), (
+                "屏上算哪天看的是 scheduled_for：不同步，问「明天有什么」"
+                "仍会把它算进去"
+            )
+            assert "每周二" in reply.text, reply.text
+            water = [t for t in app.tasks.list_open() if t.title == "提醒喝水"][0]
+            assert water.reminder_rule and "daily" in water.reminder_rule
+        finally:
+            app.close()
+
+    def test_a_shelled_title_still_lands(self, tmp_path: Path) -> None:
+        """真机的标题带壳：「每天八点半提醒看日报」，而人只说「看日报那条」。
+
+        ``_shares_enough`` 对带壳标题要求「共享 ≥ 一半」或「连续 4 字」，
+        3 个字的「看日报」两条都不满足 —— 于是明明只剩两条可选还是认不出，
+        这一句落回模型，被当成一次新的改期（日期挪走、周期没动）。
+        候选是**我们自己刚摆出来的**，所以该按「共享得最多」挑。
+        """
+        app = _build(tmp_path / "s.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            _daily(app, "每天下午三点提醒喝水", "15:00")
+            _daily(app, "每天八点半提醒看日报", "08:30")
+            app.chat.respond("改成每周二早上九点")
+            app.chat.respond("看日报那条")
+
+            daily = [t for t in app.tasks.list_open() if "看日报" in t.title][0]
+            rule = parse_rule(daily.reminder_rule or "")
+            assert rule is not None and rule.kind == "weekly", daily.reminder_rule
+            water = [t for t in app.tasks.list_open() if "喝水" in t.title][0]
+            assert water.reminder_rule and "daily" in water.reminder_rule
+        finally:
+            app.close()
+
+    def test_the_intent_does_not_survive_a_stranger(self, tmp_path: Path) -> None:
+        """隔了一句不相干的话，再说「看日报那条」不该突然改周期。"""
+        app = _build(tmp_path / "y.db", datetime(2026, 12, 16, 9, 0))
+        try:
+            _daily(app, "提醒喝水", "15:00")
+            _daily(app, "提醒看日报", "08:30")
+            app.chat.respond("改成每周二早上九点")
+            app.chat.respond("今天有什么安排")
+            app.chat.respond("看日报那条")
+
+            daily = [t for t in app.tasks.list_open() if t.title == "提醒看日报"][0]
+            assert "daily" in (daily.reminder_rule or ""), "旧的意图不许隔轮生效"
+        finally:
+            app.close()
+
+
+def test_the_model_does_not_get_to_take_it(tmp_path: Path) -> None:
+    """有模型时，这一句也**不许**先交给它（真机就是这么错的）。
+
+    上一句是规则层问的，这一句也只有规则层接得住。测试用一个「什么都
+    想改成 reschedule」的替身：若这道闸排在模型之后，日期会被挪走、
+    周期不动 —— 正是真机那个半截改。
+    """
+
+    class ReschedulesEverything:
+        def plan_turn(self, *args, **kwargs):
+            return {"move": "reschedule", "day": "tuesday", "reply": "改到下周二"}
+
+        def classify(self, *args, **kwargs):  # pragma: no cover - 不该被叫到
+            raise AssertionError("这一句不该走到分类")
+
+    app = _build(tmp_path / "z.db", datetime(2026, 12, 16, 9, 0))
+    try:
+        _daily(app, "提醒喝水", "15:00")
+        _daily(app, "提醒看日报", "08:30")
+        app.chat.respond("改成每周二早上九点")
+        app.chat._llm = ReschedulesEverything()
+        app.chat.respond("看日报那条")
+
+        daily = [t for t in app.tasks.list_open() if t.title == "提醒看日报"][0]
+        rule = parse_rule(daily.reminder_rule or "")
+        assert rule is not None and rule.kind == "weekly", (
+            "模型抢走了这一句：规则没动、日期被挪 —— 真机那个半截改"
+        )
+    finally:
+        app.close()
+
 
 class TestTheOnlyCandidateIsNotAlwaysTheOne:
     """唯一候选 ≠ 就是它（V1.391）。

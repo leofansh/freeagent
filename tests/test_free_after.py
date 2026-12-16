@@ -73,3 +73,15 @@ class TestWhatIsLeftAfterTheLastThing:
 
         assert "项目评审会" in text
         assert "以后没有排进来的事" not in text, "上午的空档不能拿 15:00 当终点"
+
+    def test_a_half_day_says_the_rest_is_open(self, tmp_path: Path) -> None:
+        """下午只有一件时，要说「其余时间没排」——光列那件等于让他自己算。"""
+        app = _build(tmp_path / "d.db")
+        tomorrow = date(2026, 12, 16)
+        _task(app, "看合同", tomorrow, datetime(2026, 12, 16, 15, 0))
+
+        text = app.chat.respond("明天下午有空吗").text
+
+        assert "看合同" in text
+        assert "下午就这 1 件，其余时间没排" in text
+        assert "到" not in text.replace("排进来的", ""), "没有时长就别给区间"

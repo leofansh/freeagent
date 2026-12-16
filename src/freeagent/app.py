@@ -530,6 +530,9 @@ def build_app(
         task_service, task_repo, role_service, restore_service,
         today_service, the_clock, the_llm,
         lock=the_lock,
+        # 记忆进对话（V1.399）：「以后报价单一律发给财务」这类规矩要能被
+        # 每一轮看见，否则「记住」在产品里等于不存在（此前只有 /ask 读它）。
+        memory=memory_service,
         # ``the_config`` **可能真是 None**：上面只在「config 没给**且**
         # llm/energy_windows 至少缺一个」时才从盘上读。所以调用方同时
         # 传 llm= 和 energy_windows= 时它会留成 None。
