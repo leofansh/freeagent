@@ -452,6 +452,13 @@ _ALL_WORDS = (
 #: 但没回答问题。
 _MENTION_RE = re.compile(r"^(.{2,10}?)(那边|的事|这个事|那件事)")
 
+#: 「这件事什么时候到期」「几号截止」（V1.454）。同 V1.451 一类：问的是
+#: 库里那一格的日期，模型看不见，只能反问「你要记什么」。
+_DUE_WHEN_RE = re.compile(
+    r"(?:什么时候|几号|哪天|什么时候要)(?:到期|截止|交|办完)"
+    r"|(?:到期|截止)(?:是)?(?:什么时候|几号|哪天)"
+)
+
 #: 「有哪些事拖太久了」「有没有该催的人」（V1.452）。
 #:
 #: 两句都是**看库的老账**，模型看不见：前者数「记下来几天了」，后者数「等
@@ -1184,6 +1191,32 @@ def _shares_enough(title: str, text: str) -> bool:
     if run < 2:
         return False
     return run * 2 >= len(title) or run >= 4
+
+
+#: 「报不在」那半句后面挂的「帮我干点什么」（V1.455）。
+_DO_IT_TAIL_RE = re.compile(r"(?:帮|给)(?:我|忙)?(?:把)?[^，,。；;]{2,20}$")
+
+#: 「别给我排事」不是要我动手，是**别动手**（V1.455 真机抓到的反例：
+#: 它被读成「排事这种事我做不了」）。
+_DO_IT_NEGATED_RE = re.compile(r"(?:别|不要|不用|不必|甭)\s*(?:再)?(?:给|帮)")
+
+
+def _do_it_tail(text: str) -> str | None:
+    """从「明天出差，帮我把行程理一下」里取出「把行程理一下」。
+
+    只认句尾那一截，且必须带「帮我/给我」：这句是**用户要我动手**，不是
+    报不在 —— 回执里得说明白哪一半我做不到，否则他以为行程已经理过了。
+    """
+    raw = (text or "").strip().rstrip("。.!！…")
+    if _DO_IT_NEGATED_RE.search(raw) is not None:
+        return None
+    match = _DO_IT_TAIL_RE.search(raw)
+    if match is None:
+        return None
+    what = re.sub(r"[。.!！…]+$", "", match.group(0)).strip()
+    if not what or any(p in what for p in ("出差", "请假", "休假", "不在", "排事")):
+        return None
+    return what
 
 
 def _day_then_title(day: str, title: str) -> str:
@@ -2725,6 +2758,12 @@ class ChatService:
         stuck = self._answer_stuck(stripped)
         if stuck is not None:
             return stuck
+        # 「这件事什么时候到期」（V1.454）：指法有三条（上一屏 / 点名 / 只剩
+        # 一条），三条都不成立才说「你问的是哪一件」—— 一句「我没把握」把
+        # 能答的和答不上的混成一句，用户没法判断。
+        due_when = self._answer_due_when(stripped, context_ids)
+        if due_when is not None:
+            return due_when
         chase_list = self._answer_chase_list(stripped)
         if chase_list is not None:
             return chase_list
@@ -4534,14 +4573,14 @@ class ChatService:
         # 待办；这里先吃这两种说法，整段的界在回执里明写。
         broad = _parse_away_broad(text, today)
         if broad is not None:
-            return self._away_mark_span(broad[0], broad[1], today)
+            return self._away_mark_span(broad[0], broad[1], today, text=text)
         if parsed is None:
             return None
         # 一段日子先看（V1.424）：「下周三到周五」的**单日**解也解得出来
         # （解成下周三），所以必须排在单日之前，否则三天被记成一天。
         span = _parse_away_span(text, today)
         if span is not None:
-            return self._away_mark_span(span[0], span[1], today)
+            return self._away_mark_span(span[0], span[1], today, text=text)
         day, note = parsed
         try:
             lock = self._lock if self._lock is not None else _NULL_LOCK
@@ -4562,6 +4601,11 @@ class ChatService:
         except Exception as exc:  # noqa: BLE001 —— 查不动就说查不动，别猜「没有」
             log.warning("【不在】那天有没有排事查不出来（%s）：%s", day, exc, exc_info=True)
         body = f"记下了：{speak_day(day, today)}你在「{note}」，那天我不给你排事。"
+        ask = _do_it_tail(text)
+        if ask is not None:
+            # 「明天出差，帮我把行程理一下」（V1.455）：日子记下了，但另
+            # 半句是要动手的事 —— 不说这一句，他会以为行程已经被我理过。
+            body += f"\n「{ask}」这种事我做不了，得你自己来；日子我记住了。"
         if on_day:
             names = "、".join(f"「{t.title}」" for t in on_day[:3])
             more = f"等 {len(on_day)} 件" if len(on_day) > 3 else ""
@@ -4575,7 +4619,9 @@ class ChatService:
             suggestions=("今天该做什么", "这周我得盯哪几件事"),
         )
 
-    def _away_mark_span(self, days: list, note: str, today) -> ChatReply:
+    def _away_mark_span(
+        self, days: list, note: str, today, *, text: str = ""
+    ) -> ChatReply:
         """一段时间都不在（V1.424）：一天一行写下去，已有的排期一次报清。"""
         lock = self._lock if self._lock is not None else _NULL_LOCK
         try:
@@ -4598,6 +4644,9 @@ class ChatService:
             f"记下了：{span}（{len(days)} 天）你在「{note}」，"
             "这几天我不给你排事。"
         )
+        ask = _do_it_tail(text)
+        if ask is not None:
+            body += f"\n「{ask}」这种事我做不了，得你自己来；日子我记住了。"
         if clash:
             names = "、".join(f"「{t.title}」" for t in clash[:3])
             more = f"等 {len(clash)} 件" if len(clash) > 3 else ""
@@ -6388,6 +6437,90 @@ class ChatService:
         return ChatReply(
             ChatReplyKind.ANSWER,
             f"{label}标完了 {len(done)} 件：\n" + "\n".join(lines) + more,
+            suggestions=("今天该做什么", "还有几件没做完"),
+        )
+
+    def _answer_due_when(self, text: str, context_ids: Sequence[str]) -> ChatReply | None:
+        """「这件事什么时候到期」—— 答日期，不反问（V1.454）。
+
+        三种指法都要接住：① 上一屏指着的那条（``context_ids``）；② 句子里
+        点了名（「张总那件什么时候到期」）；③ 手上只有一条未结束的。
+        三条都不成立时**说清按什么算不出来**，而不是给一句「我没把握」。
+        """
+        if _DUE_WHEN_RE.search(text) is None:
+            return None
+        # 「第二个什么时候到期」走既有那条（模型 + `named_ids` / 上一屏），
+        # 序号的解析在那边有多处规矩（空屏回退、只认最近一屏）；在这里接一
+        # 半会把它整条盖掉 —— V1.352 那条用例就是这么红的。
+        if _ORDINAL_RE.search(text) is not None:
+            return None
+        from .receipt import speak_day
+
+        today = self._clock.today()
+        opened = list(self._repo.list_open())
+        by_id = {t.id: t for t in opened}
+        target = None
+        for task_id in context_ids:
+            if task_id in by_id:
+                target = by_id[task_id]
+                break
+        if target is None:
+            named = [t for t in opened if _shares_enough(text, t.title)]
+            if len(named) == 1:
+                target = named[0]
+        if target is None:
+            # 「张总那件什么时候到期」：标题是「跟张总过一下合同」，共同连续
+            # 只有两个字，`_shares_enough` 的「不少于标题一半」够不着 —— 但带
+            # 称谓的人名本身就是指名道姓（同 V1.453 `pick_target` 的同一条
+            # 道理）。仍然只认唯一。
+            from ..services.mutate import _person_words
+
+            who = set(_person_words(text))
+            if who:
+                # 用**包含**比，不用集合相交：`_person_words` 从标题里取出的
+                # 是「跟张总」（它前面那个字会一起被吞进来），句子里是
+                # 「张总」—— 相交为空，包含成立。
+                hit = [t for t in opened if any(w in t.title for w in who)]
+                if len(hit) == 1:
+                    target = hit[0]
+        if target is None and len(opened) == 1:
+            target = opened[0]
+        if target is None:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "你问的是哪一件的截止？说个名字（或者先问我「今天该做什么」看一眼）。",
+                suggestions=("今天该做什么", "全部未结束的事"),
+            )
+        bits: list[str] = []
+        same_day = (
+            target.due_time is not None
+            and target.scheduled_for is not None
+            and target.due_time.date() == target.scheduled_for
+        )
+        if target.scheduled_for is not None:
+            bits.append(f"排在{speak_day(target.scheduled_for, today)}")
+        if target.due_time is not None:
+            # 同一格日子不再说第二遍（「排在明天；明天 10:00 到期」是机器抄库）
+            if same_day:
+                bits[-1] = (
+                    f"排在{speak_day(target.scheduled_for, today)} "
+                    f"{target.due_time:%H:%M} 截止"
+                )
+            else:
+                bits.append(
+                    f"{speak_day(target.due_time.date(), today)} "
+                    f"{target.due_time:%H:%M} 到期"
+                )
+        if target.reminder_time is not None:
+            bits.append(
+                f"{speak_day(target.reminder_time.date(), today)} "
+                f"{target.reminder_time:%H:%M} 提醒你"
+            )
+        body = "；".join(bits) if bits else "还没排日子，也没定截止"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"「{target.title}」{body}（{target.state.label}）。",
+            items=(self._detail_item(target),),
             suggestions=("今天该做什么", "还有几件没做完"),
         )
 

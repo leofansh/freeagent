@@ -119,6 +119,7 @@ _AWAY_PHRASES = (
     "不在",
     "请假",
     "休假",
+    "在外地",  # 「下周二到周四在外地」—— 没有这一条就整句认不出（V1.455）
     "在外面",
     "出门在外",
     "不在公司",
@@ -132,8 +133,16 @@ _DAY_LEAD_RE = re.compile(
     r"|礼拜[一二三四五六日天]|\d{1,2}\s*月\s*\d{1,2}\s*[日号])"
 )
 
-#: 句子里这些词一出现就不是「报不在」：「吗/呢/？」是问，「安排/排」是让我做事。
-_NOT_AWAY_WORDS = ("吗", "呢", "？", "?", "安排", "排", "提醒", "几点", "多少")
+#: 句子里这些词一出现就不是「报不在」：「吗/呢/？」是问，「安排/提醒/几点」
+#: 是让我做事。
+#:
+#: 「排」单列（V1.455）：「别给我排事」「不用排事」**是**报不在，而「帮我排
+#: 一下日程」不是 —— 一刀切把这个字划进黑名单，等于把最自然的那句报不在
+#: 挡在门外（真机：「下周二到周四在外地，别给我排事」落进澄清卡）。
+_NOT_AWAY_WORDS = ("吗", "呢", "？", "?", "安排", "提醒", "几点", "多少")
+
+#: 「排」前面紧跟否定词才算报不在。
+_SCHEDULE_NEGATED_RE = re.compile(r"(?:别|不要|不用|不必|甭)(?:给我|再)?排")
 
 
 #: 「撤掉不在」：「不」必须紧挨着说法（「下周三不出差了」「周五不请假了」）。
@@ -173,16 +182,10 @@ def parse_away(text: str, today: date) -> tuple[date, str] | None:
     raw = (text or "").strip().rstrip("。.!！…")
     if not raw:
         return None
-    if any(word in raw for word in _NOT_AWAY_WORDS):
-        return None
     if not _DAY_LEAD_RE.match(raw):
         return None
     hit = next((p for p in _AWAY_PHRASES if p in raw), None)
-    if hit is None:
-        return None
-    # 「不出差」不是「出差」：撤掉那一条走路 ``parse_away_clear``，
-    # 这里认了就变成「又出一次差」。
-    if "不" + hit in raw:
+    if hit is None or not _says_away(raw, hit):
         return None
     from ..cli.parse import parse_date_expr
 
@@ -193,8 +196,39 @@ def parse_away(text: str, today: date) -> tuple[date, str] | None:
     return day, note
 
 
+def _says_away(raw: str, hit: str) -> bool:
+    """这句话是不是**在报不在**（V1.455）。
+
+    公共的三条闸：不是问句/不是让我排事；并且「不出差」不是「出差」。
+    拆成一个函数是因为单日、一段、整段三条路各写一遍时，改一处忘两处
+    就是「同样的话有时认有时不认」。
+    """
+    if any(word in raw for word in _NOT_AWAY_WORDS):
+        return False
+    if "排" in raw and _SCHEDULE_NEGATED_RE.search(raw) is None:
+        return False
+    return "不" + hit not in raw
+
+
+def _away_core(raw: str) -> str:
+    """只留「报不在」那半句：逗号前、或「帮我…」之前的部分（V1.455）。
+
+    真机：「明天出差，帮我把行程理一下」记成「出差，帮把行程理一下」——
+    那半截**不是**那天的属性（他要我做的事跟「那天在哪儿」无关），留在
+    note 里屏上就写着一句谁也读不懂的话，而且「我」被后面的清洗摘掉后
+    变成「帮把」，连原话都不是了。
+    """
+    head = re.split(r"[，,；;]", raw, maxsplit=1)[0].strip()
+    if head and any(p in head for p in _AWAY_PHRASES):
+        return head
+    # 没逗号：「明天出差帮我把行程理一下」—— 从「帮我/顺便」处切断。
+    cut = re.split(r"帮(?:我|忙)?|顺便|顺手", raw, maxsplit=1)[0].strip()
+    return cut or raw
+
+
 def _note_of(raw: str, hit: str) -> str:
     """从原话里摘下「在哪 / 干什么」，摘不出就用那个说法本身。"""
+    raw = _away_core(raw)
     # 先摘「下周/本周 + 周X」这整块，再摘剩下的单独日子词 —— 反过来做，
 # 「下周」先被吃掉，剩下的「三」就再也认不出是星期几了（真机第一版：
 # 「下周三我在上海出差」记成「三在上海出差」）。
@@ -206,6 +240,10 @@ def _note_of(raw: str, hit: str) -> str:
     raw = re.sub(r"\d{1,2}\s*月\s*\d{1,2}\s*[日号]", " ", raw)
     raw = re.sub(r"^(?:在|去|到)\s*", "", raw.strip())
     cleaned = re.sub(r"\s+", "", raw)
+    # 「在外地」摘掉「在」只剩「外地」，屏上就写「你在「外地」」—— 这种
+    # 残片不如用那个说法本身（V1.455）。
+    if len(cleaned) < 2 or cleaned in ("外地", "外面"):
+        return hit
     return cleaned or hit
 
 
@@ -265,13 +303,11 @@ def parse_away_span(text: str, today: date) -> tuple[list[date], str] | None:
     raw = (text or "").strip().rstrip("。.!！…")
     if not raw:
         return None
-    if any(word in raw for word in _NOT_AWAY_WORDS):
-        return None
     match = _RANGE_RE.match(raw)
     if match is None:
         return None
     hit = next((p for p in _AWAY_PHRASES if p in raw), None)
-    if hit is None or "不" + hit in raw:
+    if hit is None or not _says_away(raw, hit):
         return None
     days = _span_days(match, today)
     if days is None:
@@ -291,10 +327,10 @@ def parse_away_broad(text: str, today: date) -> tuple[list[date], str] | None:
     「不对」就能改 —— 这比猜他指的是哪几天诚实。
     """
     raw = (text or "").strip().rstrip("。.!！…")
-    if not raw or any(word in raw for word in _NOT_AWAY_WORDS):
+    if not raw:
         return None
     hit = next((p for p in _AWAY_PHRASES if p in raw), None)
-    if hit is None or "不" + hit in raw:
+    if hit is None or not _says_away(raw, hit):
         return None
     head = re.match(r"^(?P<scope>下个月|下下个月|下个星期|下周|这周|本周)", raw)
     if head is None:
