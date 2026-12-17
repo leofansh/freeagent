@@ -209,6 +209,12 @@ CAN_DO: tuple[str, ...] = (
 #: 时也仍兜底到今天（只是会自报家门）。
 _TODAY_WORDS = ("今天", "先做", "先干", "优先", "安排", "做什么", "干什么")
 
+#: 「帮我看看下午」（V1.491）—— 没写哪天，看的是今天那半天。
+_LOOK_AT_PART_RE = re.compile(
+    r"(?:帮我|给我|替我|帮忙)?(?:看|查|翻)(?:看|一下|一眼|下)?"
+    r"(?:今天)?(?:上午|下午|晚上|早上|中午)"
+)
+
 #: 「这周」必须排在 ``_TODAY_WORDS`` **之前**判（V1.346）。
 #: 「我这周有什么安排」里的「安排」会把它拽去 today —— 问的是七天，
 #: 答的是一天，而屏幕上完全没有迹象说明答错了。
@@ -4148,7 +4154,14 @@ class ChatService:
         _weekend = self._answer_weekend(text)
         if _weekend is not None:
             return self._tag(_weekend, "weekend")
-        if any(w in text for w in _NEXT_WEEK_WORDS) and any(w in text for w in _NEXT_WEEK_ASKS):
+        _weekday_named = (
+            re.search(r"(?:周|星期|礼拜)[一二三四五六日天]", text) is not None
+        )
+        if (
+            any(w in text for w in _NEXT_WEEK_WORDS)
+            and any(w in text for w in _NEXT_WEEK_ASKS)
+            and not _weekday_named
+        ):
             return self._tag(self._answer_week(next_week=True), "next_week")
         # 「最近三天有什么安排」「接下来一周有什么」（V1.480）：问的是未来
         # 一段日子 —— 落进今天视图（「今天就一件…」）看着像答对了。
@@ -4171,7 +4184,9 @@ class ChatService:
                 ),
                 "span",
             )
-        if any(w in text for w in _WEEK_WORDS):
+        # 「这周五有什么」（V1.491）：句子里点了具体某一天，`这周` 不能把它抢去
+        # 答整周 —— 交给下面的 `_answer_named_day`。
+        if any(w in text for w in _WEEK_WORDS) and not _weekday_named:
             # 「这周我做了什么」问的是**做完的**（V1.373）。不先接这一句，
             # 它会被 week 视图答成一串还没做的事 —— 问过去答未来。
             if any(w in text for w in _DID_WORDS):
@@ -4200,6 +4215,13 @@ class ChatService:
             named = self._answer_named_day(text)
             if named is not None:
                 return self._tag(named, "day")
+        # 「帮我看看下午」（V1.491）：没写「今天」，问的就是今天那半天。
+        if _LOOK_AT_PART_RE.search(text):
+            _p = self._part_of(text)
+            if _p:
+                return self._tag(
+                    self._answer_on_day(self._clock.today(), _p), "today"
+                )
         if any(w in text for w in _TODAY_WORDS):
             # 「今天下午有什么」（V1.488）：说了半天就只答那半天 —— 此前落
             # `_answer_today`，把上午 10:00 的会也说成「今天下午」的。
@@ -5422,6 +5444,11 @@ class ChatService:
                 f"{(t.due_time or t.reminder_time):%H:%M} {t.title}" for t in ordered
             ] + [t.title for t in loose]
             head = f"{want}有 {len(items)} 件：" + "、".join(parts) + "。"
+        if away_note is not None:
+            # 有安排也照样说一句那天人在哪（V1.491）：「下周四有什么安排」
+            # 改由「按天视图」答之后，出差这一句跟着没了 —— 排着事却在外地
+            # 是老板最该知道的那一句。
+            head += f"那天你在「{away_note}」。"
         if part:
             # 问「明天下午」而下午只有一件：光列那件等于让他自己算剩下的时间。
             # **不说「几点到几点都空」** —— 库里没有时长，那会变成编。
@@ -5451,6 +5478,7 @@ class ChatService:
             # 吞了，而事实表里根本没有那一条的名字。**不是它会撒谎，是
             # 我们没给它原料**（V1.347 同一条：给表，不给一句话）。
             facts=(("哪天", want), ("几件事", f"{len(items)} 件"), lead)
+            + (() if away_note is None else (("那天你在", away_note),))
             + (
                 ()
                 if same_slot
