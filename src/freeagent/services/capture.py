@@ -273,17 +273,19 @@ def _strip_when_prefix(text: str) -> str:
             if match is None or match.end() == 0:
                 continue
             rest = current[match.end():]
-            # 「周五前把合同发给张总」里的「周五前」是**截止**，不是「哪天做」
-            # —— 剥掉就剩「前把合同发给张总」（V1.392 第一次跑出来的原话）。
-            if pattern is _DAY_PREFIX_RE and rest.startswith(
-                ("前", "为止", "截止")
-            ):
-                continue
             candidate = rest.lstrip("，,、：: 　")
             # 「今天之内把材料给财务」（V1.419 真机）：日子被剥掉，剩下的
             # 「之内」留在标题里，清单上读作「之内把材料给财务」——
             # 那两个字和「前」「为止」是一类，都是时间壳，不是事情。
-            candidate = re.sub(r"^(?:之内|以内|以前|之前|当天)", "", candidate)
+            #
+            # V1.488：此前「周五前把周报写完」整段**不剥**（怕剩「前把…」），
+            # 于是标题里留着「周五前」；而「明天下午三点前把周报写完」先剥
+            # 明天、再剥三点，剩下来的「前把周报写完」照旧进了标题 —— 同
+            # 一件事两种标题。现在把「前 / 为止 / 截止」当壳一起剥掉：
+            # 截止在 due_time 那一格已经说了，标题只留事情本身。
+            candidate = re.sub(
+                r"^(?:之内|以内|以前|之前|前|为止|截止|当天)", "", candidate
+            )
             candidate = candidate.lstrip("，,、：: 　")
             if len(candidate) >= _MIN_RECURRING_TITLE:
                 current = candidate

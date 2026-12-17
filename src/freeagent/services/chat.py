@@ -1585,7 +1585,28 @@ _WATCH_PHRASES = (
 )
 
 
-def _invents_a_day(spoken: str, facts: str, asked: str = "") -> bool:
+def _day_token_date(tok: str, today: date) -> date | None:
+    """把一个日子说法落到具体某天；钟点 / 认不出的返回 ``None``（V1.488）。"""
+    if tok in ("今天", "明天", "后天", "大后天", "昨天", "前天"):
+        offset = {"大后天": 3, "后天": 2, "明天": 1, "今天": 0, "昨天": -1, "前天": -2}
+        return today + timedelta(days=offset[tok])
+    full = _FULL_DATE_RE.fullmatch(tok)
+    if full:
+        try:
+            return date(today.year, int(full.group(1)), int(full.group(2)))
+        except ValueError:  # 模型编了个 13 月 —— 交给别的闸，不在这判
+            log.debug("模型写了个不存在的日期 %r，这一处不算", tok)
+            return None
+    week = _WEEKDAY_IN_TEXT_RE.fullmatch(tok)
+    if week:
+        number = _WEEKDAY_NUMBERS[week.group(1)]
+        return today + timedelta(days=(number - today.weekday()) % 7)
+    return None
+
+
+def _invents_a_day(
+    spoken: str, facts: str, asked: str = "", today: date | None = None
+) -> bool:
     """它说的每个日子，都得在事实里出现过（V1.347）。
 
     这一条补的是 V1.343 那个已知漏洞：``_invents_numbers`` 只查阿拉伯数字，
@@ -1598,10 +1619,27 @@ def _invents_a_day(spoken: str, facts: str, asked: str = "") -> bool:
     答「明天上午空着」是顺着问法回答，不是编了一个新日子；只比事实表会把
     这种正确回答判成编造。时段词不进日子词表（见 ``_HOUR_WORDS``），同一个
     真机问题上两个毛病叠在一起，症状一模一样。
+
+    ``today``（V1.488）：同日不同说法算数。事实表写「排到 后天」，模型说
+    「周三前把周报发你」—— 后天就是周三，此前按字面判成「编了一个日子」，
+    整句退回模板；而标题一剥掉「周三前」这个交叉证据就露出来了。
     """
     allowed = set(_DAY_TOKEN_RE.findall(facts))
     allowed |= set(_DAY_TOKEN_RE.findall(asked or ""))
-    return any(tok not in allowed for tok in _DAY_TOKEN_RE.findall(spoken))
+    allowed_dates = (
+        {d for tok in allowed if (d := _day_token_date(tok, today)) is not None}
+        if today is not None
+        else set()
+    )
+    for tok in _DAY_TOKEN_RE.findall(spoken):
+        if tok in allowed:
+            continue
+        if today is not None:
+            resolved = _day_token_date(tok, today)
+            if resolved is not None and resolved in allowed_dates:
+                continue
+        return True
+    return False
 
 
 #: 相对日子 → 相对今天的天数偏移。
@@ -2209,7 +2247,9 @@ class ChatService:
                     Check("念了机器日期", not _leaks_iso_date(spoken)),
                     Check(
                         "编了一个事实里没有的日子",
-                        not _invents_a_day(spoken, source_text, asked),
+                        not _invents_a_day(
+                            spoken, source_text, asked, today=self._clock.today()
+                        ),
                     ),
                     Check(
                         "前后自相矛盾",
@@ -4161,6 +4201,13 @@ class ChatService:
             if named is not None:
                 return self._tag(named, "day")
         if any(w in text for w in _TODAY_WORDS):
+            # 「今天下午有什么」（V1.488）：说了半天就只答那半天 —— 此前落
+            # `_answer_today`，把上午 10:00 的会也说成「今天下午」的。
+            _part = self._part_of(text)
+            if _part:
+                return self._tag(
+                    self._answer_on_day(self._clock.today(), _part), "today"
+                )
             return self._tag(self._answer_today(), "today")
         if any(w in text for w in _ALL_WORDS):
             return self._tag(self._answer_all(), "all")

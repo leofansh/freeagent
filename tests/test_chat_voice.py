@@ -192,7 +192,7 @@ class TestReceipt:
 
     def test_receipt_leads_with_the_title(self, app):
         text = app.chat.respond("周五前把合同发给张总").text
-        assert text.startswith("已记下：周五前把合同发给张总")
+        assert text.startswith("已记下：把合同发给张总")
 
     def test_receipt_has_no_id_or_field_names(self, app):
         text = app.chat.respond("周五前把合同发给张总").text
@@ -233,7 +233,7 @@ class TestWritePrefix:
     def test_the_task_title_lands_clean(self, app):
         app.chat.respond("记一件事：周五前把合同发给张总")
         titles = [t.title for t in app.tasks.list_all()]
-        assert titles == ["周五前把合同发给张总"], titles
+        assert titles == ["把合同发给张总"], titles
 
 
 class TestOneReceiptTwoEntries:
@@ -274,7 +274,7 @@ class TestOneReceiptTwoEntries:
         out = self._feishu(app, self.TEXT)
         for word in ("形状", "状态 待办", "id=", "/contact", "2026-"):
             assert word not in out, f"推送通道不该露 {word!r}：{out!r}"
-        assert "已记下：周五前把合同发给张总" in out
+        assert "已记下：把合同发给张总" in out
 
     def test_terminal_still_gets_the_detail_block(self, app):
         """终端要 id 去敲命令 —— 详细块是终端的能力，不是遗留。"""

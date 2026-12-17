@@ -33,7 +33,7 @@ class TestTimeWordIsNotAName:
             reply = app.chat.respond("帮我把周报的截止改到周五")
             assert reply.kind.value in ("cannot", "clarify"), reply.text
             task = next(iter(app.tasks.list_open()))
-            assert task.title.startswith("这周五前"), task.title
+            assert task.title == "把跟张总的合同条款逐条过完", task.title
             assert task.scheduled_for.isoformat() == "2026-12-18", task.scheduled_for
         finally:
             app.close()

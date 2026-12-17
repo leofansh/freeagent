@@ -313,6 +313,11 @@ def is_confidently_recordable(text: str) -> bool:
         return True
     if any(mark in stripped for mark in _RECORD_TIME_MARKS):
         return True
+    # 「周五前把周报写完」（V1.488）：周几本身就是时间标记，表里只收了
+    # 「下周 / 本周 / 这周」—— 光「周五前」漏了，8 个字又不到长句线，
+    # 于是真话落到澄清卡。
+    if _WEEKDAY_DEADLINE_RE.search(stripped):
+        return True
     return len(stripped) >= _RECORD_MIN_LEN
 
 
@@ -365,6 +370,10 @@ def is_question_like(text: str) -> bool:
 
 #: 「把 X …完 / 掉 / 一下」——有补语的在干活（V1.475）。
 _HANDWORK_TAIL_RE = re.compile(r"(?:完|完事|掉|一下|一遍)$")
+#: 「周五前 / 礼拜三之前 / 这周日前」——周几 + 截止口（V1.488）。
+_WEEKDAY_DEADLINE_RE = re.compile(
+    r"(?:周|星期|礼拜)[一二三四五六日天]\s*(?:前|之前|以前|为止|截止)"
+)
 #: 「帮我看看今天 / 给我查一下这周」（V1.484）：是来要一个视图，不是干活。
 #: 此前「看」撞上动词表 → query_shaped 判 False → 整句落到「放到哪条脉络？」
 _LOOK_AT_TIME_RE = re.compile(
