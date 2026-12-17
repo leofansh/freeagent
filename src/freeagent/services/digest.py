@@ -38,10 +38,135 @@ log = logging.getLogger(__name__)
 __all__ = [
     "Candidate",
     "build_messages",
+    "find_path",
     "is_digest_request",
     "parse_items",
+    "read_source",
     "wants_write",
 ]
+
+#: 能从盘上读的三种来源：邮件（.eml）、纯文本/纪要（.txt/.md）、日程邀请（.ics）。
+READABLE_SUFFIXES = (".eml", ".txt", ".md", ".ics")
+#: 单个文件读进提示词的字数上限：再长就截断并明说截了（不静默丢）。
+MAX_SOURCE_CHARS = 20000
+
+#: 消息里给出的本地文件路径（Windows 盘符或 Unix 绝对路径，可带引号外的中文）。
+_PATH_RE = re.compile(
+    r"(?:\"[^\"]+\.(?:eml|ics|txt|md)\"|'[^']+\.(?:eml|ics|txt|md)'"
+    r"|[A-Za-z]:[\\/][^\r\n\"'<>|*?]+?\.(?:eml|ics|txt|md)"
+    r"|(?<![\w:])[\\/][^\r\n\"'<>|*?]+?\.(?:eml|ics|txt|md))",
+    re.IGNORECASE,
+)
+
+
+def find_path(text: str) -> str:
+    """消息里点到的可读文件路径；没点返回空串。"""
+    m = _PATH_RE.search(text or "")
+    if not m:
+        return ""
+    raw = m.group(0).strip().strip("\"'")
+    return raw.strip()
+
+
+def _decode(data: bytes) -> str:
+    for enc in ("utf-8-sig", "gb18030", "latin-1"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            log.debug("按 %s 解码失败，试下一种", enc)
+    return data.decode("utf-8", errors="replace")  # pragma: no cover - latin-1 必成
+
+
+def read_source(path: str) -> str:
+    """读一个 .eml / .ics / .txt / .md 成文本。读不了抛 ``ValueError``（带人话）。"""
+    from pathlib import Path
+
+    p = Path(path).expanduser()
+    if not p.exists():
+        raise ValueError(f"找不到文件「{path}」")
+    if not p.is_file():
+        raise ValueError(f"「{path}」不是一个文件")
+    suffix = p.suffix.lower()
+    if suffix not in READABLE_SUFFIXES:
+        raise ValueError(
+            f"「{p.suffix}」这种文件我读不了（能读 .eml / .ics / .txt / .md）"
+        )
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"读「{path}」失败：{exc}") from exc
+    if suffix == ".eml":
+        text = _read_eml(data)
+    elif suffix == ".ics":
+        text = _read_ics(_decode(data))
+    else:
+        text = _decode(data)
+    text = text.strip()
+    if len(text) > MAX_SOURCE_CHARS:
+        return text[:MAX_SOURCE_CHARS] + f"\n（原文太长，只读了前 {MAX_SOURCE_CHARS} 字）"
+    return text
+
+
+def _read_eml(data: bytes) -> str:
+    """标准库 email 拆主题 + 正文（只看纯文本部分，不认附件里的东西）。"""
+    import email
+    from email.header import decode_header, make_header
+
+    msg = email.message_from_bytes(data)
+    subject = ""
+    try:
+        subject = str(make_header(decode_header(msg.get("Subject", "") or "")))
+    except Exception:  # noqa: BLE001 —— 主题头坏了不该让整封邮件读不出
+        log.warning("邮件主题解码失败，主题留空", exc_info=True)
+        subject = msg.get("Subject", "") or ""
+    body_parts: list[str] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() != "text/plain":
+                continue
+            if "attachment" in (part.get("Content-Disposition", "") or ""):
+                continue
+            payload = part.get_payload(decode=True) or b""
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                body_parts.append(payload.decode(charset, errors="replace"))
+            except LookupError:
+                log.warning("邮件正文声明了未知编码 %s，按 utf-8 读", charset)
+                body_parts.append(payload.decode("utf-8", errors="replace"))
+    else:
+        payload = msg.get_payload(decode=True)
+        body_parts.append(_decode(payload) if payload else str(msg.get_payload() or ""))
+    body = "\n".join(p.strip() for p in body_parts if p.strip())
+    return f"主题：{subject}\n{body}".strip()
+
+
+def _read_ics(text: str) -> str:
+    """日历邀请：把折叠行展开，按事件列出 SUMMARY / DTSTART / DESCRIPTION。"""
+    unfolded: list[str] = []
+    for line in text.splitlines():
+        if line.startswith((" ", "\t")) and unfolded:
+            unfolded[-1] += line[1:]
+        else:
+            unfolded.append(line)
+    events: list[str] = []
+    current: dict[str, str] = {}
+    for line in unfolded:
+        if line == "BEGIN:VEVENT":
+            current = {}
+        elif line == "END:VEVENT":
+            if current:
+                events.append(
+                    "；".join(f"{k}：{v}" for k, v in current.items() if v)
+                )
+            current = {}
+        elif ":" in line and current is not None:
+            head, value = line.split(":", 1)
+            key = head.split(";", 1)[0].upper()
+            if key in ("SUMMARY", "DTSTART", "DTEND", "DESCRIPTION", "LOCATION"):
+                current.setdefault(key, value.strip())
+    if not events:
+        return text.strip()
+    return "日历日程：\n" + "\n".join(f"- {e}" for e in events)
 
 #: 「长文来源」线索：没有这些词就不当成在给你一封邮件/一段纪要读。
 _SOURCE_RE = re.compile(r"(?:邮件|纪要|会议记录|这封|这段|这一大段|以下内容|上面的内容|聊天记录|群消息|通知原文)")

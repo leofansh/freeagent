@@ -4597,7 +4597,31 @@ class ChatService:
         try:
             if not llm.can_extract_actions():
                 raise RuntimeError("模型自检未通过")
-            system, user = digest.build_messages(text, self._clock.today().isoformat())
+        except Exception:  # noqa: BLE001
+            log.warning("长文提待办自检失败", exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这一路没接上能读长文的模型，这段我读不了、一条也没记。",
+            )
+        # 消息里点了本地文件（.eml / .ics / .txt / .md）就读盘，读不了如实说。
+        body = text
+        path = digest.find_path(text)
+        if path:
+            try:
+                source_text = digest.read_source(path)
+            except ValueError as exc:
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    f"这个文件没读成：{exc}。一条也没记。",
+                )
+            if not source_text.strip():
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    "这个文件里没有可读的文字，一条也没记。",
+                )
+            body = source_text + "\n" + text.replace(path, " ")
+        try:
+            system, user = digest.build_messages(body, self._clock.today().isoformat())
             payload = llm.extract_actions(system, user)
         except Exception:  # noqa: BLE001 —— 读不了要如实说，不能当没这回事
             log.warning("长文提待办调用模型失败", exc_info=True)

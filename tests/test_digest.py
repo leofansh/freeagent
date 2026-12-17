@@ -164,3 +164,63 @@ class TestChat:
             assert "没办成的" in reply.text and "没有标题" in reply.text
         finally:
             app.close()
+
+
+class TestFileSource:
+    def _eml(self, tmp_path):
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg["Subject"] = "Q4 对账"
+        msg.set_content("请本周五前把对账单发给财务王姐。")
+        p = tmp_path / "mail.eml"
+        p.write_bytes(bytes(msg))
+        return p
+
+    def test_eml_拆出主题与正文(self, tmp_path):
+        text = digest.read_source(str(self._eml(tmp_path)))
+        assert "主题：Q4 对账" in text and "对账单发给财务王姐" in text
+
+    def test_ics_列出日程(self, tmp_path):
+        p = tmp_path / "invite.ics"
+        p.write_text(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:供应商评审会\n"
+            "DTSTART:20261223T150000\nEND:VEVENT\nEND:VCALENDAR\n",
+            encoding="utf-8",
+        )
+        text = digest.read_source(str(p))
+        assert "供应商评审会" in text and "20261223T150000" in text
+
+    def test_找不到_读不了_要抛人话(self, tmp_path):
+        import pytest
+        with pytest.raises(ValueError, match="找不到文件"):
+            digest.read_source(str(tmp_path / "nope.eml"))
+        bad = tmp_path / "x.pdf"
+        bad.write_bytes(b"%PDF")
+        with pytest.raises(ValueError, match="读不了"):
+            digest.read_source(str(bad))
+
+    def test_find_path_认得盘符路径(self, tmp_path):
+        p = self._eml(tmp_path)
+        assert digest.find_path(f"把这封邮件整理成待办记下来 {p}") == str(p)
+        assert digest.find_path("看看这封邮件有什么要办的") == ""
+
+    def test_消息里点文件就读盘再提取(self, tmp_path):
+        p = self._eml(tmp_path)
+        llm = _DigestLLM({"items": [{"title": "把 Q4 对账单发给财务王姐", "due": "", "waiting_on": ""}]})
+        app = _app(tmp_path, llm)
+        try:
+            reply = app.chat.respond(f"把这封邮件整理成待办记下来 {p}")
+            assert len(app.tasks.list_open()) == 1
+            assert "Q4 对账" in llm.calls[0][1]
+            assert "Q4 对账单发给财务王姐" in reply.text
+        finally:
+            app.close()
+
+    def test_文件不存在如实说一条不记(self, tmp_path):
+        app = _app(tmp_path, _DigestLLM(GOOD))
+        try:
+            reply = app.chat.respond(f"把这封邮件整理成待办记下来 {tmp_path}\\nope.eml")
+            assert "没读成" in reply.text and "找不到文件" in reply.text
+            assert app.tasks.list_open() == []
+        finally:
+            app.close()
