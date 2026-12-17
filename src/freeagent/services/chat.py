@@ -1682,6 +1682,23 @@ def gap_for(words: str) -> str:
     return space_before(words)
 
 
+#: 「帮我排一下明天」（V1.471）—— **整句**匹配：动词 + 一下 + 只有时间词，
+#: 后面不再跟具体事由（跟了就是一项真差事，交给记事的路线）。
+_PLAN_ASK_RE = re.compile(
+    r"^(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:排|安排|规划|计划|排排)"
+    r"\s*(?:一下|一?下|个|个一下)?\s*"
+    r"(?:(?:今天|明天|后天|这周|本周|下周|下个?周|这周末|下周的|明天的|这周的)?"
+    r"(?:的)?\s*(?:日程|安排|时间|计划)?)?"
+    r"\s*(?:吧|呗|好吗|好不好)?\s*[?？。!！]*$"
+)
+
+#: 「我最近有什么要交的」（V1.470）—— 问的是**截止日**那本账。
+#: 判据要两头：疑问词（有什么/有哪些/有啥/哪些）+ 「要交/要交付/得交」。
+#: 「下周要交什么」不算（「什么」在后，这是问某一天的事，交给别的路）。
+_DUE_LIST_RE = re.compile(
+    r"(?:有什么|有哪些|有啥|哪些|有没有).{0,5}(?:要交|得交|该交|要交付|要截止|要到期)"
+)
+
 #: 声称「动过」的说法。事实里明写「还是那天」时，这些一个都不能出现。
 _MOVE_WORDS = ("原来", "改成", "改到", "挪到", "调到")
 
@@ -2954,6 +2971,11 @@ class ChatService:
         chase_list = self._answer_chase_list(stripped)
         if chase_list is not None:
             return chase_list
+        # 「我最近有什么要交的」（V1.470）：问的是**deadline 那本账**，此前落
+        # 澄清卡。放在澄清那一路之前；只收问句（「下周要交什么」另说，不收）。
+        due_list = self._answer_due_list(stripped)
+        if due_list is not None:
+            return due_list
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -2977,6 +2999,12 @@ class ChatService:
         tidy = self._answer_tidy(stripped)
         if tidy is not None:
             return tidy
+        # 「帮我排一下明天」（V1.471）：这是一句**让我排日子**的请求，不是一条
+        # 待办。此前落到「放到哪条脉络？」—— 用户答一句「工作」，库里就多一条
+        # 叫「帮我排一下明天」的事务，而他一件事都没被排过。
+        plan_ask = self._answer_plan_ask(stripped)
+        if plan_ask is not None:
+            return plan_ask
         # 「我下午要见客户，准备点什么」（V1.463）：问的是那件事之前该带什么。
         prepare = self._answer_prepare(stripped)
         if prepare is not None:
@@ -7196,6 +7224,46 @@ class ChatService:
             suggestions=("我在等什么", "今天该做什么"),
         )
 
+    def _answer_due_list(self, text: str) -> ChatReply | None:
+        """「我最近有什么要交的」（V1.470）—— 念**还没结束、有截止**的那几件。
+
+        真机落到澄清卡（「你是要记一件事，还是想看点什么？」）。截止与哪天
+        在库里两列都有，这一句是秘书最该答得出的问题之一。按截止早晚排；
+        过了期的单独标出来（说「已过」而不是把它混在「要交的」里）。
+        """
+        if _DUE_LIST_RE.search(text) is None:
+            return None
+        today = self._clock.today()
+        opened = list(self._repo.list_open())
+        dated = sorted(
+            (t for t in opened if t.due_time is not None),
+            key=lambda t: t.due_time,
+        )
+        if not dated:
+            if not opened:
+                return ChatReply(
+                    ChatReplyKind.ANSWER,
+                    "手上还没事，也就没有要交的 —— 要办什么说一句，我记上。",
+                    suggestions=("记一件事", "今天该做什么"),
+                )
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"手上 {len(opened)} 件都没定截止日子 —— 谁要什么日子交，说一句我记上。",
+                suggestions=("今天该做什么", "全部未结束的事"),
+            )
+        lines: list[str] = []
+        for t in dated[:5]:
+            when = speak_day(t.due_time.date(), today)
+            late = "（已过）" if t.due_time.date() < today else ""
+            lines.append(f"· {when} {t.due_time:%H:%M}{late}　{t.title}")
+        more = "" if len(dated) <= 5 else f"\n另有 {len(dated) - 5} 件。"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"要交的有 {len(dated)} 件（按截止早晚）：\n" + "\n".join(lines) + more,
+            items=tuple(self._detail_item(t) for t in dated[:5]),
+            suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
+
     def _answer_first(self) -> ChatReply | None:
         """「我该先做哪件」—— 顺序来自参谋层，不在这里另排一遍（V1.376）。
 
@@ -8100,6 +8168,26 @@ class ChatService:
             "整理材料；我只能记事、到点提醒你。\n"
             "要的话我记一条，到时候喊你一次。",
             suggestions=("记一件事", "今天该做什么"),
+        )
+
+    def _answer_plan_ask(self, text: str) -> ChatReply | None:
+        """「帮我排一下明天」—— 让我**替他把日子排好**，这我做不了（V1.471）。
+
+        真机落到「放到哪条脉络？」—— 用户若答一句「工作」，库里就多一条叫
+        「帮我排一下明天」的事务，而他一件事都没被排过。判据收**整句**：
+        「排/安排/规划」+ 一下 + 只有时间词（明天/这周/…），后面不再跟具体
+        事由 ——「帮我安排明天九点跟张总开会」是一件真事，照旧走记事。
+        """
+        if _PLAN_ASK_RE.match(text) is None:
+            return None
+        if any(w in text for w in ("记", "提醒", "到时候")):
+            return None
+        return ChatReply(
+            ChatReplyKind.CANNOT,
+            "替你把日子排好这件事我做不了 —— 我不替你决定哪件事放哪天。\n"
+            "我能做的是：把明天排着的事念给你（「明天有什么安排」），"
+            "或者把你说好的哪件事挪到某天（「把周报挪到周四」）。",
+            suggestions=("明天有什么安排", "今天该做什么"),
         )
 
     def _answer_do_it(self, text: str) -> ChatReply | None:
