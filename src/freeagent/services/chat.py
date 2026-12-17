@@ -1685,6 +1685,16 @@ def gap_for(words: str) -> str:
 #: 声称「动过」的说法。事实里明写「还是那天」时，这些一个都不能出现。
 _MOVE_WORDS = ("原来", "改成", "改到", "挪到", "调到")
 
+#: 「今天几号」「现在几点」（V1.469）—— 整句匹配，不认夹带别的东西的句子。
+_CLOCK_ASK_DATE_RE = re.compile(
+    r"^(?:请问|问一下)?\s*(?P<day>今天|今日|明天|明日|后天|大后天)?\s*(?:是)?\s*"
+    r"(?:几月几(?:号|日)|几号|星期几|周几|礼拜几)(?:了|啊|呀|呢)?\s*[?？。!！]*$"
+)
+_CLOCK_ASK_TIME_RE = re.compile(
+    r"^(?:请问|问一下)?\s*(?:现在|这会儿|当前|目前)?\s*(?:是)?\s*"
+    r"(?:几点|几点了|什么时间|什么时刻|啥时间)(?:了|啊|呀|呢)?\s*[?？。!！]*$"
+)
+
 #: 只说了半天、没给钟点（V1.468）：「把跟张总的会挪到下午」。按半天的
 #: **起始钟点**落下去，并在回执里写明是按几点算的 —— 不猜一个像样的钟点
 #: 冒充他说过的话。判据看「改期动词之后」那一段（「把下午的会挪到明天」里
@@ -3074,6 +3084,11 @@ class ChatService:
         retro = self.retro(text, turns)
         if retro is not None:
             return retro
+        # 「今天几号」「现在几点」（V1.469）：排在「今天该做什么」那一族
+        # 视图词之前 —— 否则「今天几号」会撞上 ``今天`` 答出一屏事务。
+        clock_ask = self._answer_clock_ask(text)
+        if clock_ask is not None:
+            return clock_ask
         # 「今天就这样，我先走了」（V1.414）：排在模型之前。模型面对收工语
         # 会挑一个视图作答（真机里被答成「手上没有未结束的」），而一句收工
         # 该拿到的是**今天做成了什么、明天先动哪件**。
@@ -5346,6 +5361,40 @@ class ChatService:
             return ""
         when = speak_day(worst.due_time.date(), today)
         return f"另外，「{worst.title}」{when}就该交了，到现在还没动。"
+
+    def _answer_clock_ask(self, text: str) -> ChatReply | None:
+        """「今天几号」「现在几点」（V1.469）。
+
+        真机：「今天几号」被答成了一屏**今天的事务清单**（撞上 ``今天``
+        那个视图词）—— 问的是日期，答的是一堆事；「现在几点」落到澄清卡
+        （「你是要记一件事，还是想看点什么？」）。秘书连今天几号都答不上来，
+        别的账也就没人信了。判据收整句：要**既有 day 词/现在，又有问法**
+        且句子里不许别的东西（「本周几件事」不算）。
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        m = _CLOCK_ASK_DATE_RE.match(raw)
+        if m is not None:
+            day_word = m.group("day") or "今天"
+            offset = {"今天": 0, "今日": 0, "明天": 1, "明日": 1,
+                      "后天": 2, "大后天": 3}[day_word]
+            day = self._clock.today() + timedelta(days=offset)
+            label = "今天" if day_word in ("今天", "今日") else day_word
+            week = "一二三四五六日"[day.weekday()]
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{label}是 {day.year} 年 {day.month} 月 {day.day} 日，星期{week}。",
+                suggestions=("今天该做什么",),
+            )
+        if _CLOCK_ASK_TIME_RE.match(raw) is not None:
+            now = self._clock.now()
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"现在 {now:%H:%M}。",
+                suggestions=("今天该做什么",),
+            )
+        return None
 
     def _answer_today(self) -> ChatReply:
         view = self._today.view()        # 顺延仍在这里触发
