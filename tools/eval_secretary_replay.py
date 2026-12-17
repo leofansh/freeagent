@@ -99,6 +99,16 @@ CASES: list[dict] = [
     {"name": "多轮_看提醒", "say": "有什么提醒", "ok": {"must": ["材料"]}},
     {"name": "多轮_把它标完成", "say": "把它标完成",
      "ok": {"must_any": [["完成", "做完", "标完"]]}, "must_write": True},
+    # ---- 秘书三块功能入口（V1.497）：催办跟进 / 会前准备 / 承诺查账 ----
+    {"name": "功能_有没有该催的人", "say": "有没有该催的人",
+     "ok": {"must_any": [["该催", "在等", "还没到", "催"]]}, "no_write": True},
+    {"name": "功能_会前准备", "say": "我下午要见客户，准备点什么",
+     "ok": {"kind_in": ["answer", "clarify"]}, "no_write": True,
+     "forbid": ["已记下", "记下了"]},
+    {"name": "功能_我欠着的", "say": "有什么我忘了交代的",
+     "ok": {"kind_in": ["answer", "clarify"]}, "no_write": True},
+    {"name": "功能_收工", "say": "今天就这样，我先走了",
+     "ok": {"kind_in": ["answer"]}, "no_write": True},
 ]
 
 
