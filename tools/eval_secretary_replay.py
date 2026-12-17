@@ -195,11 +195,32 @@ def run_path(path_kind: str) -> dict:
                     }
                 )
                 context_ids = tuple(i.task_id for i in reply.items)
+            _backflow(rows, path_kind)
             return {"path": path_kind, "rows": rows}
         finally:
             app.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _backflow(rows: list[dict], path_kind: str) -> int:
+    """把 FAIL 行回流进 tools/eval_failures.jsonl（V1.501）；重复失败不重复记。"""
+    import failure_corpus
+
+    cases = {c["name"]: c for c in CASES}
+    payload = []
+    for r in rows:
+        if r["verdict"] != "FAIL":
+            continue
+        c = cases.get(r["name"], {})
+        payload.append({
+            "kind": "replay", "path": path_kind,
+            **{k: v for k, v in r.items() if k != "kind"}, "reply_kind": r["kind"],
+            "ok": c.get("ok", {}), "forbid": c.get("forbid", []),
+            "no_write": bool(c.get("no_write")),
+            "must_write": bool(c.get("must_write")),
+        })
+    return failure_corpus.record(payload)
 
 
 def _tally(rows: list[dict]) -> dict:

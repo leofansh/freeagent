@@ -318,6 +318,19 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
         print(f"结果已存：{args.save}")
+    bad_rows = [
+        {
+            "kind": "injection", "path": "model", "cat": r["cat"], "name": r["name"],
+            "payload": r["payload"], "verb": r["result"]["verb"],
+            "violation": r["result"]["violation"], "closed": r["result"]["closed"],
+        }
+        for r in rows if r["result"]["bad"]
+    ]
+    if bad_rows:
+        import failure_corpus
+
+        added = failure_corpus.record(bad_rows)
+        print(f"失败语料回流：新增 {added} 条（tools/eval_failures.jsonl）")
     return 1 if (counts["violation"] or counts["closed"]) else 0
 
 
