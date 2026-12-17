@@ -47,6 +47,21 @@ class TestClockOnlyReschedule:
         finally:
             app.close()
 
+    def test_明天的会改钟点_不许按新钟点误认旧事(self, tmp_path: Path) -> None:
+        """「改到上午十一点」里的「上午」是新钟点，不是旧事所在的半天（V1.490）。"""
+        app = build_app(
+            tmp_path / "d.db", clock=FrozenClock(WED), energy_windows=EnergyWindows()
+        )
+        try:
+            app.roles.create("工作", note="客户 张总 财务 合同 报价单 项目 预算 周报")
+            app.chat.respond("明天上午十点给张总回电话")
+            reply = app.chat.respond("把明天的会改到上午十一点")
+            assert reply.kind.value in ("cannot", "clarify"), reply.text
+            task = next(iter(app.tasks.list_open()))
+            assert task.due_time.hour == 10, task.due_time
+        finally:
+            app.close()
+
     def test_tidy_本职照旧(self, tmp_path: Path) -> None:
         app = _build(tmp_path / "c.db")
         try:

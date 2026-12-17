@@ -639,7 +639,13 @@ _TIME_TOKEN_RE = re.compile(
     r"|这周|下周|上周|本周|这星期|下星期|本月|这个月|下个月|上午|下午|晚上|中午|早上|凌晨|傍晚|今晚|今早"
     r"|[0-9一二三四五六七八九十]{1,2}\s*[点:：](?:半|一刻|三刻)?(?:之前|前|钟)?)"
 )
-_KW_SUFFIXES = ("的截止", "截止时间", "的期限", "的日期", "截止")
+_KW_SUFFIXES = ("的截止", "截止时间", "的期限", "的日期", "截止", "的会", "的会议")
+#: 关键词开头的日子/半天（「今天的会」「明天下午的会」里的那一截）—— V1.490。
+_KW_LEADING_RE = re.compile(
+    r"^(?:今天|明天|后天|大后天|昨天|前天|周[一二三四五六日天]|星期[一二三四五六日天]"
+    r"|礼拜[一二三四五六日天]|这周|下周|上周|本周|上午|下午|晚上|中午|早上|凌晨|傍晚)"
+    r"(?:上午|下午|晚上|中午|早上|凌晨|傍晚)?的?"
+)
 #: 判「字面重合」时先把时间词剥掉 —— 「周五」撞「这周五前」是时间撞时间，不是名字。
 _SOURCE_TIME_RE = re.compile(
     r"(?:今天|明天|后天|大后天|昨天|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"
@@ -648,9 +654,15 @@ _SOURCE_TIME_RE = re.compile(
 
 
 def _norm_keyword_word(word: str) -> str:
+    # 「今天的会」（V1.490）：日子那截是**哪天**，不是名字 —— 不剥就只能拿
+    # 整串比标题，永远认不出「跟张总过一下合同」。
+    trimmed = _KW_LEADING_RE.sub("", word, count=1)
+    if trimmed:
+        word = trimmed
     for suffix in _KW_SUFFIXES:
-        if word.endswith(suffix) and len(word) > len(suffix):
-            return word[: -len(suffix)]
+        if word.endswith(suffix) and len(word) >= len(suffix):
+            word = word[: -len(suffix)]
+            break
     return word
 
 
@@ -698,8 +710,12 @@ def _day_scoped_target(
     day = parse_date_expr(source, today)
     if day is None or day == today:
         return None
+    # 只看「改到…」**之前**那半句（V1.490）：「把明天的会改到上午十一点」
+    # 里的「上午」说的是**新钟点**，不是旧事所在的半天 —— 拿整句去滤，
+    # 会把明天唯一那件 10:00 的电话当成「上午的会」改了（真探针抓到）。
+    head = re.split(r"改到|改在|推到|挪到|改期到|改成|换成", source)[0] or source
     pool = [t for t in open_tasks if getattr(t, "scheduled_for", None) == day]
-    part = next((p for p in _MUTATION_PART if p[0] in source), None)
+    part = next((p for p in _MUTATION_PART if p[0] in head), None)
     if part is not None:
         _, lo, hi = part
         pool = [
@@ -716,7 +732,7 @@ def _day_scoped_target(
         # 周五」那天恰有一件别的，按天挑就会把别人的事改了 —— 只在半天已
         # 收窄时才许「唯一即它」，否则要名字对得上（下面那步）。
         return None
-    bare = _SOURCE_TIME_RE.sub(" ", source)
+    bare = _SOURCE_TIME_RE.sub(" ", head)
     runs = [(_shared_run(t.title, bare), t) for t in pool]
     top = max(r for r, _ in runs)
     winners = [t for r, t in runs if r == top]
@@ -757,7 +773,15 @@ def pick_target(
     # 是时间 —— 拿它去比标题会把「这周五前把…」那条改掉（改的还是别人的事）。
     # 纯时间词一律不参与挑目标；「周报的截止」去掉「的截止」再比。
     substantive = [w for w in words if not _TIME_TOKEN_RE.fullmatch(w)]
-    words = [_norm_keyword_word(w) for w in substantive]
+    words = [
+        w
+        for w in (_norm_keyword_word(w) for w in substantive)
+        if len(w) >= 2
+    ]  # 归一化后只剩单字（「明天的会」→「会」）不拿来比标题：太宽，
+      # 「跟客户开会」会被当成「明天的会」（V1.490 真探针抓到错放）
+    # 归一化之前确实点了名（「周四的会」）但归一化后一个字不剩：仍算
+    # 「认不出是哪件」（走 cannot 列出候选），不能当成「什么都没说」。
+    had_words = bool(substantive)
     hits: list[Any] = []
     if words:
         hits = [t for t in open_tasks if all(w in t.title for w in words)]
@@ -812,7 +836,7 @@ def pick_target(
                 return None, ()
             return open_tasks[0], ()
         return None, tuple(hits) if hits else tuple(open_tasks)
-    if not words:
+    if not words and not had_words:
         # 既没指代也没说是什么（光一句「完成了」）：**不猜**。用户可能是在
         # 答我上一个问题，也可能是说某件具体的事 —— 猜错就是把别人的事改了。
         return None, tuple(open_tasks)
