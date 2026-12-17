@@ -668,6 +668,18 @@ _STANDING_NOT = ("提醒", "叫我", "通知我", "每天", "每周", "每月", 
 _STANDING_ASKS = ("记住了什么", "记得什么", "记住了哪些", "记了哪些", "有哪些规矩",
                   "什么规矩", "定过什么")
 
+#: 个人档案的问法（V1.506）。封闭集，整句或明确短语 —— 不收光秃秃「记得」。
+_PROFILE_ASK_RE = re.compile(
+    r"^(?:那)?(?:你|您)?(?:都)?(?:了解|知道|记得|记着|记住)(?:关于)?我(?:些)?(?:什么|哪些|些什么)[？?。！!]?$"
+    r"|^(?:看看|看下|给我看|打开)?(?:我的|我的个人)?(?:个人)?档案[？?。！!]?$"
+    r"|^你对我了解(?:多少|些什么)[？?。！!]?$"
+)
+#: 档案里删一条（V1.506）：**必须带「档案」二字**，与规矩那条「忘掉第 2 条」
+#: 分开 —— 两处序号各算各的，混用就会删错人且不报错（V1.243 的老坑）。
+_PROFILE_FORGET_RE = re.compile(r"档案(?:里|中|里的)?第\s*(\d+)\s*条")
+#: 档案分组顺序：先讲人是什么样，再讲他要往哪去，最后是规矩与纠偏。
+_PROFILE_GROUPS = ("偏好", "目标", "约定", "修正")
+
 #: 只读优先路由的长度上限。
 #:
 #: 「你能做什么」的结构。**不是词表** —— 词表被下一种说法击穿
@@ -3451,6 +3463,15 @@ class ChatService:
         blind_off = self._blind_dismiss(text, context_ids)
         if blind_off is not None:
             return blind_off
+        # 「你了解我什么 / 我的档案」（V1.506）：把记忆库整本摊开给老板看 ——
+        # 偏好在规矩清单之外（约定/偏好），还有目标、修正；排在「你记住了什么」
+        # 之前，因为「你记得我什么」带「记」会被规矩那道闸先接走。
+        profile = self._answer_profile(text)
+        if profile is not None:
+            return profile
+        profile_forgot = self._profile_forget(text)
+        if profile_forgot is not None:
+            return profile_forgot
         if any(w in text for w in _STANDING_ASKS) and any(
             w in text for w in ("记", "规", "定")
         ):
@@ -5586,6 +5607,105 @@ class ChatService:
             return []
         return entries
 
+    def _profile_entries(self) -> list | None:
+        """档案用的那份列表：**全部**记忆条目，老的在前（序号靠它）。
+
+        返回 ``None`` 表示记忆没接上或读失败（调用方要如实说，不能当空）。
+        """
+        if self._memory is None:
+            return None
+        try:
+            return list(self._memory.list_oldest_first(limit=500))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【档案】读不出来：%s", exc, exc_info=True)
+            return None
+
+    def _profile_rows(self, entries: list) -> list:
+        """档案的**唯一排序**：按 :data:`_PROFILE_GROUPS` 分组，组内老的在前。
+
+        展示（:meth:`_answer_profile`）与删除（:meth:`_profile_forget`）都走
+        这一份 —— 两处各排一次，序号就会指到别人那条且不报错（V1.243 老坑）。
+        """
+        groups: dict[str, list] = {}
+        for entry in entries:
+            groups.setdefault(entry.kind, []).append(entry)
+        order = [k for k in _PROFILE_GROUPS if k in groups]
+        order += [k for k in groups if k not in _PROFILE_GROUPS]
+        rows: list = []
+        for kind in order:
+            rows.extend(groups[kind])
+        return rows
+
+    def _answer_profile(self, text: str) -> ChatReply | None:
+        """「你了解我什么 / 我的档案」（V1.506）：分组列出记着的关于老板的事。"""
+        if not _PROFILE_ASK_RE.match((text or "").strip()):
+            return None
+        entries = self._profile_entries()
+        if entries is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这一路的记忆没接上，档案读不出来。",
+            )
+        if not entries:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "我现在还什么都没记下。你可以直接说："
+                "「以后报价单一律发给财务」「我今年重点是拿下华东客户」这类话，我就记着。",
+                suggestions=("今天该做什么",),
+            )
+        rows = self._profile_rows(entries)
+        lines: list[str] = []
+        last_kind: str | None = None
+        for idx, entry in enumerate(rows, 1):
+            if entry.kind != last_kind:
+                lines.append(f"【{entry.kind}】")
+                last_kind = entry.kind
+            lines.append(f"{idx}. {entry.content}")
+        body = (
+            f"我记着的关于你的（共 {len(rows)} 条，可能过期，与你现在说的冲突时以你现在为准）：\n"
+            + "\n".join(lines)
+            + "\n要删哪条就说「删掉档案里第 N 条」；说要改什么直接讲，我顺手更正。"
+        )
+        return ChatReply(ChatReplyKind.ANSWER, body, suggestions=("今天该做什么",))
+
+    def _profile_forget(self, text: str) -> ChatReply | None:
+        """「删掉档案里第 N 条」（V1.506）。序号与 :meth:`_answer_profile` 同一份计算。"""
+        raw = (text or "").strip()
+        m = _PROFILE_FORGET_RE.search(raw)
+        if m is None:
+            return None
+        if not any(w in raw for w in ("删", "忘", "去掉", "不要了", "撤销")):
+            return None
+        entries = self._profile_entries()
+        if entries is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这条删不掉：这一路的记忆没接上。",
+            )
+        index = int(m.group(1))
+        rows = self._profile_rows(entries)
+        if index < 1 or index > len(rows):
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "档案里没有这一条。说「你了解我什么」我把现在的列出来。",
+                suggestions=("你了解我什么",),
+            )
+        target = rows[index - 1]
+        try:
+            self._memory.delete(target.id, via="chat")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【档案】删不掉：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"这条没删掉（{type(exc).__name__}），再试一次。",
+                suggestions=("你了解我什么",),
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"删掉了：{target.content}。",
+            suggestions=("你了解我什么",),
+        )
+
     def _answer_remembered(self) -> ChatReply:
         """「你记住了什么」（V1.399）。**一份计算**：列与删都走 :meth:`_rules`。"""
         entries = self._rules()
@@ -5616,7 +5736,7 @@ class ChatService:
             return None
         # 「忘掉第 2 条**事务**」说的是事务，不是规矩。两种序号都在用，
         # 短语里带这些词就交回下游（那里有自己的两段确认）。
-        if any(w in text for w in ("事务", "事项", "任务", "脉络", "角色")):
+        if any(w in text for w in ("事务", "事项", "任务", "脉络", "角色", "档案")):
             return None
         if not any(w in text for w in ("忘", "删掉", "去掉", "不要了", "撤销")):
             return None
