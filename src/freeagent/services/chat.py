@@ -680,6 +680,17 @@ _PROFILE_FORGET_RE = re.compile(r"档案(?:里|中|里的)?第\s*(\d+)\s*条")
 #: 档案分组顺序：先讲人是什么样，再讲他要往哪去，最后是规矩与纠偏。
 _PROFILE_GROUPS = ("偏好", "目标", "约定", "修正")
 
+#: 「整理一下记忆 / 记忆里有什么该清理的」（V1.507）。封闭集整句 ——
+#: 交给口语版 review，不再让人去敲 /memory review。
+_MEMORY_TIDY_RE = re.compile(
+    r"^(?:帮我|给我|把)?(?:整理|清理|梳理|检查)(?:一下|下)?(?:我的)?(?:记忆|档案)(?:吧|呗|吗)?[？?。！!]?$"
+    r"|^(?:我的)?(?:记忆|档案)(?:里|中)?(?:有什么|有哪些|有没有)(?:该整理|要整理|该清理|要清理|该删|过期)(?:的)?(?:吗|嘛)?[？?。！!]?$"
+    r"|^(?:我的)?(?:记忆|档案)(?:里|中)?(?:哪些|什么)(?:该整理|该清理|好久没用了)[？?。！!]?$"
+)
+#: 「档案里第 N 条还留着」（V1.507）—— 与删除用同一份排序。
+_PROFILE_KEEP_RE = re.compile(r"档案(?:里|中|里的)?第\s*(\d+)\s*条")
+_PROFILE_KEEP_WORDS = ("还留着", "留着", "保留", "别删", "还有用", "还要")
+
 #: 只读优先路由的长度上限。
 #:
 #: 「你能做什么」的结构。**不是词表** —— 词表被下一种说法击穿
@@ -3472,6 +3483,12 @@ class ChatService:
         profile_forgot = self._profile_forget(text)
         if profile_forgot is not None:
             return profile_forgot
+        tidy = self._answer_memory_tidy(text)
+        if tidy is not None:
+            return tidy
+        profile_kept = self._profile_keep(text)
+        if profile_kept is not None:
+            return profile_kept
         if any(w in text for w in _STANDING_ASKS) and any(
             w in text for w in ("记", "规", "定")
         ):
@@ -5703,6 +5720,128 @@ class ChatService:
         return ChatReply(
             ChatReplyKind.ANSWER,
             f"删掉了：{target.content}。",
+            suggestions=("你了解我什么",),
+        )
+
+    def _answer_memory_tidy(self, text: str) -> ChatReply | None:
+        """「整理一下记忆」（V1.507）：口语版 ``/memory review``，只摆不动。
+
+        条目一律用**档案序号**指代（与 :meth:`_answer_profile` /
+        :meth:`_profile_forget` / :meth:`_profile_keep` 同一份
+        :meth:`_profile_rows`）—— 两套编号就会让人照着删错且不报错。
+        候选只摆出来，绝不自动删、不自动合并。
+        """
+        if not _MEMORY_TIDY_RE.match((text or "").strip()):
+            return None
+        entries = self._profile_entries()
+        if entries is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这一路的记忆没接上，整理不了。",
+            )
+        if not entries:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                "还没记过任何东西，没什么可整理的。",
+                suggestions=("今天该做什么",),
+            )
+        try:
+            report = self._memory.review_candidates()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【整理】候选读不出来：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "整理清单这次没读出来（记忆库统计出错），一条都没动。",
+            )
+        rows = self._profile_rows(entries)
+        number = {entry.id: i for i, entry in enumerate(rows, 1)}
+
+        def label(entry) -> str:
+            idx = number.get(entry.id)
+            return f"第 {idx} 条「{entry.content}」" if idx else f"「{entry.content}」"
+
+        lines: list[str] = []
+        if report.degraded_reason:
+            lines.append(
+                f"（{report.degraded_reason}，判断不了哪些好久没用了；"
+                "下面只看内容相近与只差一处的。）"
+            )
+        if report.candidates:
+            lines.append("好久没用到的（最久没搭理的在前）：")
+            for row in report.candidates:
+                lines.append(f"- {label(row.entry)}")
+        if report.near_duplicates:
+            lines.append("内容相近的（可能记重了，也可能一条改了另一条没改）：")
+            for pair in report.near_duplicates:
+                lines.append(
+                    f"- {label(pair.left)} 和 {label(pair.right)}，"
+                    f"相近度 {pair.similarity:.0%}"
+                )
+        if report.minimal_pairs:
+            lines.append("只差一处的（同一个框架、不同取值，改口最可能长这样）：")
+            for pair in report.minimal_pairs:
+                lines.append(
+                    f"- {label(pair.left)} 和 {label(pair.right)}，"
+                    f"首尾重合 {pair.overlap:.0%}"
+                )
+        if not lines:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"档案现在挺干净：{len(rows)} 条，没有好久没用的，"
+                "也没有内容相近或只差一处的。",
+                suggestions=("你了解我什么",),
+            )
+        lines.append(
+            "都是只摆出来，一条没动：删掉就说「删掉档案里第 N 条」；"
+            "还留着就说「档案里第 N 条还留着」（往后一阵子不再拿它来问）。"
+        )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"整理清单（共 {report.total} 条记忆）：\n" + "\n".join(lines),
+            suggestions=("你了解我什么",),
+        )
+
+    def _profile_keep(self, text: str) -> ChatReply | None:
+        """「档案里第 N 条还留着」（V1.507）：确认还在，退出一个窗口的候选。"""
+        raw = (text or "").strip()
+        m = _PROFILE_KEEP_RE.search(raw)
+        if m is None or not any(w in raw for w in _PROFILE_KEEP_WORDS):
+            return None
+        if any(w in raw for w in ("删", "忘", "去掉", "不要了", "撤销")):
+            return None  # 「删掉」归 _profile_forget
+        entries = self._profile_entries()
+        if entries is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这一路的记忆没接上，确认不了。",
+            )
+        index = int(m.group(1))
+        rows = self._profile_rows(entries)
+        if index < 1 or index > len(rows):
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "档案里没有这一条。说「你了解我什么」我把现在的列出来。",
+                suggestions=("你了解我什么",),
+            )
+        target = rows[index - 1]
+        try:
+            kept = self._memory.confirm(target.id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【档案】确认不了：%s", exc, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"这条没确认上（{type(exc).__name__}），再试一次。",
+            )
+        if kept is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "没认出来这一条，可能已经不在了。说「你了解我什么」我重新列一遍。",
+                suggestions=("你了解我什么",),
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"好，第 {index} 条还留着：「{target.content}」。"
+            "往后一阵子不再拿它来问；窗口过后要是还没用到，我还会再提。",
             suggestions=("你了解我什么",),
         )
 
