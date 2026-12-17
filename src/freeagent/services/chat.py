@@ -355,6 +355,10 @@ _WAITING_WORDS = ("等谁", "在等", "等什么", "卡住", "等候", "谁欠�
 _DAYS_LEFT_RE = re.compile(
     r"(?:这周|本周|这星期|这个星期|这个月|本月).{0,3}(?:还剩|还|剩|有).{0,2}(?:几|多少)天"
 )
+#: 「这周五是几号」「下周三是哪天」（V1.485）。
+_WEEKDAY_DATE_RE = re.compile(
+    r"^(?:请问)?(?P<scope>这|本|下|上)?(?:周|星期|礼拜)(?P<day>[一二三四五六日天])(?:是)?(?:几号|哪天|几月几号|几月几日|哪一天)[？?。]?\s*$"
+)
 _REMINDER_WORDS = ("提醒", "会不会忘", "别忘")
 #: 那条提醒响过之后、用户什么都没做（V1.368）。这个字符串**同时是判据**
 #: （见 ``_answer_fired`` 数「还没动」的条数），所以只在这里定义一次。
@@ -1739,6 +1743,17 @@ _PLAN_ASK_RE = re.compile(
 _DUE_LIST_RE = re.compile(
     r"(?:有什么|有哪些|有啥|哪些|有没有).{0,5}(?:要交|得交|该交|要交付|要截止|要到期)"
 )
+#: 「哪些事没有截止时间」「还有什么事没安排时间」（V1.486）。此前落澄清卡。
+_NO_DUE_RE = re.compile(
+    r"(?:哪些|哪几件|什么|有啥|还有啥|几件).{0,6}(?:没有|还没|没)(?:定|设)?(?:截止|deadline)"
+    r"|(?:没有|还没|没)(?:定|设)?(?:截止|deadline)(?:时间|日期|日)?的"
+)
+_NO_SLOT_RE = re.compile(
+    r"(?:哪些|哪几件|什么|有啥|还有啥|几件).{0,6}(?:没有|还没|没)(?:安排|排)(?:时间|日子|上|进)"
+    r"|(?:没有|还没|没)排(?:时间|日子)的"
+)
+#: 「周末有什么安排」「下周末呢」（V1.487）。
+_WEEKEND_RE = re.compile(r"(?P<which>下下|下|上|这|本)?(?:个)?周末")
 
 #: 声称「动过」的说法。事实里明写「还是那天」时，这些一个都不能出现。
 _MOVE_WORDS = ("原来", "改成", "改到", "挪到", "调到")
@@ -3021,6 +3036,10 @@ class ChatService:
         overdue_list = self._answer_overdue_list(stripped)
         if overdue_list is not None:
             return overdue_list
+        # 「哪些事没有截止时间 / 没安排时间」（V1.486）：此前落澄清卡。
+        _no_deadline = self._answer_no_deadline(stripped)
+        if _no_deadline is not None:
+            return _no_deadline
         # 「明天有没有撞车」（V1.477）：同刻压着两件的那几格，直接答有没有。
         clash_ask = self._answer_clash_ask(stripped)
         if clash_ask is not None:
@@ -4084,6 +4103,11 @@ class ChatService:
             return self._tag(self._answer_review(), "review")
         if any(w in text for w in _PROGRESS_WORDS):
             return self._tag(self._answer_progress(text), "progress")
+        # 「周末 / 下周末有什么安排」（V1.487）：排在「下周」之前 —— 不排，
+        # 「下周末呢」会被「下周」抢去答整周。
+        _weekend = self._answer_weekend(text)
+        if _weekend is not None:
+            return self._tag(_weekend, "weekend")
         if any(w in text for w in _NEXT_WEEK_WORDS) and any(w in text for w in _NEXT_WEEK_ASKS):
             return self._tag(self._answer_week(next_week=True), "next_week")
         # 「最近三天有什么安排」「接下来一周有什么」（V1.480）：问的是未来
@@ -5515,6 +5539,22 @@ class ChatService:
                 f"现在 {now:%H:%M}。",
                 suggestions=("今天该做什么",),
             )
+        # 「这周五是几号」「下周三是哪天」（V1.485）：此前被周视图吞成清点清单。
+        m = _WEEKDAY_DATE_RE.match(raw)
+        if m is not None:
+            from ..cli.parse import parse_date_expr
+
+            scope = m.group("scope") or ""
+            expr = f"{scope}周{m.group('day')}"
+            day = parse_date_expr(expr, self._clock.today())
+            if day is not None:
+                week = "一二三四五六日"[day.weekday()]
+                label = f"{scope}周{m.group('day')}"
+                return ChatReply(
+                    ChatReplyKind.ANSWER,
+                    f"{label}是 {day.month} 月 {day.day} 日，星期{week}。",
+                    suggestions=("今天该做什么",),
+                )
         return None
 
     def _answer_day_clock_ask(self, text: str) -> ChatReply | None:
@@ -7389,6 +7429,26 @@ class ChatService:
             (t for t in opened if t.due_time is not None),
             key=lambda t: t.due_time,
         )
+        # 「周五前有什么要交的」（V1.486）：说了哪一天之前就**只数到那天**
+        # —— 此前把周六的也念了进来（问周五，答到大后天）。
+        bound_label = ""
+        if "前" in text or "之前" in text or "以前" in text:
+            from ..cli.parse import parse_date_expr
+
+            bound = parse_date_expr(text, today)
+            if bound is not None and bound != today:
+                dated = [t for t in dated if t.due_time.date() <= bound]
+                bound_label = f"{speak_day(bound, today)}前"
+        if bound_label and not dated:
+            rest = [t for t in opened if t.due_time is not None]
+            tail = (
+                f"（手上 {len(rest)} 件有截止，都在之后）" if rest else ""
+            )
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{bound_label}没有要交的。{tail}",
+                suggestions=("我最近有什么要交的", "今天该做什么"),
+            )
         if not dated:
             if not opened:
                 return ChatReply(
@@ -7409,7 +7469,7 @@ class ChatService:
         more = "" if len(dated) <= 5 else f"\n另有 {len(dated) - 5} 件。"
         return ChatReply(
             ChatReplyKind.ANSWER,
-            f"要交的有 {len(dated)} 件（按截止早晚）：\n" + "\n".join(lines) + more,
+            f"{bound_label}要交的有 {len(dated)} 件（按截止早晚）：\n" + "\n".join(lines) + more,
             items=tuple(self._detail_item(t) for t in dated[:5]),
             suggestions=("今天该做什么", "这周我得盯哪几件事"),
         )
@@ -7467,6 +7527,42 @@ class ChatService:
             + more,
             items=tuple(self._detail_item(t) for t in late[:5]),
             suggestions=("今天该做什么", "我最近有什么要交的"),
+        )
+
+    def _answer_no_deadline(self, text: str) -> ChatReply | None:
+        """「哪些事没有截止时间」「还有什么事没安排时间」（V1.486）。
+
+        真机都落澄清卡。两问分开答：没有截止 = ``due_time is None``；没排
+        日子 = ``scheduled_for is None``。空的结果也要说清口径（「手上 N 件
+        都定了截止」而不是一句「没有」）。
+        """
+        if _NO_SLOT_RE.search(text) is not None:
+            label, miss = "没排日子", "scheduled_for"
+        elif _NO_DUE_RE.search(text) is not None:
+            label, miss = "没有截止时间", "due_time"
+        else:
+            return None
+        opened = list(self._repo.list_open())
+        bare = [t for t in opened if getattr(t, miss) is None]
+        if not bare:
+            if not opened:
+                return ChatReply(
+                    ChatReplyKind.ANSWER,
+                    "手上还没事，也就没有没定时间的 —— 要办什么说一句，我记上。",
+                    suggestions=("记一件事", "今天该做什么"),
+                )
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"没有漏定的 —— 手上 {len(opened)} 件都定了。",
+                suggestions=("今天该做什么", "全部未结束的事"),
+            )
+        lines = [f"· {t.title}" for t in bare[:5]]
+        more = "" if len(bare) <= 5 else f"\n另有 {len(bare) - 5} 件。"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{label}的有 {len(bare)} 件：\n" + "\n".join(lines) + more,
+            items=tuple(self._detail_item(t) for t in bare[:5]),
+            suggestions=("今天该做什么", "全部未结束的事"),
         )
 
     def _answer_clash_ask(self, text: str) -> ChatReply | None:
@@ -8008,6 +8104,45 @@ class ChatService:
             items=tuple(self._detail_item(t) for t in tasks),
             suggestions=("今天该做什么", "哪条最该先做"),
             facts=tuple(facts),
+        )
+
+    def _answer_weekend(self, text: str) -> ChatReply | None:
+        """「周末有什么安排」「下周末呢」（V1.487）。
+
+        真机两句都答错了：「周末有什么安排」落今天视图；「下周末呢」被
+        「下周」抢去答了整周（还把周一的念出来）。周末是周六+周日两天。
+        """
+        m = _WEEKEND_RE.search(text)
+        if m is None or not any(a in text for a in _TOMORROW_ASKS):
+            return None
+        if any(w in text for w in _RESCHEDULE_WORDS):
+            return None
+        today = self._clock.today()
+        mon = today - timedelta(days=today.weekday())
+        which = m.group("which") or "这"
+        if which in ("上", "下下"):
+            return None
+        base = mon + timedelta(days=7 if which == "下" else 0)
+        sat, sun = base + timedelta(days=5), base + timedelta(days=6)
+        start = max(sat, today) if which != "下" else sat
+        label = "下周末" if which == "下" else "这个周末"
+        tasks = self._repo.list_open_between(start, sun)
+        span = f"{self._day_words(sat)}到 {self._day_words(sun)}"
+        if not tasks:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{label}（{span}）没有排进来的事 —— 好好歇着。",
+                suggestions=("这周有什么安排", "下周有什么安排"),
+            )
+        lines = [
+            f"{i}. {self._day_words(t.scheduled_for)}　{t.title}"
+            for i, t in enumerate(tasks, 1)
+        ]
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{label}（{span}）有 {len(tasks)} 件：\n" + "\n".join(lines),
+            items=tuple(self._detail_item(t) for t in tasks),
+            suggestions=("下周有什么安排", "今天该做什么"),
         )
 
     def _answer_month(self, text: str) -> ChatReply:

@@ -365,6 +365,11 @@ def is_question_like(text: str) -> bool:
 
 #: 「把 X …完 / 掉 / 一下」——有补语的在干活（V1.475）。
 _HANDWORK_TAIL_RE = re.compile(r"(?:完|完事|掉|一下|一遍)$")
+#: 「帮我看看今天 / 给我查一下这周」（V1.484）：是来要一个视图，不是干活。
+#: 此前「看」撞上动词表 → query_shaped 判 False → 整句落到「放到哪条脉络？」
+_LOOK_AT_TIME_RE = re.compile(
+    r"(?:帮我|给我|替我|帮忙)?(?:看|查|翻)(?:看|一下|一眼|下)?(?:今天|明天|后天|这周|本周|下周|本月|这个月|现在|眼下|手头)"
+)
 
 
 def query_shaped(text: str) -> bool:
@@ -390,6 +395,10 @@ def query_shaped(text: str) -> bool:
     # 一下」这种补语句尾，算要干活，不是来要视图。
     if "把" in text and _HANDWORK_TAIL_RE.search(text.rstrip("。.！! ")):
         return False
+    # 「帮我看看今天」：看的是**哪段日子**，不是在要一份材料（V1.484）。
+    # 排在动词表之前 —— 「看」本身在动词表里，不先认就永远到不了下面。
+    if _LOOK_AT_TIME_RE.search(text):
+        return True
     if any(n in text for n in _NEGATED_DONE) and any(c in text for c in _COUNT_ASKS):
         # 「剩下几件没做」：剥掉「没做」再判 —— 剩下的「剩下几件」里没有动作。
         # 不剥就永远判成 False（「做」是动词表里的子串），这句就没救了。
