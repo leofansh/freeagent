@@ -69,3 +69,30 @@ class TestDueWhen:
             assert len(app.tasks.list_open()) == before
         finally:
             app.close()
+
+
+class TestDueWhenByCoreWord:
+    """V1.474：带壳的标题只说了芯（「周报什么时候交」），也要认得出那一件。"""
+
+    def test_带壳标题说芯也认(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "e.db")
+        try:
+            app.chat.respond("这周五前把跟张总的合同条款逐条过完")
+            app.chat.respond("明天下午三点跟财务对报价单")
+            reply = app.chat.respond("合同什么时候交")
+            assert reply.kind.value == "answer", reply.text
+            assert "合同" in reply.text
+            assert "哪一件" not in reply.text, reply.text
+            assert "报价单" not in reply.text
+        finally:
+            app.close()
+
+    def test_对上两字的不止一条仍问(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "f.db")
+        try:
+            app.chat.respond("这周五前把跟张总的合同条款逐条过完")
+            app.chat.respond("明天下午三点跟财务对合同报价")
+            reply = app.chat.respond("合同什么时候交")
+            assert "哪一件" in reply.text, reply.text
+        finally:
+            app.close()

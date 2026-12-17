@@ -1682,6 +1682,20 @@ def gap_for(words: str) -> str:
     return space_before(words)
 
 
+#: 「哪些事已经过期了」（V1.473）—— 问句 + 过期/逾期/超时。
+_OVERDUE_LIST_RE = re.compile(
+    r"(?:哪些|哪几件|什么|有啥|还有啥|几件).{0,4}(?:过期|逾期|超时)"
+    r"|(?:过期|逾期|超时)的(?:有哪些|有什么|是哪几件|是哪些|呢|吗)"
+)
+#: 「明天几点开会」（V1.472）—— 整句：day 词（可省）+ 几点 + 开会/有事/有会。
+#: 问的是**那一天排着什么**，落在 `_answer_on_day` 里，别让它掉澄清。
+_DAY_CLOCK_ASK_RE = re.compile(
+    r"^(?:请问|问一下)?\s*"
+    r"(?P<day>今天|明天|后天|大后天|下周[一二三四五六日天]?|本周[一二三四五六日天]?"
+    r"|这周|周[一二三四五六日天])?\s*"
+    r"几点\s*(?:开会|有会|有事|有安排|出发)?\s*(?:啊|呀|呢)?\s*[?？。!！]*$"
+)
+
 #: 「帮我排一下明天」（V1.471）—— **整句**匹配：动词 + 一下 + 只有时间词，
 #: 后面不再跟具体事由（跟了就是一项真差事，交给记事的路线）。
 _PLAN_ASK_RE = re.compile(
@@ -2976,6 +2990,10 @@ class ChatService:
         due_list = self._answer_due_list(stripped)
         if due_list is not None:
             return due_list
+        # 「哪些事已经过期了」（V1.473）：**按全库**念过了截止还没动的，不只今天。
+        overdue_list = self._answer_overdue_list(stripped)
+        if overdue_list is not None:
+            return overdue_list
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -3117,6 +3135,10 @@ class ChatService:
         clock_ask = self._answer_clock_ask(text)
         if clock_ask is not None:
             return clock_ask
+        # 「明天几点开会」（V1.472）：day 词 + 几点，问的是那一天的排期。
+        day_clock = self._answer_day_clock_ask(text)
+        if day_clock is not None:
+            return day_clock
         # 「今天就这样，我先走了」（V1.414）：排在模型之前。模型面对收工语
         # 会挑一个视图作答（真机里被答成「手上没有未结束的」），而一句收工
         # 该拿到的是**今天做成了什么、明天先动哪件**。
@@ -5424,6 +5446,26 @@ class ChatService:
             )
         return None
 
+    def _answer_day_clock_ask(self, text: str) -> ChatReply | None:
+        """「明天几点开会」（V1.472）—— 问的是那一天排着什么，答那一天。
+
+        真机落到澄清卡（「你是要记一件事，还是想看点什么？」）。日子词可省
+        （「几点开会」= 今天）；解析日期与别处**同一份** ``parse_date_expr``。
+        """
+        m = _DAY_CLOCK_ASK_RE.match((text or "").strip())
+        if m is None:
+            return None
+        day = self._clock.today()
+        word = m.group("day")
+        if word:
+            from ..cli.parse import parse_date_expr
+
+            parsed = parse_date_expr(word, self._clock.today())
+            if parsed is None:
+                return None
+            day = parsed
+        return self._tag(self._answer_on_day(day), "day")
+
     def _answer_today(self) -> ChatReply:
         view = self._today.view()        # 顺延仍在这里触发
         if not view.items:
@@ -6745,6 +6787,12 @@ class ChatService:
                 hit = [t for t in opened if any(w in t.title for w in who)]
                 if len(hit) == 1:
                     target = hit[0]
+        if target is None:
+            # 带壳的标题（「这周五前把周报写完」）只被说了芯（「周报」）：
+            # 连续对上 2 个字就算点到，仍只认唯一（V1.474）。
+            loose = [t for t in opened if _longest_shared_run(t.title, text) >= 2]
+            if len(loose) == 1:
+                target = loose[0]
         if target is None and len(opened) == 1:
             target = opened[0]
         if target is None:
@@ -7262,6 +7310,61 @@ class ChatService:
             f"要交的有 {len(dated)} 件（按截止早晚）：\n" + "\n".join(lines) + more,
             items=tuple(self._detail_item(t) for t in dated[:5]),
             suggestions=("今天该做什么", "这周我得盯哪几件事"),
+        )
+
+    def _answer_overdue_list(self, text: str) -> ChatReply | None:
+        """「哪些事已经过期了」（V1.473）—— 全库**过了截止还没结束**的那几条。
+
+        真机落到澄清卡。与「漏了什么」（只看今天那屏）不同：这一句问的是
+        全库的，跨天也要念出来（周一忘了交的预算，周三问也要在）。
+        """
+        if _OVERDUE_LIST_RE.search(text) is None:
+            return None
+        now = self._clock.now()
+        today = self._clock.today()
+        opened = list(self._repo.list_open())
+        late = sorted(
+            (
+                t
+                for t in opened
+                if (t.due_time or t.reminder_time) is not None
+                and (t.due_time or t.reminder_time) < now
+            ),
+            key=lambda t: t.due_time or t.reminder_time,
+        )
+        if not late:
+            if not opened:
+                return ChatReply(
+                    ChatReplyKind.ANSWER,
+                    "手上还没事，也就没有过期的 —— 要办什么说一句，我记上。",
+                    suggestions=("记一件事", "今天该做什么"),
+                )
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"没有过期的 —— 手上 {len(opened)} 件都没过截止。",
+                suggestions=("今天该做什么", "我最近有什么要交的"),
+            )
+        lines: list[str] = []
+        for t in late[:5]:
+            due = t.due_time or t.reminder_time
+            delta = now - due
+            if delta.days >= 1:
+                ago = f"过了 {delta.days} 天"
+            elif delta.seconds >= 3600:
+                ago = f"过了 {delta.seconds // 3600} 小时"
+            else:
+                ago = f"过了 {max(1, delta.seconds // 60)} 分钟"
+            lines.append(
+                f"· {speak_day(due.date(), today)} {due:%H:%M}　{t.title}（{ago}）"
+            )
+        more = "" if len(late) <= 5 else f"\n另有 {len(late) - 5} 件。"
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"已经过了截止时间的有 {len(late)} 件（过最久的排前面）：\n"
+            + "\n".join(lines)
+            + more,
+            items=tuple(self._detail_item(t) for t in late[:5]),
+            suggestions=("今天该做什么", "我最近有什么要交的"),
         )
 
     def _answer_first(self) -> ChatReply | None:

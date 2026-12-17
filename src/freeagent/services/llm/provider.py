@@ -363,6 +363,10 @@ def is_question_like(text: str) -> bool:
     return read_intent(text) is InputIntent.QUESTION
 
 
+#: 「把 X …完 / 掉 / 一下」——有补语的在干活（V1.475）。
+_HANDWORK_TAIL_RE = re.compile(r"(?:完|完事|掉|一下|一遍)$")
+
+
 def query_shaped(text: str) -> bool:
     """这句像**在要一个视图**，而不是**在要求做某事**。
 
@@ -379,6 +383,12 @@ def query_shaped(text: str) -> bool:
        建错事务更糟 —— 它会**无声无息地没发生**。
     """
     if _looks_like_mutation(text):
+        return False
+    # 「这周五前把合同条款过完」（V1.475）：**「把」字干活句**。动词表里
+    # 没有「过」，12 字以内落进「这周」视图 —— 他交代的事被答成一句
+    # 「这周没有排进来的事」，**无声无息地没记上**。凡「把 X …完/掉/
+    # 一下」这种补语句尾，算要干活，不是来要视图。
+    if "把" in text and _HANDWORK_TAIL_RE.search(text.rstrip("。.！! ")):
         return False
     if any(n in text for n in _NEGATED_DONE) and any(c in text for c in _COUNT_ASKS):
         # 「剩下几件没做」：剥掉「没做」再判 —— 剩下的「剩下几件」里没有动作。
