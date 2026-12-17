@@ -238,6 +238,8 @@ _TOMORROW_ASKS = (
 #: 里也有「下周」—— 那是改期，不该被答成一屏清单。
 _NEXT_WEEK_WORDS = ("下周", "下星期", "下礼拜")
 _NEXT_WEEK_ASKS = ("安排", "有什么", "空", "忙", "几件", "都有", "吗", "呢", "吧")
+#: 「这个月 / 下个月」（V1.478）：月粒度不能拿今天视图去糊。
+_MONTH_SCOPE_RE = re.compile(r"这个月|本月|下个月|下月")
 
 #: 「总结一下这周」要的是**一段话**，不是又一张清单（V1.378）。
 #:
@@ -5186,6 +5188,10 @@ class ChatService:
         # 两个调用点（规则链 + dispatch）就都受保护，不会一处挡一处漏。
         if any(w in text for w in _RESCHEDULE_WORDS):
             return None
+        # 「这个月有什么安排」「下个月有什么安排」（V1.478）：问的是**整月**，
+        # 此前落进今天视图（「今天就一件…」）。周有周视图，月不能拿今天糊。
+        if _MONTH_SCOPE_RE.search(text) is not None:
+            return self._answer_month(text)
         today = self._clock.today()
         day = parse_date_expr(text, today)
         if day is None or day == today:
@@ -7917,6 +7923,55 @@ class ChatService:
             facts=tuple(facts),
         )
 
+    def _answer_month(self, text: str) -> ChatReply:
+        """「这个月有什么安排」「下个月有什么安排」（V1.478）。
+
+        周视图有 ``_answer_week``，月此前没有 —— 两句都落进今天视图（「今天
+        就一件…」），屏幕上看着像答对了：确实有事，只是那是一个月的。
+        """
+        today = self._clock.today()
+        if re.search(r"下个月|下月", text):
+            first = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+            label = "下个月"
+        else:
+            first = today.replace(day=1)
+            label = "这个月"
+        nxt = (first + timedelta(days=32)).replace(day=1)
+        end = nxt - timedelta(days=1)
+        tasks = self._repo.list_open_between(first, end)
+        span = f"{self._day_words(first)}到 {self._day_words(end)}"
+        head = f"{label}（{span}）"
+        if not tasks:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{head}没有排进来的事。要不要现在定两件？",
+                suggestions=("今天该做什么", "下周有什么安排"),
+                facts=((label, f"{self._day_words(first)} 到 {self._day_words(end)}"), ("几件", "0 件")),
+            )
+        lines = [
+            f"{i}. {self._day_words(task.scheduled_for)}　{task.title}"
+            + (
+                f"（截止{self._day_words(task.due_time.date())}）"
+                if task.due_time is not None
+                and task.due_time.date() != task.scheduled_for
+                else ""
+            )
+            for i, task in enumerate(tasks, 1)
+        ]
+        facts: list[tuple[str, str]] = [
+            (label, f"{self._day_words(first)} 到 {self._day_words(end)}"),
+            ("几件", f"{len(tasks)} 件"),
+        ]
+        for i, task in enumerate(tasks, 1):
+            facts.append((f"第 {i} 件", f"{self._day_words(task.scheduled_for)}　{task.title}"))
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{head}有 {len(tasks)} 件：\n" + "\n".join(lines),
+            items=tuple(self._detail_item(t) for t in tasks),
+            suggestions=("今天该做什么", "下周有什么安排"),
+            facts=tuple(facts),
+        )
+
     def _unscheduled_next_week(self) -> list:
         """没排日子、但标题里明说了「下周」的那几条（V1.377）。
 
@@ -8090,6 +8145,15 @@ class ChatService:
             and any(w in text for w in _week_scope)
         ):
             return self._answer_free_week(
+                next_week=any(w in text for w in _NEXT_WEEK_WORDS)
+            )
+        # 「这周哪天最忙」（V1.479）：问的是哪天事最多，此前落进周视图清点。
+        if (
+            any(w in text for w in _asks_span)
+            and any(w in text for w in ("最忙", "最满", "事最多"))
+            and any(w in text for w in _week_scope)
+        ):
+            return self._answer_busy_week(
                 next_week=any(w in text for w in _NEXT_WEEK_WORDS)
             )
         if not any(w in text for w in _FREE_MARKS):
@@ -8277,6 +8341,57 @@ class ChatService:
                 suggestions=("今天该做什么", "下周有什么安排"),
             ),
             "free",
+        )
+
+    def _answer_busy_week(self, *, next_week: bool) -> ChatReply:
+        """「这周哪天最忙」「下周哪天最满」（V1.479）—— 答那一天，附上事由。
+
+        与 :meth:`_answer_free_week` 是同一个问题的两面：那面问空，这面问满。
+        """
+        today = self._clock.today()
+        if next_week:
+            start = today + timedelta(days=7 - today.weekday())
+            end = start + timedelta(days=6)
+            span_label = "下周"
+        else:
+            start = today
+            end = today + timedelta(days=6 - today.weekday())
+            span_label = "这周剩下"
+        span = f"{self._day_words(start)}到{' ' if self._day_words(end)[:1].isdigit() else ''}{self._day_words(end)}"
+        opened = list(self._repo.list_open())
+        busy: list[tuple[date, list[Task]]] = []
+        for offset in range((end - start).days + 1):
+            day = start + timedelta(days=offset)
+            on_day = [t for t in opened if t.scheduled_for == day]
+            if on_day:
+                busy.append((day, on_day))
+        if not busy:
+            return self._tag(
+                ChatReply(
+                    ChatReplyKind.ANSWER,
+                    f"{span_label}（{span}）哪天都不忙 —— 一件都没排。",
+                    suggestions=("今天该做什么", "下周有什么安排"),
+                ),
+                "busy",
+            )
+        top = max(len(tasks) for _day, tasks in busy)
+        winners = [(day, tasks) for day, tasks in busy if len(tasks) == top]
+        names = "、".join(self._day_words(day) for day, _tasks in winners)
+        if len(winners) == 1:
+            body = (
+                f"{span_label}（{span}）最忙的是{names}（{top} 件）："
+                + "、".join(t.title for t in winners[0][1][:4])
+            )
+        else:
+            body = f"{span_label}（{span}）最忙的是{names}，各 {top} 件。"
+        return self._tag(
+            ChatReply(
+                ChatReplyKind.ANSWER,
+                body,
+                items=tuple(self._detail_item(t) for _day, tasks in winners for t in tasks),
+                suggestions=("今天该做什么", "下周有什么安排"),
+            ),
+            "busy",
         )
 
     def _answer_prepare(self, text: str) -> ChatReply | None:
