@@ -96,3 +96,23 @@ class TestDueWhenByCoreWord:
             assert "哪一件" in reply.text, reply.text
         finally:
             app.close()
+
+
+class TestNamedBeatsContext:
+    """V1.493：句子里点了名的先说话，别拿上一屏那条答（评测抓到的静默答错）。"""
+
+    def test_刚改期过别条_再问周报到期别答成上一条(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "g.db")
+        try:
+            call = app.chat.respond("明天下午三点给张总回电话")
+            work = app.roles.create("周报组")
+            app.tasks.create("销售周报", [work.id])
+            reply = app.chat.respond(
+                "销售周报什么时候到期",
+                context_ids=(call.task_id,) if call.task_id else (),
+            )
+            assert reply.kind.value == "answer", reply.text
+            assert "销售周报" in reply.text, reply.text
+            assert "回电话" not in reply.text, reply.text
+        finally:
+            app.close()

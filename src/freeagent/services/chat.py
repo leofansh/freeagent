@@ -6981,14 +6981,14 @@ class ChatService:
         opened = list(self._repo.list_open())
         by_id = {t.id: t for t in opened}
         target = None
-        for task_id in context_ids:
-            if task_id in by_id:
-                target = by_id[task_id]
-                break
-        if target is None:
-            named = [t for t in opened if _shares_enough(text, t.title)]
-            if len(named) == 1:
-                target = named[0]
+        # **点了名的先说话**（V1.493）：真机「销售周报什么时候到期」紧接在
+        # 刚改期过「给张总回电话」之后问，上一屏 context_ids 指着回电话 ——
+        # 先看 context 就答成了「回电话排在周五」，把问的那条「销售周报」晾在
+        # 一边，且不报错。标题名 → 人名 → 松散长片段的顺序与下面原判据一致，
+        # 任一命中唯一即止；都没命中才退回上一屏指着的那条。
+        named = [t for t in opened if _shares_enough(text, t.title)]
+        if len(named) == 1:
+            target = named[0]
         if target is None:
             # 「张总那件什么时候到期」：标题是「跟张总过一下合同」，共同连续
             # 只有两个字，`_shares_enough` 的「不少于标题一半」够不着 —— 但带
@@ -7010,6 +7010,11 @@ class ChatService:
             loose = [t for t in opened if _longest_shared_run(t.title, text) >= 2]
             if len(loose) == 1:
                 target = loose[0]
+        if target is None:
+            for task_id in context_ids:
+                if task_id in by_id:
+                    target = by_id[task_id]
+                    break
         if target is None and len(opened) == 1:
             target = opened[0]
         if target is None:
