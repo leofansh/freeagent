@@ -39,7 +39,7 @@ V1.300 让终端开工时说一句「N 件在拖 —— 最久的是……」；
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import date, timedelta
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +48,111 @@ __all__ = ["upfront_line", "UPFRONT_KEY_PREFIX"]
 #: ``daily_digests.day`` 里的用途前缀。老行（纯日期）归每日总览，
 #: 新行按用途分开写，免得两件事互相吞掉当天的唯一一次机会。
 UPFRONT_KEY_PREFIX = "upfront:"
+
+#: 降频门槛（V1.508）：连续这么多次开口都没听到回音，就开始隔天说。
+CADENCE_REDUCE_AFTER = 3
+#: 连续这么多次没回音，改成每周说一次。
+CADENCE_SLOW_AFTER = 7
+#: 降频后隔几天说一次 / 再降后隔几天说一次。
+CADENCE_SLOW_EVERY = 3
+CADENCE_CALM_EVERY = 7
+#: 最多往回数多少个开口日。
+CADENCE_LOOKBACK = 14
+#: 系统自己写的记录不算「回音」：提醒到点、顺延都不是 CEO 搭话。
+_SYSTEM_RECORD_TYPES = ("reminder_fired", "rollover")
+
+
+def _activity_on(app, day: date) -> bool | None:
+    """那天 CEO 有没有搭话/动过手。``None`` = 读不出来（当没降频）。"""
+    conn = getattr(app, "conn", None)
+    if conn is None:
+        return None
+    d = day.isoformat()
+    try:
+        turn = conn.execute(
+            "SELECT 1 FROM conversation_turns WHERE role = 'user'"
+            " AND substr(created_at, 1, 10) = ? LIMIT 1",
+            (d,),
+        ).fetchone()
+        if turn is not None:
+            return True
+        marks = ",".join("?" for _ in _SYSTEM_RECORD_TYPES)
+        rec = conn.execute(
+            f"SELECT 1 FROM task_records WHERE substr(ts, 1, 10) = ?"
+            f" AND type NOT IN ({marks}) LIMIT 1",
+            (d, *_SYSTEM_RECORD_TYPES),
+        ).fetchone()
+        return rec is not None
+    except Exception as exc:  # noqa: BLE001 —— 读不出来不降频、也不拦话
+        log.info("【上门】查不到那天有没有回音：%s", exc)
+        return None
+
+
+def _spoken_days(app) -> list[date] | None:
+    """历次上门开口的日期（``upfront:`` 占坑行），升序。"""
+    repo = getattr(app, "daily_digests", None)
+    lister = getattr(repo, "list_prefix", None)
+    if lister is None:
+        return None
+    try:
+        keys = lister(UPFRONT_KEY_PREFIX)
+    except Exception as exc:  # noqa: BLE001
+        log.info("【上门】历次开口读不出来（不降频）：%s", exc)
+        return None
+    days: list[date] = []
+    for key in keys:
+        raw = str(key)[len(UPFRONT_KEY_PREFIX):]
+        try:
+            days.append(date.fromisoformat(raw))
+        except ValueError:
+            log.info("【上门】认不出的占坑键：%s", key)
+    return sorted(days)
+
+
+def _unanswered_streak(app, today: date) -> int:
+    """往回数：最近连续几次开口之后都没听到回音。"""
+    days = _spoken_days(app) or []
+    before = [d for d in days if d < today][-CADENCE_LOOKBACK:]
+    streak = 0
+    for day in reversed(before):
+        active = _activity_on(app, day)
+        if active is None or active:
+            break
+        streak += 1
+    return streak
+
+
+def _cadence_gate(app, moment) -> tuple[bool, str]:
+    """降频闸：返回 ``(今天先别说, 要附在话尾的说明)``（V1.508）。
+
+    规则：连续 3 次开口没回音 → 隔 3 天说一次；连续 7 次 → 每周一次；
+    今天只要 CEO 搭过话（对话或动过事务）就当场恢复每天。读不到历史/活动
+    记录时一律不降频（保守：宁可多说一次，也不能悄悄不说）。
+    """
+    today = moment.date()
+    if _activity_on(app, today):
+        return False, ""
+    streak = _unanswered_streak(app, today)
+    if streak >= CADENCE_SLOW_AFTER:
+        spacing = CADENCE_CALM_EVERY
+    elif streak >= CADENCE_REDUCE_AFTER:
+        spacing = CADENCE_SLOW_EVERY
+    else:
+        return False, ""
+    days = _spoken_days(app) or []
+    before = [d for d in days if d < today]
+    last = before[-1] if before else None
+    if last is not None and (today - last).days < spacing:
+        log.info(
+            "【上门】降频中：已连续 %s 次没听到回音，隔 %s 天说一次（上次 %s）",
+            streak, spacing, last.isoformat(),
+        )
+        return True, ""
+    note = (
+        f"（这几回上门汇报没听到您回音，我先隔 {spacing} 天说一次；"
+        "回我一句就恢复每天。）"
+    )
+    return False, note
 
 
 def _previous_overdue(app) -> int | None:
@@ -166,7 +271,16 @@ def upfront_line(app) -> str:
         due = _due_button(app)
         if due is None:
             return ""
-        return _say_about_due(app, due, moment)
+        hold, note = _cadence_gate(app, moment)
+        if hold:
+            return ""
+        line = _say_about_due(app, due, moment)
+        return f"{line}{note}" if line else ""
+
+    # 降频闸（V1.508）：连续几次没听到回音就先隔几天说一次；今天搭过话就当场恢复。
+    hold, note = _cadence_gate(app, moment)
+    if hold:
+        return ""
 
     # 占坑在「决定要说」之后、算细节之前：算细节失败也照说一句「判不了」，
     # 否则统计坏掉的那天会每开一次终端就重复一次错误。
@@ -186,4 +300,5 @@ def upfront_line(app) -> str:
     return (
         f"先报一句（今天说这一次）：{len(targets)} 件在拖{delta} —— "
         f"最久的是「{first.task.title}」，{doing}，{first.elapsed}{tail}。"
+        f"{note}"
     )

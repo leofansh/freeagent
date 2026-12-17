@@ -1547,6 +1547,18 @@ class DailyDigestRepo(_RepoBase):
             )
             return cur.rowcount > 0
 
+    def list_prefix(self, prefix: str) -> list[str]:
+        """按用途前缀取已占的键（V1.508：``upfront:`` 的历次开口日期）。
+
+        只读；给「主动上门按回应降频」数连续几次没听到回音用。与
+        ``already_sent`` 同一张表，不新增状态。
+        """
+        rows = self._conn.execute(
+            "SELECT day FROM daily_digests WHERE day LIKE ? ORDER BY day",
+            (f"{prefix}%",),
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
     def release(self, day: str) -> None:
         """退坑（V1.233）：推送没送达时删掉当天的令牌，下一轮还能再推。
 
