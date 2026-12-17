@@ -3042,6 +3042,18 @@ class ChatService:
             return None
         if is_delete_request(stripped):
             return self._refuse_delete(stripped, context_ids)
+        # 一句话两步 / 两句（V1.498/499）：必须排在 snooze_move 之前 ——
+        # 「提前半小时提醒我」会被 snooze_move 读成「这次推到 09:00 再叫」，
+        # 模型在时它先命中，一句记事就变成了改提醒。
+        looped = self._reschedule_then_remind(stripped, context_ids)
+        if looped is not None:
+            return looped
+        looped = self._record_then_remind(stripped, context_ids)
+        if looped is not None:
+            return looped
+        looped = self._compound_commands(stripped, context_ids)
+        if looped is not None:
+            return looped
         # 停用 / 换周期也在模型之前（V1.359）：模型的视野里没有库里那条
         # 规则，它可以回得很像，却没有任何地方能落到 ``reminder_rule`` 上。
         moved = self.recurring_move(stripped, context_ids=context_ids)
@@ -3252,10 +3264,6 @@ class ChatService:
         watch = self._answer_watch(stripped)
         if watch is not None:
             return watch
-        # 一句话两步：「改到某时，提前 N 提醒我」（V1.498 薄循环）。
-        looped = self._reschedule_then_remind(stripped, context_ids)
-        if looped is not None:
-            return looped
         # 「标完成」碰到一条带周期的，也不进模型（V1.363）：模型看不见那条
         # 规则，它会回「标完成了：看日报」—— 而用户要的是「这次算完、
         # 明天照叫」。这类句子的裁决同样只依赖规则。
@@ -5740,10 +5748,28 @@ class ChatService:
     )
 
     @staticmethod
-    def _remind_offset_minutes(num: str, unit: str | None) -> int | None:
-        table = {"半": 0.5, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-                 "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-        n = float(num) if (num.isascii() and num.isdigit()) else table.get(num)
+    def _cn_int(num: str) -> float | None:
+        """中文/阿拉伯数字 → 数（V1.499：补「二十」「十五」「二十五」这类）。"""
+        if num.isascii() and num.isdigit():
+            return float(num)
+        digits = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                  "六": 6, "七": 7, "八": 8, "九": 9}
+        if num == "半":
+            return 0.5
+        if num in digits:
+            return float(digits[num])
+        if "十" in num:
+            left, _, right = num.partition("十")
+            tens = digits.get(left, 1) if left else 1
+            ones = digits.get(right, 0) if right else 0
+            if (left and left not in digits) or (right and right not in digits):
+                return None
+            return float(tens * 10 + ones)
+        return None
+
+    @classmethod
+    def _remind_offset_minutes(cls, num: str, unit: str | None) -> int | None:
+        n = cls._cn_int(num)
         if n is None or n <= 0:
             return None
         per = {"分钟": 1, None: 1, "小时": 60, "钟头": 60, "天": 1440}[unit]
@@ -5758,7 +5784,15 @@ class ChatService:
         改期成了、提醒没设成（比如算出来那个时刻已经过了）也**不回滚改期**，
         而是如实说「改期已完成、提醒没设成、为什么」—— 出了意外直接告诉 CEO。
         """
-        m = self._REMIND_AFTER_MOVE_RE.search(text.strip())
+        raw = text.strip()
+        # 语序两种都认（V1.499）：「提前半小时提醒我」/「提醒我提前半小时」。
+        raw = re.sub(
+            r"提醒我\s*((?:提前|预先|事先)\s*[0-9一二两三四五六七八九十半]+\s*"
+            r"(?:分钟|小时|钟头|天)?\s*前?)",
+            r"\1提醒我",
+            raw,
+        )
+        m = self._REMIND_AFTER_MOVE_RE.search(raw)
         if m is None:
             return None
         offset = self._remind_offset_minutes(m.group("num"), m.group("unit"))
@@ -5827,6 +5861,210 @@ class ChatService:
             text_out,
             items=(self._detail_item(task),) if task is not None else (),
             task_id=task.id if task is not None else None,
+            route="loop",
+        )
+
+    #: 记事 + 提前提醒（V1.499）：「记一下明天下午三点跟张总对预算，提前半小时提醒我」。
+    _RECORD_THEN_REMIND_RE = re.compile(
+        r"^\s*(?P<first>[^，,。]{2,48}?)\s*[，,]\s*(?:并且|并|再|顺便|然后)?\s*"
+        r"(?:(?:提前|预先|事先)\s*(?P<num>[0-9一二两三四五六七八九十半]+)\s*"
+        r"(?P<unit>分钟|小时|钟头|天)?\s*(?:前)?(?:提醒我|叫我|通知我)"
+        r"|提醒我\s*(?:提前|预先|事先)?\s*(?P<num2>[0-9一二两三四五六七八九十半]+)\s*"
+        r"(?P<unit2>分钟|小时|钟头|天)?\s*前?)\s*$"
+    )
+    _RECORD_TIME_RE = re.compile(
+        r"明天|今天|后天|大后天|下周|这周|周[一二三四五六日]|[0-9一二三四五六七八九十]+点|"
+        r"上午|下午|晚上|中午|早上|[:：]"
+    )
+
+    def _record_then_remind(
+        self, text: str, context_ids: Sequence[str]
+    ) -> ChatReply | None:
+        """薄循环用例 2：「记一件带时间的事，提前 N 提醒我」（V1.499）。
+
+        第一步走常规记事（与单句完全同一条路），第二步按那一条的截止/排期
+        算提前量；记事成了、提醒没设成也如实说（不回滚记事）。
+        """
+        m = self._RECORD_THEN_REMIND_RE.search(text.strip())
+        if m is None:
+            return None
+        first = m.group("first").strip()
+        if re.match(r"^(?:把|将)", first):
+            return None  # 改期句另有去处
+        if not self._RECORD_TIME_RE.search(first) and not re.match(
+            r"^记一下|^记下|^帮我记", first
+        ):
+            return None  # 不像在记事，不抢（「把…」另有去处）
+        num = m.group("num") or m.group("num2") or ""
+        unit = m.group("unit") or m.group("unit2")
+        offset = self._remind_offset_minutes(num, unit)
+        if offset is None:
+            return None
+        state: dict[str, Any] = {}
+        first_reply: list[ChatReply] = []
+
+        def do_record(arg: Any) -> tuple[bool, str, Any]:
+            reply = self._respond_inner(arg, context_ids=context_ids)
+            if reply.kind is not ChatReplyKind.RECORDED:
+                # 「记一下跟王总吃饭」不带时间会被问「记一件还是看点什么」；
+                # 去掉「记一下」再试一次，与单句「跟王总吃饭」同路。
+                bare = re.sub(
+                    r"^\s*(?:帮我)?(?:记一下|记下|记个)\s*[:：]?\s*", "", arg
+                )
+                if bare and bare != arg:
+                    reply = self._respond_inner(bare, context_ids=context_ids)
+            if reply.kind is not ChatReplyKind.RECORDED:
+                return False, (reply.text.splitlines() or ["没记上"])[0], None
+            task_id = reply.task_id
+            if not task_id and reply.items:
+                task_id = reply.items[0].task_id
+            task = self._repo.get(task_id) if task_id else None
+            if task is None:
+                return False, "记下了但读不回那一条", None
+            state["task_id"] = task.id
+            first_reply.append(reply)
+            return True, reply.text, task.id
+
+        def do_remind(arg: Any) -> tuple[bool, str, Any]:
+            task_id = arg or state.get("task_id")
+            task = self._repo.get(task_id) if task_id else None
+            if task is None:
+                return False, "记下后读不回那一条，没设提醒", None
+            base = task.due_time or task.reminder_time
+            if base is None and task.scheduled_for is not None:
+                base = datetime.combine(
+                    task.scheduled_for, datetime.min.time()
+                ).replace(hour=9)
+            if base is None:
+                return False, "这条没排时间，算不出该提前多久提醒", None
+            remind_at = base - timedelta(minutes=offset)
+            if remind_at <= self._clock.now():
+                return (
+                    False,
+                    f"提前 {offset} 分钟算出来是 {remind_at:%m-%d %H:%M}，"
+                    "那个时刻已经过了，所以没设提醒",
+                    None,
+                )
+            self._tasks.set_reminder_time(task.id, remind_at)
+            return True, f"{remind_at:%m-%d %H:%M} 提醒你", task.id
+
+        from .agent_loop import AgentLoop, Tool
+
+        loop = AgentLoop(
+            {"record": Tool("record", do_record),
+             "set_reminder": Tool("set_reminder", do_remind)},
+            max_steps=2,
+        )
+        outcome = loop.run([("record", first), ("set_reminder", None)])
+        if not outcome.steps or not outcome.steps[0].ok:
+            # 记事没成（比如不知道归哪条脉络）就说实话：不能让整句落回
+            # 普通路径被「提前半小时提醒我」当成延后处理（V1.499 评测抓到）。
+            failed_summary = "；".join(
+                line.strip() for line in outcome.steps[0].summary.splitlines() if line.strip()
+            ) if outcome.steps else "没记上"
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"没记成，所以提醒也没设：{failed_summary}",
+                route="loop",
+            )
+        task = self._repo.get(state.get("task_id") or "")
+        base_text = first_reply[0].text if first_reply else "记下了"
+        if outcome.steps[1].ok:
+            text_out = f"{base_text}\n提醒设好了：{outcome.steps[1].summary}。"
+        else:
+            text_out = f"{base_text}\n但**提醒没设成**：{outcome.steps[1].summary}。"
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            text_out,
+            items=(self._detail_item(task),) if task is not None else (),
+            task_id=task.id if task is not None else None,
+            route="loop",
+        )
+
+    _CLAUSE_PREFIX_RE = re.compile(
+        r"^\s*(?:再|然后|并|同时|顺便|另外)?\s*"
+        r"(?:告诉我|给我看看|帮我看看|看看|查查|说说|说一下)\s*"
+    )
+
+    @staticmethod
+    def _reply_ok(reply: ChatReply) -> bool:
+        return reply.kind in (
+            ChatReplyKind.ANSWER, ChatReplyKind.RECORDED, ChatReplyKind.HELP
+        )
+
+    def _compound_commands(
+        self, text: str, context_ids: Sequence[str]
+    ) -> ChatReply | None:
+        """一句话两件（或更多）事（V1.499）：「把 A 标完成，然后把 B 改到周五」。
+
+        按连接词（然后 / 同时 / 并且 / 另外 / 顺便 / ，再…）切子句，每条子句
+        都必须是下命令的样子（``is_command_clause``），否则不切 —— 宁可漏切，
+        不把一句陈述切坏。每步走 ``AgentLoop``：某步没办成就停、后面的不跑，
+        已经办成的保留，回执里把「哪一步没成、为什么」写出来。
+        """
+        from .agent_loop import AgentLoop, Tool, is_command_clause, split_compound
+
+        parts = split_compound(text.strip())
+        if len(parts) < 2:
+            return None
+        if not all(is_command_clause(p) for p in parts):
+            return None
+        parts = [self._CLAUSE_PREFIX_RE.sub("", p).strip() or p for p in parts]
+
+        ctx: list[str] = list(context_ids)
+        replies: list[ChatReply] = []
+
+        def run_step(arg: Any) -> tuple[bool, str, Any]:
+            clause = arg
+            reply = self._respond_inner(clause, context_ids=tuple(ctx))
+            replies.append(reply)
+            ok = self._reply_ok(reply)
+            if reply.items:
+                ctx[:] = [i.task_id for i in reply.items]
+            summary = "；".join(
+                line.strip() for line in reply.text.splitlines() if line.strip()
+            ) or reply.kind.value
+            return ok, summary, reply
+
+        steps = [(f"第{i + 1}步", clause) for i, clause in enumerate(parts)]
+        tools = {name: Tool(name, run_step) for name, _ in steps}
+        loop = AgentLoop(tools, max_steps=max(2, len(steps)))
+        outcome = loop.run(steps)
+        if not replies:
+            return None
+        done = replies
+        failed = None
+        if not outcome.ok:
+            failed = outcome.failed_step()
+        items: list[ChatItem] = []
+        for r in done:
+            items.extend(r.items)
+        last = done[-1]
+        if failed is None:
+            text_out = "\n".join(r.text for r in done)
+            kind = (
+                ChatReplyKind.RECORDED
+                if any(r.kind is ChatReplyKind.RECORDED for r in done)
+                else last.kind
+            )
+        else:
+            lines: list[str] = []
+            # done 含失败那条；前面成功的那几条照实说，失败的写清没办成。
+            for r in done[:-1]:
+                lines.append(r.text)
+            lines.append(f"这一步没办成（后面的也没做）：{last.text}")
+            text_out = "\n".join(lines)
+            kind = (
+                ChatReplyKind.RECORDED
+                if any(r.kind is ChatReplyKind.RECORDED for r in done[:-1])
+                else ChatReplyKind.CANNOT
+            )
+        return ChatReply(
+            kind,
+            text_out,
+            items=tuple(items),
+            task_id=last.task_id,
+            suggestions=last.suggestions,
             route="loop",
         )
 

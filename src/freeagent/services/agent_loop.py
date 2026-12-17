@@ -17,10 +17,42 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 _log = logging.getLogger(__name__)
+
+#: 一句话里接两条命令的连接词（V1.499）。「并」「再」单独出现时要求紧跟
+#: 一个动作词，否则「合并」「再见」这类词会被切坏。
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*[；;]\s*|[，,]\s*(?:(?:然后|接着|同时|并且|另外|顺便)\s*|"
+    r"(?:再|并)\s*(?=(?:把|将|帮|提醒我|记|看|查|告诉我|给我)))"
+)
+
+#: 一条子句看起来像在下一件命令（不是一句陈述的后半截）。宁可漏切，
+#: 不把「记一下明天和张总开会，顺便问预算」这样的单句切坏。
+_COMMAND_RE = re.compile(
+    r"^\s*(?:再|然后|并|同时|顺便|另外)?\s*"
+    r"(?:把|将|提醒我|记一下|记下|记个|看看|查查|告诉我|今天还剩|明天还剩|"
+    r"这周还剩|还剩什么|有没有|给我)"
+)
+_ACTION_IN_RE = re.compile(r"改到|改在|挪到|推到|标完成|标为完成|放下|提醒我|记一下|看看|还剩|有没有")
+
+
+def split_compound(text: str) -> list[str]:
+    """把「把 A 标完成，然后把 B 改到周五」切成子句；不是复合句返回空列表。"""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(raw) if p and p.strip()]
+    if len(parts) < 2:
+        return []
+    return parts
+
+
+def is_command_clause(clause: str) -> bool:
+    return bool(_COMMAND_RE.match(clause) or _ACTION_IN_RE.search(clause))
 
 
 @dataclass
