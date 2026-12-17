@@ -646,16 +646,9 @@ _KW_LEADING_RE = re.compile(
     r"|礼拜[一二三四五六日天]|这周|下周|上周|本周|上午|下午|晚上|中午|早上|凌晨|傍晚)"
     r"(?:上午|下午|晚上|中午|早上|凌晨|傍晚)?的?"
 )
-#: 判「字面重合」时先把时间词剥掉 —— 「周五」撞「这周五前」是时间撞时间，不是名字。
-_SOURCE_TIME_RE = re.compile(
-    r"(?:今天|明天|后天|大后天|昨天|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"
-    r"|这周|下周|上周|本周|本月|这个月|下个月|上午|下午|晚上|中午|早上|凌晨|傍晚|改到|改在|改期到)"
-)
-
-
 def _norm_keyword_word(word: str) -> str:
-    # 「今天的会」（V1.490）：日子那截是**哪天**，不是名字 —— 不剥就只能拿
-    # 整串比标题，永远认不出「跟张总过一下合同」。
+    # 「今天的会」「明天的会」（V1.490）：日子那截是**哪天**，不是名字 ——
+    # 不剥就只能拿整串比标题，永远认不出「跟张总过一下合同」。
     trimmed = _KW_LEADING_RE.sub("", word, count=1)
     if trimmed:
         word = trimmed
@@ -664,81 +657,6 @@ def _norm_keyword_word(word: str) -> str:
             word = word[: -len(suffix)]
             break
     return word
-
-
-def _shared_run(a: str, b: str) -> int:
-    """两个字串最长的公共连续片段长度（V1.481）。只用于「哪天哪一件」的兜底。"""
-    best = 0
-    prev = [0] * (len(b) + 1)
-    for ca in a:
-        cur = [0] * (len(b) + 1)
-        for j, cb in enumerate(b, 1):
-            if ca == cb:
-                cur[j] = prev[j - 1] + 1
-                if cur[j] > best:
-                    best = cur[j]
-        prev = cur
-    return best
-
-
-#: 半天词 → (起钟点, 止钟点)，闭区间（V1.481）。「取消明天下午的会」。
-_MUTATION_PART = (
-    ("凌晨", 0, 6),
-    ("早上", 5, 11),
-    ("上午", 6, 12),
-    ("中午", 11, 14),
-    ("下午", 12, 18),
-    ("傍晚", 17, 20),
-    ("晚上", 18, 24),
-)
-
-
-def _day_scoped_target(
-    source: str, open_tasks: Sequence[Any], today: Any
-) -> Any | None:
-    """句子里点名了某天（可带半天）时，在**那一天**的未结束里挑唯一一件（V1.481）。
-
-    真机：「取消明天下午的会」→「认不出你说的是哪件」列了三件；可明天下午
-    只有一件。判据层层收：先是那天 → 再是半天（靠 ``due_time or reminder_time``
-    的钟点，落在区间内）→ 最后拿句子的字面去比标题（最长公共片段 ≥ 2 且唯一
-    最长）。任一层剩下不是恰好一条就不挑 —— 改期/取消是动库，猜错比多问贵。
-    """
-    if not source or today is None:
-        return None
-    from ..cli.parse import parse_date_expr
-
-    day = parse_date_expr(source, today)
-    if day is None or day == today:
-        return None
-    # 只看「改到…」**之前**那半句（V1.490）：「把明天的会改到上午十一点」
-    # 里的「上午」说的是**新钟点**，不是旧事所在的半天 —— 拿整句去滤，
-    # 会把明天唯一那件 10:00 的电话当成「上午的会」改了（真探针抓到）。
-    head = re.split(r"改到|改在|推到|挪到|改期到|改成|换成", source)[0] or source
-    pool = [t for t in open_tasks if getattr(t, "scheduled_for", None) == day]
-    part = next((p for p in _MUTATION_PART if p[0] in head), None)
-    if part is not None:
-        _, lo, hi = part
-        pool = [
-            t
-            for t in pool
-            if (t.due_time or t.reminder_time) is not None
-            and lo <= (t.due_time or t.reminder_time).hour <= hi
-        ]
-        # 带了半天：那天那半天只剩一件，就是它（「取消明天下午的会」）。
-        if len(pool) == 1:
-            return pool[0]
-    if len(pool) < 2:
-        # 没带半天、那天又只有一件：**不挑**（V1.483）。「把周报的截止改到
-        # 周五」那天恰有一件别的，按天挑就会把别人的事改了 —— 只在半天已
-        # 收窄时才许「唯一即它」，否则要名字对得上（下面那步）。
-        return None
-    bare = _SOURCE_TIME_RE.sub(" ", head)
-    runs = [(_shared_run(t.title, bare), t) for t in pool]
-    top = max(r for r, _ in runs)
-    winners = [t for r, t in runs if r == top]
-    if top >= 2 and len(winners) == 1:
-        return winners[0]
-    return None
 
 
 def pick_target(
@@ -812,12 +730,9 @@ def pick_target(
                 return picked[0], ()
     if len(hits) == 1:
         return hits[0], ()
-    # 点了名却没命中（库里没有「周报」这条）→ 按天兜底也只在句子本身
-    # 点出了那天的那一件时才行（带半天 / 名字对得上），见 `_day_scoped_target`。
-    if not hits:
-        scoped = _day_scoped_target(mutation.source or "", open_tasks, today)
-        if scoped is not None:
-            return scoped, ()
+    # V1.492 撤掉「按天兜底」（V1.481）：按「那天 + 半天只剩一件」替用户认定
+    # 目标并改库，本质仍是启发式猜测 —— 改错比多问一句贵。点了名没命中就
+    # 老实说认不出、把候选摆出来让用户指一条。
     if mutation.deictic:
         # 「它」 = 上一屏第一条。**只取一条**：两条都算「它」就等于没指。
         for task_id in context_ids:

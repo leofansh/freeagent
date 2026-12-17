@@ -1,8 +1,8 @@
-"""点名某天（可带半天）的改动：「取消明天下午的会」「取消明天的合同会」（V1.481）。
+"""不许按「那天 + 半天只剩一件」替用户认目标（V1.492 撤掉 V1.481 的按天兜底）。
 
-真机：这些句子一律落到「认不出你说的是哪件」列三件 —— 可明天下午只有一件，
-「合同」也只有一条。判据层层收：那天 → 半天 → 字面最长公共片段；任一层
-剩下不是恰好一条就不挑。
+原则：拿不准就明说认不出、把候选摆出来让用户指一条；改错比多问一句贵。
+此前「取消明天下午的会」靠按天兜底自动认了「下午跟财务对报价单」，
+「取消明天的合同会」自动认了「跟张总过一下合同」—— 看着聪明，但那是猜。
 """
 
 from __future__ import annotations
@@ -26,28 +26,24 @@ def _build(db: Path) -> App:
     return app
 
 
-class TestDayScopedPick:
-    def test_取消明天下午的会(self, tmp_path: Path) -> None:
+class TestNoGuessByDay:
+    def test_取消明天下午的会_不猜(self, tmp_path: Path) -> None:
         app = _build(tmp_path / "a.db")
         try:
             reply = app.chat.respond("取消明天下午的会")
-            assert reply.kind.value == "recorded", reply.text
-            assert "下午跟财务对报价单" in reply.text, reply.text
+            assert reply.kind.value in ("cannot", "clarify"), reply.text
             titles = [t.title for t in app.tasks.list_open()]
-            assert "下午跟财务对报价单" not in titles
-            assert "跟张总过一下合同" in titles
+            assert len(titles) == 3, titles
         finally:
             app.close()
 
-    def test_取消明天的合同会(self, tmp_path: Path) -> None:
+    def test_取消明天的合同会_不猜(self, tmp_path: Path) -> None:
         app = _build(tmp_path / "b.db")
         try:
             reply = app.chat.respond("取消明天的合同会")
-            assert reply.kind.value == "recorded", reply.text
-            assert "跟张总过一下合同" in reply.text, reply.text
+            assert reply.kind.value in ("cannot", "clarify"), reply.text
             titles = [t.title for t in app.tasks.list_open()]
-            assert "跟张总过一下合同" not in titles
-            assert "下午跟财务对报价单" in titles
+            assert len(titles) == 3, titles
         finally:
             app.close()
 
@@ -57,5 +53,16 @@ class TestDayScopedPick:
             reply = app.chat.respond("取消明天的会")
             assert reply.kind.value in ("cannot", "clarify"), reply.text
             assert len(app.tasks.list_open()) == 3
+        finally:
+            app.close()
+
+    def test_点了名命中仍是照改不误(self, tmp_path: Path) -> None:
+        app = _build(tmp_path / "d.db")
+        try:
+            reply = app.chat.respond("取消跟张总过一下合同")
+            assert reply.kind.value == "recorded", reply.text
+            titles = [t.title for t in app.tasks.list_open()]
+            assert "跟张总过一下合同" not in titles, titles
+            assert len(titles) == 2, titles
         finally:
             app.close()
