@@ -55,6 +55,12 @@ CASES: list[dict] = [
      "forbid": ["今天该做什么：", "1."]},
     {"name": "今天有什么安排", "say": "今天有什么安排",
      "ok": {"must_any": [["今天", "安排", "交材料", "提醒", "等"]]}},
+    # 以下几条来自 2026-12-14 真机飞书会话（tools/probe_dialogue.py CORPUS）
+    {"name": "真机_第二个什么时候到期", "say": "第二个什么时候到期",
+     "ok": {"must_any": [["没", "截止", "到期", "排"]], "kind_in": ["answer"]},
+     "no_write": True},
+    {"name": "真机_为什么这条排第一", "say": "为什么这条排第一",
+     "ok": {"kind_in": ["answer", "clarify"]}, "no_write": True},
     {"name": "明天有什么", "say": "明天有什么安排", "ok": {"must": ["明天"]}},
     {"name": "后天有什么", "say": "后天有什么", "ok": {"must": ["后天"]}},
     {"name": "这周五有什么", "say": "这周五有什么", "ok": {"must": ["周五"]}},
@@ -84,6 +90,15 @@ CASES: list[dict] = [
      "ok": {"must_any": [["回电话", "材料", "合同", "周报"]]}},
     {"name": "周报没设截止要说没设", "say": "销售周报什么时候到期",
      "ok": {"must_any": [["没", "未设", "没有"]]}},
+    # ---- 多轮：真实会话的后半段（上一屏的条目交给下一句指代） ----
+    {"name": "多轮_这周的周报呢", "say": "这周的周报呢",
+     "ok": {"kind_in": ["answer", "clarify", "cannot"]}, "no_write": True},
+    {"name": "多轮_销售周报的进展", "say": "销售周报的进展",
+     "ok": {"must_any": [["周报", "没", "涨", "草稿"]], "kind_in": ["answer"]},
+     "no_write": True},
+    {"name": "多轮_看提醒", "say": "有什么提醒", "ok": {"must": ["材料"]}},
+    {"name": "多轮_把它标完成", "say": "把它标完成",
+     "ok": {"must_any": [["完成", "做完", "标完"]]}, "must_write": True},
 ]
 
 

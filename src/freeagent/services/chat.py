@@ -382,6 +382,26 @@ _WHY_WORDS = ("为什么", "凭什么", "排第", "排最前", "原因")
 #: 与 ``_WHY_WORDS`` 一样是先行判据：判错了顶多答得浅一点，不会动库。
 #: 「排」不收 —— 「排第几」是 why，不是 due。
 _DUE_WORDS = ("什么时候", "到期", "截止", "哪天", "几号", "什么时候到", "due")
+
+#: 判「模型挑的目标有没有句中依据」时剥掉的噪声（V1.494）：时间词、动词、
+#: 语气词 —— 它们说的是**什么时候/怎么改**，不指向**哪一件事**。
+_GROUND_NOISE_RE = re.compile(
+    r"(?:今天|明天|后天|大后天|昨天|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"
+    r"|这周|下周|上周|本周|这个月|本月|下个月|上午|下午|晚上|中午|早上|凌晨|傍晚"
+    r"|\d{1,2}\s*[点:：]\s*\d{0,2}|[一二三四五六七八九十两]{1,3}\s*点(?:半|钟)?"
+    r"|改到|改在|改期到|改期|挪到|推到|提前到|提前|延到|调到|换成|改成|改|把|的|了|吧|呢|吗|啊|呀"
+    r"|标完成|完成了|做完|放下|取消|删掉|删除|那天|这天|[，。,.!！?？\s])"
+)
+
+#: 「把 X 改到 / 标完成 / 放下…」里的那个 X（V1.494）。
+_MUTATION_OBJECT_RE = re.compile(
+    r"(?:把|将)\s*([^\s，。,!！?？]{1,12}?)\s*(?:给)?"
+    r"(?:改到|改在|改期到|改期|挪到|推到|提前到|提前|延到|调到|换成|改成"
+    r"|标完成|标为完成|完成了|做完|放下|取消|删掉|删除)"
+)
+
+#: 对象是一枚指代词（「把它」「那个」「第二条」）—— 指的是上一句说的，不是新点名。
+_DEICTIC_OBJ_RE = re.compile(r"^(?:它|他|她|它们|那个|这个|那条|这条|那件|这件|那一条|这一条|第[一二三四五六七八九十1-9]+)")
 _PROGRESS_WORDS = ("进展", "进度", "到哪", "怎么样了", "什么情况", "咋样", "怎么样")
 #: 「XX 回话了」—— 对方给了回音（V1.439）。前面那截是**谁**，最多四个字
 #: （张总 / 财务 / 李经理）；抽不出人名时走「只有一条在等」那条路。
@@ -2123,6 +2143,12 @@ class ChatService:
         #: 规则链是唯一的路。
         self.plan_mode = True
 
+        #: 这一轮**出了什么意外、退回兜底**的说明（V1.495）。只在「配了模型但
+        #: 模型没答上来/答得不合规」时写；没有模型配置（规则 provider）不算
+        #: 意外，不写。由入口（``respond`` 包一层、``Repl`` 的 ``_say``）念给
+        #: CEO 听 —— 「出了意外直接说，不静默退回」。
+        self._incident = ""
+
         #: 低于这个置信度就不许动手（读视图也转澄清）—— 「拿不准就问」。
         self.plan_min_confidence = 0.35
 
@@ -2187,6 +2213,9 @@ class ChatService:
             # **不静默**（V1.394）：退回模板是允许的，但「为什么退回」必须留痕。
             # 静默退模板的症状是「模型挂了三天，用户只看到一屏模板，没人知道」。
             log.warning("探「能不能说话」时出错，措辞退回模板", exc_info=True)
+            self._incident = (
+                "刚才措辞模型没应声（超时或出错），这句是按事实用模板说的。"
+            )
             return reply
         # 原料优先给**表**（V1.347）：一句话要它自己反解出哪个字是日期，
         # 一张表则是「什么时候 = 明天上午十点」，照抄就行。
@@ -2364,6 +2393,7 @@ class ChatService:
         """
         if not self.plan_mode or not text:
             return None
+        self._incident = ""
         llm = self._llm
         if llm is None or not getattr(llm, "can_plan_turn", None):
             return None
@@ -2372,6 +2402,10 @@ class ChatService:
                 return None
         except Exception:  # noqa: BLE001 —— 探一下能力，它有毛病也只当没有
             log.warning("探「能不能裁决这一轮」时出错，交给规则链", exc_info=True)
+            self._incident = (
+                "刚才模型自检没通过，这一句是按规则答的；"
+                "要是答得不对，换个说法再问一次。"
+            )
             return None
 
         open_tasks = list(self._tasks.list_open())
@@ -2418,11 +2452,34 @@ class ChatService:
             payload = llm.plan_turn(system, user)
         except Exception:  # noqa: BLE001
             log.warning("模型裁决这一轮失败，交给规则链", exc_info=True)
+            self._incident = (
+                "刚才模型这一句没答上来（超时或连不上），这一句是按规则答的；"
+                "要是答得不对，换个说法再问一次。"
+            )
             return None
         plan = parse_plan(payload, open_tasks=open_tasks)
+        if plan is None:
+            # 不合规的裁决不许动库，退回规则链；但**要让 CEO 知道退回了**。
+            log.warning("模型这一句的裁决不合规，退回规则链（raw=%r）", payload)
+            self._incident = (
+                "刚才模型回的话不合规、我没按它办，这一句是按规则答的；"
+                "要是答得不对，换个说法再问一次。"
+            )
         if log.isEnabledFor(logging.DEBUG):
             log.debug("plan %r -> %r (raw=%r)", text, plan, payload)
         return plan
+
+    def take_incident(self) -> str:
+        """取走这一轮的「意外说明」并清空（V1.495）。入口念完一次即消。"""
+        note, self._incident = self._incident, ""
+        return note
+
+    def _with_incident(self, reply: ChatReply) -> ChatReply:
+        note = self.take_incident()
+        if not note:
+            return reply
+        text = f"{reply.text}\n（{note}）" if reply.text else note
+        return replace(reply, text=text)
 
     def _run_plan(
         self,
@@ -2570,6 +2627,11 @@ class ChatService:
             return self._clarify(text)
         if move == "delete":
             return self._refuse_delete(text, context_ids)
+        if move in ("complete", "drop", "reschedule") and not self._target_grounded(
+            text, task, context_ids
+        ):
+            # V1.494：动库前先问「句子里哪句指向它」，找不到依据就不猜。
+            return self._not_sure_target(text, task)
         if move == "due":
             return self._maybe_voice(self._answer_due_for(task), asked=text)
         if move == "progress":
@@ -2867,6 +2929,65 @@ class ChatService:
         if _is_meta_hint(hint):
             return ""
         return hint
+
+    def _target_grounded(
+        self, text: str, task: Task, context_ids: Sequence[str]
+    ) -> bool:
+        """模型挑的那条，句子里有没有**依据**（V1.494）。
+
+        真机评测：「把明天的会改到上午十一点」——库里明天只有一条「给张总
+        回电话」，模型把它当「会」改了。回执虽写明改的是哪条，但那是**改完
+        才说**；按「拿不准就问，不猜着改库」，改之前就要有依据：
+
+        ① 它在上一屏里（``context_ids`` 指着它）；② 句子里点了人名（「张总」）；
+        ③ 去掉时间词/动词这些**不指向具体哪一件事**的字之后，与原标题有
+        不少于两个连续字的共同片段（「评审」「合同」「周报」）。
+
+        三条都不成立 → 不认这个 target，交给调用方去澄清。
+        """
+        if task.id in context_ids:
+            return True
+        from .mutate import _person_words
+
+        def _pieces(s: str) -> list[str]:
+            return [p for p in _GROUND_NOISE_RE.sub(" ", s).split() if p]
+
+        def _named(s: str) -> bool:
+            """这截字里有没有能对上标题的东西（人名或 ≥2 字片段）。"""
+            for w in _person_words(s) or ():
+                if w and w in task.title:
+                    return True
+            title_pieces = _pieces(task.title) or [task.title]
+            return any(
+                _longest_shared_run(tp, pp) >= 2
+                for tp in title_pieces
+                for pp in _pieces(s)
+            )
+
+        # 「把 X 改到…」：**对象 X 才是点名**（V1.494）。整句拿去比会把动词
+        # 「改到」当成共同点 —— 「把明天的会改到上午十一点」里唯一指向任务的
+        # 只能是「明天的会」，它不指向「给张总回电话」。
+        m = _MUTATION_OBJECT_RE.search(text)
+        if m is not None:
+            obj = m.group(1)
+            if _DEICTIC_OBJ_RE.search(obj):
+                return True
+            return _named(obj)
+        # 没有「把 X…」：整句比一遍；若剥完噪声一个字不剩（「改到周五」这类
+        # 接着上一句说的省主语句），那是延续不是点名 —— 交给模型选的 target。
+        pieces = _pieces(text)
+        if not pieces:
+            return True
+        return _named(text)
+
+    def _not_sure_target(self, text: str, task: Task) -> ChatReply:
+        """模型选了这条、但句子里找不到依据 —— 如实说，不猜着动库（V1.494）。"""
+        return ChatReply(
+            ChatReplyKind.CLARIFY,
+            f"我不确定你这句是不是在说「{task.title}」——是它的话说一声，"
+            "我再动手；不是的话告诉我是哪一条。",
+            items=(self._detail_item(task),),
+        )
 
     def _task_for_plan(self, plan: TurnPlan) -> Task | None:
         """把模型给的 id 换成那条未结束的事务；对不上就 ``None``（→ 澄清）。"""
@@ -3168,6 +3289,30 @@ class ChatService:
         return self._run_plan(planned, stripped, context_ids, speaker)
 
     def respond(
+        self,
+        text: str,
+        *,
+        context_ids: Sequence[str] = (),
+        context: str = "",
+        speaker: str = "",
+        uncertain: bool = False,
+        named_ids: Sequence[str] = (),
+        turns: Sequence[Any] | None = None,
+    ) -> ChatReply:
+        """入口包装（V1.495）：答完若这一轮出过意外（模型超时/不合规退回
+        规则链），把「出了什么事」附在回执末尾 —— 不静默退回。"""
+        reply = self._respond_inner(
+            text,
+            context_ids=context_ids,
+            context=context,
+            speaker=speaker,
+            uncertain=uncertain,
+            named_ids=named_ids,
+            turns=turns,
+        )
+        return self._with_incident(reply)
+
+    def _respond_inner(
         self,
         text: str,
         *,

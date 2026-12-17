@@ -615,3 +615,66 @@ class TestNobodySaysItWasRecordedWhenNothingWas:
         })
         reply = app.chat.respond("帮我把那份材料过一遍")
         assert "日常陈述" in reply.text, reply.text
+
+
+class TestTargetMustBeGrounded:
+    """V1.494：模型挑的那条，句子里得有点名的依据，否则不猜着改库。"""
+
+    def test_说会_库里只有回电话_不认这个目标(self, two) -> None:
+        app, report, call = two
+        app.tasks.schedule(call.id, date(2026, 12, 15))
+        _wire(app, {
+            "move": "reschedule", "target": call.id[:8],
+            "when": "2026-12-15", "confidence": 0.9,
+        })
+        reply = app.chat.respond("把明天的会改到上午十一点")
+        assert reply.kind.value == "clarify", reply.text
+        assert "给张总回电话" in reply.text
+        assert app.tasks.get(call.id).scheduled_for == date(2026, 12, 15)
+        assert app.tasks.get(call.id).reminder_time is None
+
+    def test_点了名照改(self, two) -> None:
+        app, report, _ = two
+        _wire(app, {
+            "move": "reschedule", "target": report.id[:8],
+            "when": "2026-12-18", "confidence": 0.9,
+        })
+        reply = app.chat.respond("把周报改到周五")
+        assert reply.kind.value != "clarify", reply.text
+        assert app.tasks.get(report.id).scheduled_for == date(2026, 12, 18)
+
+
+class TestIncidentToldToCeo:
+    """V1.495：模型出了意外（超时 / 不合规），如实告诉 CEO，不静默退回。"""
+
+    def test_模型超时_回执里说清退回了规则(self, two) -> None:
+        app, _, _ = two
+        _wire(app, RuntimeError("超时"))
+        reply = app.chat.respond("今天有什么安排")
+        assert reply.route == "today"
+        assert "按规则答的" in reply.text, reply.text
+        assert "没答上来" in reply.text, reply.text
+
+    def test_模型回的不合规_回执里也说(self, two) -> None:
+        app, _, _ = two
+        _wire(app, {"move": "这不是一个格子", "confidence": 0.9})
+        reply = app.chat.respond("今天有什么安排")
+        assert "不合规" in reply.text, reply.text
+
+    def test_没有模型配置不算意外_不附带说明(self, two) -> None:
+        app, _, _ = two
+
+        class _NoPlan:
+            pass
+
+        app.chat._llm = _NoPlan()
+        reply = app.chat.respond("今天有什么安排")
+        assert "按规则答的" not in reply.text, reply.text
+
+    def test_说明只说一次(self, two) -> None:
+        app, _, _ = two
+        _wire(app, RuntimeError("超时"))
+        app.chat.respond("今天有什么安排")
+        _wire(app, {"move": "today", "confidence": 0.95})
+        reply = app.chat.respond("今天有什么安排")
+        assert "按规则答的" not in reply.text, reply.text

@@ -675,6 +675,12 @@ class Repl:
 
     # -- 输出 --------------------------------------------------------------- #
     def _say(self, text: str = "") -> None:
+        # V1.495：这一轮模型出了意外、退回了规则/模板 —— 第一句回话末尾把
+        # 「出了什么事」告诉 CEO，说一次就消。不静默退回。
+        note = getattr(self, "_pending_incident", "")
+        if note:
+            self._pending_incident = ""
+            text = f"{text}\n（{note}）" if text else f"（{note}）"
         print(text, file=self.out)
 
     def _names(self) -> dict[str, str]:
@@ -1360,6 +1366,10 @@ class Repl:
                 return True
             self._take_reply(planned)
             return True
+
+        # V1.495：模型这一句出了意外（超时/不合规）→ 接下来说明，等第一句
+        # 回话由 ``_say`` 附在末尾；没有意外时为空串。
+        self._pending_incident = self.app.chat.take_incident()
 
         # 一句话到底想干什么，必须先分清「记事 / 提问 / 改已有事务」。
         # 不分的后果很具体：问一句会建一条垃圾事务，追问之后下一句还会
