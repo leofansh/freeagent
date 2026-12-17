@@ -275,6 +275,22 @@ class DeepSeekProvider(LLMProvider):
             # 退化后仍然拿不到（离线 / 没 key）就交回上层走规则兜底。
             return self._degrade(exc).plan_turn(system, user)
 
+    # -- 0a. extract_actions（长文提待办，V1.504） -------------------------- #
+    def can_extract_actions(self) -> bool:
+        return True
+
+    def extract_actions(self, system: str, user: str) -> object:
+        """从一段长文里提候选待办（JSON）。**不解释、不落库、不改写原文**。
+
+        提示词与校验在 :mod:`freeagent.services.digest`；这里只负责把 JSON
+        拿回来。失败抛 ``LLMError``（上层如实告诉老板，不静默跳过）。
+        """
+        try:
+            return self._chat_json(system, user, max_tokens=1200)
+        except LLMError as exc:
+            self._degrade(exc)
+            raise
+
     # -- 0b. speak（把事实说成人话，V1.343） -------------------------------- #
     def can_speak(self) -> bool:
         return True

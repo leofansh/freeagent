@@ -3411,6 +3411,13 @@ class ChatService:
         # 完成的待办，而用户以为定下了规矩。读规矩（「你记住了什么」）与
         # 删规矩排在写规矩前面：先说「忘掉第 2 条」是列举之后的动作，
         # 判据里也有「忘/删/去掉」，不能让「记住」那条先吃掉。
+        # 长文提待办（V1.504）：一封邮件 / 一段纪要 → 要办的事。**排在所有
+        # 闸与模型裁决之前** —— 长文里出现的「删掉」「改到」「记一下」是
+        # 正文，不是对秘书的指令。只看不记 / 明说才记，见 digest 模块。
+        from . import digest
+
+        if digest.is_digest_request(text):
+            return self._digest_request(text)
         # 「昨天我们说到哪儿了」（V1.406）：排在**所有**闸前面。
         # 它问的是对话本身，而后面每一道闸都会把它当成「一件事」去处理 ——
         # 模型会记成一条叫「昨天我们说到哪儿了」的待办，规则层会当查清单。
@@ -4571,6 +4578,133 @@ class ChatService:
         return replace(reply, route=route, inferred=inferred)
 
     # -- 记事 ---------------------------------------------------------------- #
+    def _digest_request(self, text: str) -> ChatReply:
+        """长文提待办（V1.504）：邮件 / 纪要 → 候选；明说「记下来」才落库。
+
+        模型只负责读（:func:`digest.build_messages`），校验与去重在
+        :func:`digest.parse_items`；写库在这里持锁逐条建，失败一条报一条。
+        没配模型 / 模型没答上来都如实说，不静默跳过。
+        """
+        from . import digest
+
+        llm = self._llm
+        if llm is None or not getattr(llm, "can_extract_actions", None):
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这一路没接上能读长文的模型，这段我读不了、一条也没记。"
+                "把要办的事一句句告诉我，我照记。",
+            )
+        try:
+            if not llm.can_extract_actions():
+                raise RuntimeError("模型自检未通过")
+            system, user = digest.build_messages(text, self._clock.today().isoformat())
+            payload = llm.extract_actions(system, user)
+        except Exception:  # noqa: BLE001 —— 读不了要如实说，不能当没这回事
+            log.warning("长文提待办调用模型失败", exc_info=True)
+            self._incident = (
+                "刚才那封长文没读成（模型没答上来），一条都没记；"
+                "再发一次，或者把要办的事直接说给我记。"
+            )
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这段长文我没读成（模型没答上来），一条也没记。再发一次试试。",
+            )
+        items, problems = digest.parse_items(payload)
+        if not items:
+            note = ("（模型给的东西没法用：%s）" % "；".join(problems)) if problems else ""
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"这段里没认出需要您办的事，一条也没记。{note}",
+            )
+
+        def _when(c: digest.Candidate) -> str:
+            parts = []
+            if c.due is not None:
+                parts.append(f"截止 {c.due.strftime('%m-%d %H:%M')}")
+            if c.waiting_on:
+                parts.append(f"等「{c.waiting_on}」回话")
+            if c.note:
+                parts.append(c.note)
+            return "；".join(parts)
+
+        if not digest.wants_write(text):
+            lines = [
+                f"{i}. {c.title}" + (f" —— {_when(c)}" if _when(c) else "")
+                for i, c in enumerate(items, 1)
+            ]
+            body = "从这段里认出了这几件要办的（还没记）：\n" + "\n".join(lines)
+            if problems:
+                body += "\n另外：" + "；".join(problems) + "。"
+            body += (
+                "\n要记的话，把原文连同「记下来」再发一次，或者一件件直接说给我记。"
+            )
+            return ChatReply(ChatReplyKind.ANSWER, body)
+
+        role_ids = self._digest_role_ids()
+        created: list[tuple[Any, digest.Candidate]] = []
+        failed: list[str] = []
+        lock = self._lock if self._lock is not None else _NULL_LOCK
+        from .capture import _default_follow_up
+        from ..domain import TaskKind, WaitingKind, WaitingOn
+
+        for c in items:
+            try:
+                with lock:
+                    if c.waiting_on:
+                        task = self._tasks.create(
+                            c.title,
+                            role_ids,
+                            kind=TaskKind.WAIT,
+                            due_time=c.due,
+                            waiting_on=WaitingOn(
+                                kind=WaitingKind.PERSON,
+                                who_or_what=c.waiting_on,
+                                since=self._clock.now(),
+                                follow_up_at=_default_follow_up(self._clock.now()),
+                            ),
+                        )
+                    else:
+                        task = self._tasks.create(
+                            c.title, role_ids, kind=TaskKind.ACTION, due_time=c.due
+                        )
+                created.append((task, c))
+            except Exception as exc:  # noqa: BLE001 —— 一条没成要说出来
+                log.warning("长文提待办写库失败：%s", c.title, exc_info=True)
+                failed.append(f"「{c.title}」没记成（{exc}）")
+        lines = [
+            f"{i}. {task.title}" + (f" —— {_when(c)}" if _when(c) else "")
+            for i, (task, c) in enumerate(created, 1)
+        ]
+        if created:
+            body = f"从这段里认出 {len(items)} 件，已记下 {len(created)} 件：\n" + "\n".join(lines)
+        else:
+            body = f"从这段里认出 {len(items)} 件，但一件都没记成。"
+        if failed or problems:
+            extra = failed + problems
+            body += "\n没办成的：" + "；".join(extra) + "。"
+        if created:
+            body += "\n有认错的，说「把某某放下」或「某某改到…」都行。"
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            body,
+            items=tuple(
+                self._detail_item(task, detail=_when(c)) for task, c in created
+            ),
+            suggestions=("今天该做什么", "我该先做哪件"),
+        )
+
+    def _digest_role_ids(self) -> list[str]:
+        """长文落库放哪条脉络：已有的默认脉络，没有就第一条，再没有才建。"""
+        from ..domain import DEFAULT_ROLE_NAME
+
+        existing = self._roles.list_roles()
+        for role in existing:
+            if role.name == DEFAULT_ROLE_NAME:
+                return [role.id]
+        if existing:
+            return [existing[0].id]
+        return [self._roles.create(DEFAULT_ROLE_NAME).id]
+
     def _record(
         self,
         text: str,
