@@ -1682,6 +1682,11 @@ def gap_for(words: str) -> str:
     return space_before(words)
 
 
+#: 「明天有没有撞车」（V1.477）—— 问句 + 撞车/冲突。
+_CLASH_ASK_RE = re.compile(
+    r"(?:有没有|有|是否|会不会|存在)[^，。？?]{0,6}(?:撞车|冲突|撞了|撞上|撞时间)"
+    r"|(?:撞车|冲突)了?(?:吗|没有|没|么)"
+)
 #: 「哪些事已经过期了」（V1.473）—— 问句 + 过期/逾期/超时。
 _OVERDUE_LIST_RE = re.compile(
     r"(?:哪些|哪几件|什么|有啥|还有啥|几件).{0,4}(?:过期|逾期|超时)"
@@ -2873,7 +2878,7 @@ class ChatService:
         # 「我该先做哪件」（V1.376）：顺序在参谋层手里（承诺逾期 > 等候超时 >
         # 今天排期），模型看不见库、排不了这个序 —— 它只会把今天第一条端出来。
         if any(w in stripped for w in _FIRST_WORDS):
-            first = self._answer_first()
+            first = self._answer_first(stripped)
             if first is not None:
                 return first
         if (
@@ -2994,6 +2999,10 @@ class ChatService:
         overdue_list = self._answer_overdue_list(stripped)
         if overdue_list is not None:
             return overdue_list
+        # 「明天有没有撞车」（V1.477）：同刻压着两件的那几格，直接答有没有。
+        clash_ask = self._answer_clash_ask(stripped)
+        if clash_ask is not None:
+            return clash_ask
         mentioned = self._answer_mention(stripped)
         if mentioned is not None:
             return mentioned
@@ -7367,7 +7376,50 @@ class ChatService:
             suggestions=("今天该做什么", "我最近有什么要交的"),
         )
 
-    def _answer_first(self) -> ChatReply | None:
+    def _answer_clash_ask(self, text: str) -> ChatReply | None:
+        """「明天有没有撞车」（V1.477）—— 同刻压着两件的那几格，直接答。
+
+        真机落到澄清卡。日子词用 ``parse_date_expr``（与别处同一份）；
+        只认有钟点的同刻（``_clash_buckets`` 的口径），不另造一份判据。
+        """
+        if _CLASH_ASK_RE.search(text) is None:
+            return None
+        from ..cli.parse import parse_date_expr
+
+        today = self._clock.today()
+        day = parse_date_expr(text, today) or today
+        want = "今天" if day == today else speak_day(day, today)
+        tasks = [
+            t
+            for t in self._repo.list_open()
+            if t.scheduled_for == day
+        ]
+        if not tasks:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{want}没有排进来的事，也就没有撞车的。",
+                suggestions=("明天有什么安排", "今天该做什么"),
+            )
+        clashes = self._clash_buckets(tasks)
+        if not clashes:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"{want}没有撞车的 —— {len(tasks)} 件排在不同钟点。",
+                items=tuple(self._detail_item(t) for t in tasks),
+                suggestions=("明天有什么安排", "今天该做什么"),
+            )
+        body = "；".join(
+            f"{slot} 那会儿撞了 {len(titles)} 件：{'、'.join(titles)}"
+            for slot, titles in clashes
+        )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"{want}有撞车：{body}。挑一件挪个钟点就行（说「把某件挪到几点」）。",
+            items=tuple(self._detail_item(t) for t in tasks),
+            suggestions=("明天有什么安排", "今天该做什么"),
+        )
+
+    def _answer_first(self, text: str = "") -> ChatReply | None:
         """「我该先做哪件」—— 顺序来自参谋层，不在这里另排一遍（V1.376）。
 
         探针里这句被答成「今天上午十点看日报，就这一件」：它只看了今天视图。
@@ -7376,7 +7428,43 @@ class ChatService:
 
         没有参谋层（未注入）或它给不出结果时，退回今天视图第一条 ——
         宁可给它今天这件，也不给一句「我算不出来」。
+
+        点名了某一天（「明天最要紧的是什么」，V1.476）就**只答那一天**：
+        此前它拿今天的「先动这件」去答「明天」的，屏幕上看着像答对了。
         """
+        if text:
+            from ..cli.parse import parse_date_expr
+
+            today0 = self._clock.today()
+            day = parse_date_expr(text, today0)
+            if day is not None and day != today0:
+                want = speak_day(day, today0)
+                day_tasks = [
+                    t
+                    for t in self._repo.list_open()
+                    if t.scheduled_for == day
+                ]
+                if not day_tasks:
+                    return ChatReply(
+                        ChatReplyKind.ANSWER,
+                        f"{want}没有排进来的事 —— 不用先动哪一件。",
+                        suggestions=("明天有什么安排", "今天该做什么"),
+                    )
+                day_tasks.sort(
+                    key=lambda t: (
+                        t.reminder_time or t.due_time or datetime.max,
+                        t.title,
+                    )
+                )
+                top_task = day_tasks[0]
+                when = top_task.reminder_time or top_task.due_time
+                clock = f"（{when:%H:%M}）" if when is not None else ""
+                return ChatReply(
+                    ChatReplyKind.ANSWER,
+                    f"{want}先动这件：「{top_task.title}」{clock}。",
+                    items=(self._detail_item(top_task),),
+                    suggestions=("明天有什么安排", "今天该做什么"),
+                )
         top = None
         if self._advisor is not None:
             report = self._advisor.report()
