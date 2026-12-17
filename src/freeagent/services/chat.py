@@ -1685,6 +1685,43 @@ def gap_for(words: str) -> str:
 #: 声称「动过」的说法。事实里明写「还是那天」时，这些一个都不能出现。
 _MOVE_WORDS = ("原来", "改成", "改到", "挪到", "调到")
 
+#: 只说了半天、没给钟点（V1.468）：「把跟张总的会挪到下午」。按半天的
+#: **起始钟点**落下去，并在回执里写明是按几点算的 —— 不猜一个像样的钟点
+#: 冒充他说过的话。判据看「改期动词之后」那一段（「把下午的会挪到明天」里
+#: 的「下午」说的是原来那条，不是新时间）。
+_PERIOD_WORDS = (
+    ("凌晨", 5),
+    ("早上", 9),
+    ("早晨", 9),
+    ("上午", 9),
+    ("中午", 12),
+    ("下午", 14),
+    ("傍晚", 18),
+    ("晚上", 19),
+    ("夜里", 21),
+)
+_MOVE_TAIL_RE = re.compile(
+    r"(?:改到|改在|推迟到|推到|挪到|延到|顺延到|改期到|放到|排到|调到)"
+)
+
+
+def _period_word(text: str) -> tuple[str, int] | None:
+    """这句话里有没有「上午/下午/晚上」这类半天词（V1.468）。"""
+    for word, hour in _PERIOD_WORDS:
+        if word in text:
+            return word, hour
+    return None
+
+
+def _after_move_period(text: str) -> tuple[str, int] | None:
+    """改期动词**之后**那段里的半天词（V1.468）。"""
+    cut = -1
+    for m in _MOVE_TAIL_RE.finditer(text):
+        cut = max(cut, m.end())
+    if cut < 0:
+        return None
+    return _period_word(text[cut:])
+
 
 def _claims_a_move(spoken: str) -> bool:
     """那天本来就没变，模型却说成「原来…改到…」（V1.353）。
@@ -8916,6 +8953,7 @@ class ChatService:
         # 它指的是这条本来就排着的那天改成 10:30，由 ``apply_mutation``
         # 只动钟点。真没给时间才问。
         at_time = None
+        period_note = ""
         if plan.action == RESCHEDULE:
             at_time = self._clock_in_text(
                 text,
@@ -8928,6 +8966,20 @@ class ChatService:
                 # 「把这个会推迟半小时」在装没装模型的机器上两个结果：
                 # 一个有模型就挪、一个只会反问「改到哪天」。
                 at_time = self._relative_clock(text, target)
+            if at_time is None:
+                # 「把跟张总的会挪到下午」（V1.468）：只给了**半天**、没给钟点。
+                # 此前 `_clock_in_text` 返回 None，接着 `needs_when` 成立 →
+                # 反问「改到哪天？」—— 他说的是几点，被问的是哪天，答非所问。
+                # 按半天的起始钟点落下去，并在回执里**说清是按几点算的**：
+                # 估了不说，与猜错一样难发现（同 V1.460「按一天算」的规矩）。
+                _period = _after_move_period(text)
+                if _period is None and plan.when is None:
+                    _period = _period_word(text)
+                if _period is not None:
+                    at_time = (_period[1], 0)
+                    period_note = (
+                        f"（没给钟点，按{_period[0]} {_period[1]} 点算的）"
+                    )
         if plan.needs_when and at_time is None:
             return ChatReply(
                 ChatReplyKind.CLARIFY,
@@ -8986,6 +9038,8 @@ class ChatService:
             sentence = self._mutation_sentence(
                 target, after, plan, self._clock.today()
             )
+        if period_note:
+            sentence = sentence + period_note
         return ChatReply(
             ChatReplyKind.RECORDED,
             sentence,
