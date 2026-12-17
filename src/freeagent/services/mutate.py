@@ -633,11 +633,104 @@ def _person_words(text: str) -> list[str]:
     return seen
 
 
+#: 纯时间词（整词）—— 不参与「标题里找名字」（V1.483）。
+_TIME_TOKEN_RE = re.compile(
+    r"(?:今天|明天|后天|大后天|昨天|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"
+    r"|这周|下周|上周|本周|这星期|下星期|本月|这个月|下个月|上午|下午|晚上|中午|早上|凌晨|傍晚|今晚|今早"
+    r"|[0-9一二三四五六七八九十]{1,2}\s*[点:：](?:半|一刻|三刻)?(?:之前|前|钟)?)"
+)
+_KW_SUFFIXES = ("的截止", "截止时间", "的期限", "的日期", "截止")
+#: 判「字面重合」时先把时间词剥掉 —— 「周五」撞「这周五前」是时间撞时间，不是名字。
+_SOURCE_TIME_RE = re.compile(
+    r"(?:今天|明天|后天|大后天|昨天|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"
+    r"|这周|下周|上周|本周|本月|这个月|下个月|上午|下午|晚上|中午|早上|凌晨|傍晚|改到|改在|改期到)"
+)
+
+
+def _norm_keyword_word(word: str) -> str:
+    for suffix in _KW_SUFFIXES:
+        if word.endswith(suffix) and len(word) > len(suffix):
+            return word[: -len(suffix)]
+    return word
+
+
+def _shared_run(a: str, b: str) -> int:
+    """两个字串最长的公共连续片段长度（V1.481）。只用于「哪天哪一件」的兜底。"""
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for ca in a:
+        cur = [0] * (len(b) + 1)
+        for j, cb in enumerate(b, 1):
+            if ca == cb:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
+#: 半天词 → (起钟点, 止钟点)，闭区间（V1.481）。「取消明天下午的会」。
+_MUTATION_PART = (
+    ("凌晨", 0, 6),
+    ("早上", 5, 11),
+    ("上午", 6, 12),
+    ("中午", 11, 14),
+    ("下午", 12, 18),
+    ("傍晚", 17, 20),
+    ("晚上", 18, 24),
+)
+
+
+def _day_scoped_target(
+    source: str, open_tasks: Sequence[Any], today: Any
+) -> Any | None:
+    """句子里点名了某天（可带半天）时，在**那一天**的未结束里挑唯一一件（V1.481）。
+
+    真机：「取消明天下午的会」→「认不出你说的是哪件」列了三件；可明天下午
+    只有一件。判据层层收：先是那天 → 再是半天（靠 ``due_time or reminder_time``
+    的钟点，落在区间内）→ 最后拿句子的字面去比标题（最长公共片段 ≥ 2 且唯一
+    最长）。任一层剩下不是恰好一条就不挑 —— 改期/取消是动库，猜错比多问贵。
+    """
+    if not source or today is None:
+        return None
+    from ..cli.parse import parse_date_expr
+
+    day = parse_date_expr(source, today)
+    if day is None or day == today:
+        return None
+    pool = [t for t in open_tasks if getattr(t, "scheduled_for", None) == day]
+    part = next((p for p in _MUTATION_PART if p[0] in source), None)
+    if part is not None:
+        _, lo, hi = part
+        pool = [
+            t
+            for t in pool
+            if (t.due_time or t.reminder_time) is not None
+            and lo <= (t.due_time or t.reminder_time).hour <= hi
+        ]
+        # 带了半天：那天那半天只剩一件，就是它（「取消明天下午的会」）。
+        if len(pool) == 1:
+            return pool[0]
+    if len(pool) < 2:
+        # 没带半天、那天又只有一件：**不挑**（V1.483）。「把周报的截止改到
+        # 周五」那天恰有一件别的，按天挑就会把别人的事改了 —— 只在半天已
+        # 收窄时才许「唯一即它」，否则要名字对得上（下面那步）。
+        return None
+    bare = _SOURCE_TIME_RE.sub(" ", source)
+    runs = [(_shared_run(t.title, bare), t) for t in pool]
+    top = max(r for r, _ in runs)
+    winners = [t for r, t in runs if r == top]
+    if top >= 2 and len(winners) == 1:
+        return winners[0]
+    return None
+
+
 def pick_target(
     mutation: Mutation,
     *,
     context_ids: Sequence[str],
     open_tasks: Sequence[Any],
+    today: Any = None,
 ) -> tuple[Any | None, tuple[Any, ...]]:
     """挑出那一条。返回 ``(选中的, 候选)``；挑不唯一时 ``选中的`` 为 ``None``。
 
@@ -660,6 +753,11 @@ def pick_target(
     # 一件被答成「你说的是哪一条？」。名字命中了就用名字，指代只在名字
     # 落空时兜底。
     words = [w for w in mutation.keywords.split(" ") if w] if mutation.keywords else []
+    # 「帮我把周报的截止改到周五」（V1.483）：关键词里那个「周五」不是名字，
+    # 是时间 —— 拿它去比标题会把「这周五前把…」那条改掉（改的还是别人的事）。
+    # 纯时间词一律不参与挑目标；「周报的截止」去掉「的截止」再比。
+    substantive = [w for w in words if not _TIME_TOKEN_RE.fullmatch(w)]
+    words = [_norm_keyword_word(w) for w in substantive]
     hits: list[Any] = []
     if words:
         hits = [t for t in open_tasks if all(w in t.title for w in words)]
@@ -681,6 +779,12 @@ def pick_target(
                 return picked[0], ()
     if len(hits) == 1:
         return hits[0], ()
+    # 点了名却没命中（库里没有「周报」这条）→ 按天兜底也只在句子本身
+    # 点出了那天的那一件时才行（带半天 / 名字对得上），见 `_day_scoped_target`。
+    if not hits:
+        scoped = _day_scoped_target(mutation.source or "", open_tasks, today)
+        if scoped is not None:
+            return scoped, ()
     if mutation.deictic:
         # 「它」 = 上一屏第一条。**只取一条**：两条都算「它」就等于没指。
         for task_id in context_ids:

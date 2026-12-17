@@ -350,7 +350,11 @@ _ROLE_LIST_WORDS = (
     "有哪些角色", "哪些角色", "什么角色",
     "角色列表", "脉络列表",
 )
-_WAITING_WORDS = ("等谁", "在等", "等什么", "卡住", "等候")
+_WAITING_WORDS = ("等谁", "在等", "等什么", "卡住", "等候", "谁欠我", "欠我东西", "还欠我")
+#: 「这周还几天」「本月还剩几天」（V1.482）。此前被周视图吞成清点清单。
+_DAYS_LEFT_RE = re.compile(
+    r"(?:这周|本周|这星期|这个星期|这个月|本月).{0,3}(?:还剩|还|剩|有).{0,2}(?:几|多少)天"
+)
 _REMINDER_WORDS = ("提醒", "会不会忘", "别忘")
 #: 那条提醒响过之后、用户什么都没做（V1.368）。这个字符串**同时是判据**
 #: （见 ``_answer_fired`` 数「还没动」的条数），所以只在这里定义一次。
@@ -696,6 +700,22 @@ _VIEWS: tuple[tuple[str, str], ...] = (
 )
 
 _RANGE_TOKEN_RE = re.compile(r"最近\s*(\d+)\s*(天|周|个月)")
+#: 「最近三天 / 接下来两周 / 未来一个月有什么安排」（V1.480）。口语里数字
+#: 多半写成汉字 —— `_RANGE_TOKEN_RE` 只认阿拉伯数字，所以另起一条。
+_PLAN_SPAN_RE = re.compile(r"(?:最近|接下来|未来|后面)\s*(\d+|[一二两三四五六七八九十]+)\s*(天|周|个?月)")
+_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_num(token: str) -> int:
+    """「3」「三」「十二」→ 整数。只认 1–99，认不出返回 0（调用方按 0 判空）。"""
+    if token.isdigit():
+        return int(token)
+    if "十" in token:
+        head, _, tail = token.partition("十")
+        tens = _CN_DIGITS.get(head, 1) if head else 1
+        ones = _CN_DIGITS.get(tail, 0) if tail else 0
+        return tens * 10 + ones
+    return _CN_DIGITS.get(token, 0)
 _LAST_WEEK_RE = re.compile(r"上上周|上周|上星期|上个星期")
 _THIS_WEEK_RE = re.compile(r"这周|本周|这星期")
 _TODAY_ONLY_RE = re.compile(r"今天|今日")
@@ -4029,6 +4049,21 @@ class ChatService:
         # 所以先查名单不影响点名的那条路。
         if any(w in text for w in _ROLE_LIST_WORDS):
             return self._tag(self._answer_roles(text), "role")
+        # 「我欠谁的回话」（V1.482）：库里只记着「我在等别人」，没记「别人在等
+        # 我」—— 老实说没记，别答成「没有谁在等你回话」（那是另一件事）。
+        if "我欠" in text and any(w in text for w in ("回话", "回复", "回音", "答复")):
+            return self._tag(
+                ChatReply(
+                    ChatReplyKind.ANSWER,
+                    "库里只记着「我在等别人」的事 —— 谁在等我回话没记，这句答不了。\n"
+                    "想跟一句就说「等张总回…」，我记上（那是你在等对方）。",
+                    suggestions=("我在等什么", "今天该做什么"),
+                ),
+                "waiting",
+            )
+        _left_m = _DAYS_LEFT_RE.search(text)
+        if _left_m is not None:
+            return self._tag(self._answer_days_left(_left_m.group(0)), "days_left")
         if any(w in text for w in _WAITING_WORDS):
             return self._tag(self._answer_waiting(), "waiting")
         # 「刚才提醒我什么」必须排在「有什么提醒」**前面**（V1.368）：
@@ -4051,6 +4086,27 @@ class ChatService:
             return self._tag(self._answer_progress(text), "progress")
         if any(w in text for w in _NEXT_WEEK_WORDS) and any(w in text for w in _NEXT_WEEK_ASKS):
             return self._tag(self._answer_week(next_week=True), "next_week")
+        # 「最近三天有什么安排」「接下来一周有什么」（V1.480）：问的是未来
+        # 一段日子 —— 落进今天视图（「今天就一件…」）看着像答对了。
+        _span_m = _PLAN_SPAN_RE.search(text)
+        if (
+            _span_m is not None
+            and _cn_num(_span_m.group(1)) > 0
+            and not any(w in text for w in _DONE_WORDS + _DID_WORDS)
+            and any(a in text for a in _TOMORROW_ASKS)
+        ):
+            _amount = _cn_num(_span_m.group(1))
+            _unit = _span_m.group(2).lstrip("个")
+            _days = _amount * {"天": 1, "周": 7, "月": 30}[_unit]
+            _today = self._clock.today()
+            return self._tag(
+                self._answer_span(
+                    _today,
+                    _today + timedelta(days=_days - 1),
+                    f"接下来 {_amount} {_unit}",
+                ),
+                "span",
+            )
         if any(w in text for w in _WEEK_WORDS):
             # 「这周我做了什么」问的是**做完的**（V1.373）。不先接这一句，
             # 它会被 week 视图答成一串还没做的事 —— 问过去答未来。
@@ -5845,6 +5901,37 @@ class ChatService:
                              for i, it in enumerate(items, 1)),
             items=items,
             suggestions=("今天该做什么",),
+        )
+
+    def _answer_days_left(self, phrase: str) -> ChatReply:
+        """「这周还几天」「本月还剩几天」（V1.482）：问的是剩多少天，不是清单。"""
+        today = self._clock.today()
+        weekday_names = "一二三四五六日"
+        if "月" in phrase:
+            nxt = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+            end = nxt - timedelta(days=1)
+            left = (end - today).days
+            if left <= 0:
+                body = f"今天就是这个月最后一天（{today.month} 月 {today.day} 日）。"
+            else:
+                body = (
+                    f"今天是 {today.month} 月 {today.day} 日，到月底还有 {left} 天"
+                    f"（{end.month} 月 {end.day} 日）。"
+                )
+            return ChatReply(
+                ChatReplyKind.ANSWER, body, suggestions=("这个月有什么安排", "今天该做什么")
+            )
+        left = 6 - today.weekday()
+        if left <= 0:
+            body = f"今天就是周日（{today.month} 月 {today.day} 日），这周到今天为止。"
+        else:
+            end = today + timedelta(days=left)
+            body = (
+                f"今天周{weekday_names[today.weekday()]}，离周日还有 {left} 天"
+                f"（{end.month} 月 {end.day} 日）。"
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER, body, suggestions=("这周有什么安排", "今天该做什么")
         )
 
     def _stamp(self, when: datetime) -> str:
@@ -7938,15 +8025,25 @@ class ChatService:
             label = "这个月"
         nxt = (first + timedelta(days=32)).replace(day=1)
         end = nxt - timedelta(days=1)
-        tasks = self._repo.list_open_between(first, end)
-        span = f"{self._day_words(first)}到 {self._day_words(end)}"
+        return self._answer_span(first, end, label, empty_suffix="要不要现在定两件？")
+
+    def _answer_span(
+        self, start: date, end: date, label: str, *, empty_suffix: str = ""
+    ) -> ChatReply:
+        """一段日子（月 / 「最近 N 天 / 接下来 N 周」）里排着的事（V1.478 / V1.480）。
+
+        周有 ``_answer_week``、日有 ``_answer_on_day``，月与任意长度的一段
+        共用这里：只清点、不排序、不排分。
+        """
+        tasks = self._repo.list_open_between(start, end)
+        span = f"{self._day_words(start)}到 {self._day_words(end)}"
         head = f"{label}（{span}）"
         if not tasks:
             return ChatReply(
                 ChatReplyKind.ANSWER,
-                f"{head}没有排进来的事。要不要现在定两件？",
+                f"{head}没有排进来的事。{empty_suffix}",
                 suggestions=("今天该做什么", "下周有什么安排"),
-                facts=((label, f"{self._day_words(first)} 到 {self._day_words(end)}"), ("几件", "0 件")),
+                facts=((label, f"{self._day_words(start)} 到 {self._day_words(end)}"), ("几件", "0 件")),
             )
         lines = [
             f"{i}. {self._day_words(task.scheduled_for)}　{task.title}"
@@ -7959,7 +8056,7 @@ class ChatService:
             for i, task in enumerate(tasks, 1)
         ]
         facts: list[tuple[str, str]] = [
-            (label, f"{self._day_words(first)} 到 {self._day_words(end)}"),
+            (label, f"{self._day_words(start)} 到 {self._day_words(end)}"),
             ("几件", f"{len(tasks)} 件"),
         ]
         for i, task in enumerate(tasks, 1):
@@ -9015,7 +9112,8 @@ class ChatService:
         """
         plan = delete_target_hint(text)
         target, _candidates = pick_target(
-            plan, context_ids=tuple(context_ids), open_tasks=self._tasks.list_open()
+            plan, context_ids=tuple(context_ids), open_tasks=self._tasks.list_open(),
+            today=self._clock.today(),
         )
         if target is None:
             return ChatReply(
@@ -9361,7 +9459,8 @@ class ChatService:
             return self._move_all(plan, text)
         open_tasks = self._tasks.list_open()
         target, candidates = pick_target(
-            plan, context_ids=tuple(context_ids), open_tasks=open_tasks
+            plan, context_ids=tuple(context_ids), open_tasks=open_tasks,
+            today=self._clock.today(),
         )
         if target is None and plan.action == RESUME:
             # 「这件我接着跟」而它已经被放下了（V1.410）：放下的件不在
@@ -9376,6 +9475,7 @@ class ChatService:
                     t for t in self._tasks.list_all()
                     if t.state is TaskState.DROPPED
                 ],
+                today=self._clock.today(),
             )
         if target is None:
             return self._which_one(candidates, plan)
