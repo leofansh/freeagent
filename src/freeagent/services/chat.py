@@ -8400,6 +8400,27 @@ class ChatService:
         if _THIS_WEEK_RE.search(text):
             return (datetime.combine(monday, datetime.min.time()),
                     midnight + timedelta(days=1), "本周")
+        # 「上午干了什么」—— 一天里的半天也要认（V1.466）。此前落到澄清卡：
+        # 问句里有「干了什么」，可窗口认不出「上午」，`_time_window` 返回
+        # None，整句就被当成「我没听懂」交回去了。半天的**两头**都要卡：
+        # 只卡起点，上午的窗口会一路开到此刻，14:00 做的也会被说成上午。
+        for _word, _from, _to, _label in (
+            ("上午", 0, 12, "今天上午"),
+            ("早上", 0, 12, "今天早上"),
+            ("今早", 0, 12, "今天早上"),
+            ("中午", 11, 14, "今天中午"),
+            ("下午", 12, 18, "今天下午"),
+            ("晚上", 18, 24, "今天晚上"),
+        ):
+            if _word in text:
+                return (
+                    midnight + timedelta(hours=_from),
+                    min(
+                        now + timedelta(seconds=1),
+                        midnight + timedelta(hours=_to),
+                    ),
+                    _label,
+                )
         if _TODAY_ONLY_RE.search(text):
             return (midnight, now + timedelta(seconds=1), "今天")
         found = _RANGE_TOKEN_RE.search(text)
@@ -9020,12 +9041,26 @@ class ChatService:
         这是刻意的（重启不丢、多端可测）。
         """
         if not candidates:
+            # V1.465：那句「现在没有未结束的事」在自己脑袋上打了一枪 ——
+            # 真机「周四的会推到周五」撞到它，而库里五条都还开着。没有
+            # 候选有两种情形：库里真空（照旧劝他记一条）/ 认不出是哪件
+            # （把手上还没结束的摆出来，让他指一条）。
+            opened = self._repo.list_open()
+            if not opened:
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    "没找到你说的那一条 —— 手上还没有未结束的事，没有可改的。"
+                    "要办什么直接说一句，我记上。",
+                    suggestions=("记一件事", "今天该做什么"),
+                )
+            shown = opened[:6]
             return ChatReply(
                 ChatReplyKind.CANNOT,
-                "没找到你说的那一条 —— 现在没有未结束的事，"
-                "或者这句里认不出是哪件。换个说法点明是哪件"
-                "（「把周报标完成」），或者问我「今天该做什么」看一眼。",
-                suggestions=("今天该做什么",),
+                "认不出你说的是哪件 —— 手上还没结束的是：\n"
+                + "\n".join(f"· {t.title}" for t in shown)
+                + "\n换个说法点明是哪件（「把周报标完成」），我照办。",
+                items=tuple(self._detail_item(t) for t in shown),
+                suggestions=tuple(t.title for t in shown[:3]),
             )
         words = {DONE: "标完成", DROP: "先放放", UNREMIND: "先不提醒"}.get(
             plan.action, ""
