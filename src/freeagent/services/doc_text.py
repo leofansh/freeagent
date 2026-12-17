@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from datetime import date, datetime, time
 from pathlib import Path
 import logging
@@ -53,6 +54,11 @@ try:
 except ImportError as exc:  # pragma: no cover
     log.warning("【doc_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
     PdfReader = None
+try:
+    from pptx import Presentation
+except ImportError as exc:  # pragma: no cover
+    log.warning("【doc_text】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
+    Presentation = None
 
 __all__ = ["DocText", "extract", "suffix_of", "install_hint", "SUPPORTED_SUFFIXES",
            "MAX_BYTES", "MAX_CHARS"]
@@ -69,8 +75,13 @@ TEXT_SUFFIXES = frozenset(
     {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log", ".yaml", ".yml"}
 )
 
+#: 网页报告 / HTML 文档（V1.509）。用标准库 ``html.parser``，不需要 extra。
+HTML_SUFFIXES = frozenset({".html", ".htm"})
+
 #: 能读的扩展名。
-SUPPORTED_SUFFIXES = frozenset({".docx", ".xlsx", ".pdf"}) | TEXT_SUFFIXES
+SUPPORTED_SUFFIXES = (
+    frozenset({".docx", ".xlsx", ".pptx", ".pdf"}) | HTML_SUFFIXES | TEXT_SUFFIXES
+)
 
 #: 老式二进制格式：**认得出、读不了、给下一步**。
 #: 不列出来也能落到「读不了」那句，但那时候用户不知道该怎么办 ——
@@ -80,8 +91,8 @@ _LEGACY = {
             "用 Word/WPS 另存为 .docx 再发，我就能读。",
     ".xls": "这是老式 Excel（.xls，二进制格式），读不了。"
             "另存为 .xlsx 再发，我就能读。",
-    ".ppt": "PPT 我读不了（目前支持 Word / Excel / PDF / 纯文本）。",
-    ".pptx": "PPT 我读不了（目前支持 Word / Excel / PDF / 纯文本）。",
+    ".ppt": "这是老式 PowerPoint（.ppt，二进制格式），读不了。"
+            "用 PowerPoint/WPS 另存为 .pptx 再发，我就能读。",
 }
 
 #: 装文档组件的命令。**写在一处**：这条话会进用户回复，两处写就会漂。
@@ -91,6 +102,7 @@ _INSTALL = 'pip install ".[docs]"'
 _READY = {
     ".docx": lambda: _docx is not None,
     ".xlsx": lambda: openpyxl is not None,
+    ".pptx": lambda: Presentation is not None,
     ".pdf": lambda: PdfReader is not None,
 }
 
@@ -144,7 +156,8 @@ def extract(path: str | Path, *, max_chars: int = MAX_CHARS) -> DocText:
         return DocText(
             kind=kind,
             reason=f"这种文件（{suffix or '没有扩展名'}）我读不了："
-                   "目前能读 Word(.docx) / Excel(.xlsx) / PDF / 纯文本。",
+                   "目前能读 Word(.docx) / Excel(.xlsx) / PowerPoint(.pptx) / "
+                   "PDF / HTML / 纯文本。",
         )
     # **没装 extra 就说没装**。让它走到下面去「解析失败」，用户会以为文件
     # 有问题、反复重发 —— 而真正的原因是本机少一个包。
@@ -174,8 +187,12 @@ def extract(path: str | Path, *, max_chars: int = MAX_CHARS) -> DocText:
             text, why = _docx_text(target, max_chars)
         elif suffix == ".xlsx":
             text, why = _xlsx_text(target)
+        elif suffix == ".pptx":
+            text, why = _pptx_text(target, max_chars)
         elif suffix == ".pdf":
             text, why = _pdf_text(target, max_chars)
+        elif suffix in HTML_SUFFIXES:
+            text, why = _html_text(target)
         else:
             text, why = _plain_text(target)
     except Exception as exc:  # noqa: BLE001 - 三个库的异常种类太多，边界统一兜住
@@ -347,6 +364,120 @@ def _pdf_text(path: Path, max_chars: int) -> tuple[str, str]:
         return "", ("这个 PDF 读不出文字 —— 多半是扫描件（图片型 PDF，里面没有"
                     "文字层）。要读它得先 OCR 转一遍。")
     return text, ""
+
+
+# --------------------------------------------------------------------------- #
+# PowerPoint（.pptx，V1.509）
+# --------------------------------------------------------------------------- #
+def _pptx_text(path: Path, max_chars: int) -> tuple[str, str]:
+    """按幻灯片顺序读文字与表格。图片里的字读不出 —— 没找到文字就直说。"""
+    presentation = Presentation(str(path))
+    blocks: list[str] = []
+    budget = 0
+    for index, slide in enumerate(presentation.slides, 1):
+        parts: list[str] = []
+        for shape in slide.shapes:
+            if getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    cells = [_flat(cell.text) for cell in row.cells]
+                    while cells and not cells[-1]:
+                        cells.pop()
+                    if any(cells):
+                        parts.append("\t".join(cells))
+                continue
+            if getattr(shape, "has_text_frame", False):
+                text = _flat(shape.text)
+                if text:
+                    parts.append(text)
+        if not parts:
+            continue
+        block = f"# 幻灯片 {index}\n" + "\n".join(parts)
+        blocks.append(block)
+        budget += len(block)
+        if budget > max_chars:  # 读到够用就停
+            break
+    text = "\n\n".join(blocks)
+    if not text.strip():
+        return "", "这个 PPT 里没找到文字（可能全是图片）。"
+    return text, ""
+
+
+# --------------------------------------------------------------------------- #
+# HTML（.html / .htm，V1.509）—— 标准库，零依赖
+# --------------------------------------------------------------------------- #
+class _HtmlText(HTMLParser):
+    """把 HTML 拆成人看的行：跳过脚本/样式，块级元素换行、表格单元格用制表符。"""
+
+    _SKIP = frozenset({"script", "style", "noscript"})
+    _BLOCK = frozenset({
+        "p", "div", "section", "article", "header", "footer", "li", "tr",
+        "h1", "h2", "h3", "h4", "h5", "h6", "title", "blockquote", "pre",
+    })
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+        self._cell = False
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in self._SKIP:
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if tag == "br":
+            self.parts.append("\n")
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
+            self._cell = True
+            self.parts.append("\t")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIP and self._skip:
+            self._skip -= 1
+            return
+        if self._skip:
+            return
+        if tag in self._BLOCK:
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
+            self._cell = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip:
+            return
+        if self._cell:
+            self.parts.append(_flat(data))
+        else:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        lines: list[str] = []
+        for line in "".join(self.parts).splitlines():
+            # 只收拢空格、保留制表符：表格一行的列分隔就靠它。
+            cleaned = re.sub(r"[ \u3000]+", " ", line).strip(" \u3000\r\t")
+            if cleaned:
+                lines.append(cleaned)
+        return "\n".join(lines)
+
+
+def _html_text(path: Path) -> tuple[str, str]:
+    raw = path.read_bytes()
+    for encoding in ("utf-8-sig", "gb18030", "utf-8"):
+        try:
+            body = raw.decode(encoding)
+            break
+        except UnicodeDecodeError as exc:
+            log.info("HTML 按 %s 解码失败，换下一种：%s", encoding, exc)
+            continue
+    else:  # pragma: no cover - 上面 utf-8 带 replace 总能返回
+        body = raw.decode("utf-8", "replace")
+    parser = _HtmlText()
+    parser.feed(body)
+    parser.close()
+    return parser.text(), ""
 
 
 # --------------------------------------------------------------------------- #

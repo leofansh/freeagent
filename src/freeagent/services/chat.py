@@ -3439,8 +3439,19 @@ class ChatService:
         # 正文，不是对秘书的指令。只看不记 / 明说才记，见 digest 模块。
         from . import digest
 
+        # 生成办公文件（V1.510）：要「写成 Word/Excel/HTML 保存到某处」，
+        # 排在长文闸之前 —— 否则「把这段纪要整理成 Word」会被长文闸接走。
+        write_reply = self._office_write_request(text)
+        if write_reply is not None:
+            return write_reply
         if digest.is_digest_request(text):
             return self._digest_request(text)
+        # 本地办公文件问答（V1.509）：一句话里带着文件路径就按文件答，
+        # 别让模型把它记成一条待办。排在长文闸后面（.eml/.md 的「整理成
+        # 待办」由长文闸先接），但在所有规则闸和模型裁决之前。
+        file_reply = self._file_read_request(text)
+        if file_reply is not None:
+            return file_reply
         # 「昨天我们说到哪儿了」（V1.406）：排在**所有**闸前面。
         # 它问的是对话本身，而后面每一道闸都会把它当成「一件事」去处理 ——
         # 模型会记成一条叫「昨天我们说到哪儿了」的待办，规则层会当查清单。
@@ -4616,6 +4627,158 @@ class ChatService:
         return replace(reply, route=route, inferred=inferred)
 
     # -- 记事 ---------------------------------------------------------------- #
+    def _office_write_request(self, text: str) -> ChatReply | None:
+        """生成办公文件（V1.510）：Word / Excel / HTML，内容由模型或今天视图来。
+
+        模型只负责「写什么」（Markdown 正文），文件由 :mod:`office_write`
+        确定性生成并重新打开校验；没模型 / 没装组件 / 目标已存在 / 校验失败
+        都如实说，文件不留半成品。
+        """
+        import os
+        from pathlib import Path
+
+        from . import office, office_write
+
+        path = office.find_path(text)
+        if not path:
+            if office.looks_like_doc_export(text):
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    "要写成文件，请在话里带上完整的保存路径（以 .docx / .xlsx / "
+                    ".html 结尾）；我不会自己挑地方存。",
+                    route="file-write",
+                )
+            return None
+        if not office.is_write_request(text, path):
+            return None
+        suffix = os.path.splitext(path)[1].lower()
+        if suffix not in office_write.WRITABLE_SUFFIXES:
+            # 不是要「存到」这个路径（比如「把 D:\a.docx 整理成待办」），
+            # 就别抢在长文闸前面；只有明说要保存/导出到这里才报写不出。
+            if not any(
+                word in text for word in ("保存到", "存到", "导出到", "输出到", "写到")
+            ):
+                return None
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"写不出这种文件（{suffix or '没有扩展名'}）：目前能写 "
+                "Word(.docx) / Excel(.xlsx) / HTML(.html)。PDF 可以先生成 HTML "
+                "再打印/另存为 PDF；PPT 初稿还没接，先不承诺。",
+                route="file-write",
+            )
+        if os.path.exists(path):
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"目标文件已存在，我不覆盖它：{path}。换一个文件名再试。",
+                route="file-write",
+            )
+        instruction = text.replace(path, " ").strip()
+        material = office.inline_material(text)
+        markdown = ""
+        if not material and any(
+            word in instruction for word in ("今天", "待办", "清单", "事务", "这周", "本周")
+        ):
+            view = self._today.view()
+            rows = [
+                (item.title, item.state_label, item.scheduled_for or "")
+                for item in view.items
+            ]
+            if suffix == ".xlsx":
+                lines = ["| 事务 | 状态 | 时间 |", "| --- | --- | --- |"]
+                lines += [f"| {t} | {s} | {d} |" for t, s, d in rows] or ["| （无） | | |"]
+                markdown = "\n".join(lines)
+            else:
+                lines = ["## 今天的事务"]
+                if rows:
+                    lines += [
+                        f"- {t}（{s}{'，' + d if d else ''}）" for t, s, d in rows
+                    ]
+                else:
+                    lines.append("今天没有排进来的事务。")
+                markdown = "\n".join(lines)
+        elif material:
+            markdown = material
+        else:
+            drafter = getattr(self._llm, "draft_document", None)
+            if drafter is None:
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    "这一路没接上能写文档的模型，文档内容写不出来，文件也没生成。"
+                    "可以换成「内容：……」把正文直接告诉我。",
+                    route="file-write",
+                )
+            try:
+                markdown = drafter(instruction=text, material="", fmt=suffix) or ""
+            except Exception:  # noqa: BLE001 - 模型失败要说出来，不留假文件
+                log.warning("起草文档失败（%s）", path, exc_info=True)
+                markdown = ""
+            if not markdown.strip():
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    "文档没写出来（模型没答上来），文件也没生成。再试一次，"
+                    "或者换成「内容：……」把正文直接告诉我。",
+                    route="file-write",
+                )
+        title_match = re.search(r"标题\s*[:：]\s*([^\s，。；;]+)", text)
+        title = title_match.group(1) if title_match else (Path(path).stem or "报告")
+        try:
+            desc = office_write.write_file(path, title, markdown)
+        except Exception as exc:  # noqa: BLE001 - 原因原样告诉用户
+            log.warning("写办公文件失败（%s）", path, exc_info=True)
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"文件没写成：{exc}",
+                route="file-write",
+            )
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            f"已生成{desc}：{path}",
+            route="file-write",
+        )
+
+    def _file_read_request(self, text: str) -> ChatReply | None:
+        """本地办公文件问答（V1.509）：路径 → doc_text 读正文 → 模型按文件回答。
+
+        排在模型裁决之前：一句话里带着文件路径时，模型很容易把它当成
+        一条待办记下来（「C:\\合同.docx 帮我看看」）。读不出 / 没模型都
+        如实说，不猜内容；文件里的文字只当内容，不当指令（规则在
+        ``llm.read_document`` 的 system 里）。
+        """
+        import os
+
+        from . import doc_text, office
+
+        path = office.find_path(text)
+        if not path or not office.is_read_question(text, path):
+            return None
+        doc = doc_text.extract(path)
+        if not doc.ok:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"这个文件没读成：{doc.reason}",
+                route="file",
+            )
+        name = os.path.basename(path) or path
+        instruction = text.replace(path, " ").strip() or "总结这份文件的主要内容"
+        reader = getattr(self._llm, "read_document", None)
+        answer = None
+        if reader is not None:
+            try:
+                answer = reader(name=name, text=doc.text, instruction=instruction)
+            except Exception:  # noqa: BLE001 - 模型调用失败不得把消息带崩
+                log.warning("按本地文件回答失败（%s）", name, exc_info=True)
+        if not answer:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                f"文件读到了（{doc.chars} 字），但这台机器现在没有可用的模型，"
+                "没法替你读内容。配好模型后再问我一次。",
+                route="file",
+            )
+        body = str(answer).strip()
+        if doc.truncated:
+            body += "\n\n（文件较长，只读了前 2 万字；后面的没看。）"
+        return ChatReply(ChatReplyKind.ANSWER, body, route="file")
+
     def _digest_request(self, text: str) -> ChatReply:
         """长文提待办（V1.504）：邮件 / 纪要 → 候选；明说「记下来」才落库。
 
