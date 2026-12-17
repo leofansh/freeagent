@@ -8742,6 +8742,11 @@ class ChatService:
         match = _TIDY_RE.search(text)
         if match is None:
             return None
+        # 「把跟张总过一下合同的会改到上午十点」（V1.489）：这是**改期**，
+        # `把…过一下` 只是被改的那件事的名字 —— 被 tidy 抢去会说「这件事
+        # 我做不了」，而用户要的是挪钟点。
+        if any(w in text for w in _RESCHEDULE_WORDS):
+            return None
         obj = (match.group("obj") or "").strip()
         if not any(sep in obj for sep in ("和", "、", "跟", "与")):
             return None

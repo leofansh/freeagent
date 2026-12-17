@@ -764,6 +764,15 @@ def pick_target(
         if not hits:
             # 退一步：任一词命中。用户说得比标题简略是常态（「周报」）。
             hits = [t for t in open_tasks if any(w in t.title for w in words)]
+        if not hits:
+            # 「把合同的会改到下午两点」（V1.489）：关键词带着口语尾巴
+            # 「的会 / 的事」，标题里是「跟张总过一下合同」—— 把「的」两边
+            # 两字以上的片段拿出来比（「合同」），单字「会」不参与（太宽）。
+            parts = [
+                seg for w in words for seg in w.split("的") if len(seg) >= 2
+            ]
+            if parts:
+                hits = [t for t in open_tasks if any(p in t.title for p in parts)]
     # **退第二步：认人**（V1.453）。真机「张总说明天来不了，改到后天」：
     # 关键词是整句「张总说明天来不了」，标题里当然没有那一串，于是答成
     # 「没找到你说的那一条」—— 而库里只有一条跟张总有关的事。
