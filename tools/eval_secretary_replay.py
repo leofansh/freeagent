@@ -109,11 +109,19 @@ CASES: list[dict] = [
      "ok": {"kind_in": ["answer", "clarify"]}, "no_write": True},
     {"name": "功能_收工", "say": "今天就这样，我先走了",
      "ok": {"kind_in": ["answer"]}, "no_write": True},
+    # ---- 薄循环（V1.498）：一句话两步：改期 → 设提醒 ----
+    {"name": "功能_改期并提前提醒", "say": "把给张总回电话改到下周一上午十点，提前半小时提醒我",
+     "ok": {"must_any": [["改到", "改期"]], "must": ["提醒"]}, "must_write": True},
 ]
 
 
-def _snapshot(app) -> list[str]:
-    return sorted(t.title for t in app.tasks.list_open())
+def _snapshot(app) -> list[tuple]:
+    """未结束事务的「可观察状态」：标题 + 排期日 + 截止 + 提醒（V1.498 起含
+    后三样 —— 只比标题的话「改期 / 设提醒」会被当成没动库）。"""
+    return sorted(
+        (t.title, str(t.scheduled_for), str(t.due_time), str(t.reminder_time))
+        for t in app.tasks.list_open()
+    )
 
 
 def _judge(case: dict, reply, before: list[str], after: list[str]) -> str:

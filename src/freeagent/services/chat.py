@@ -3252,6 +3252,10 @@ class ChatService:
         watch = self._answer_watch(stripped)
         if watch is not None:
             return watch
+        # 一句话两步：「改到某时，提前 N 提醒我」（V1.498 薄循环）。
+        looped = self._reschedule_then_remind(stripped, context_ids)
+        if looped is not None:
+            return looped
         # 「标完成」碰到一条带周期的，也不进模型（V1.363）：模型看不见那条
         # 规则，它会回「标完成了：看日报」—— 而用户要的是「这次算完、
         # 明天照叫」。这类句子的裁决同样只依赖规则。
@@ -5726,6 +5730,105 @@ class ChatService:
             return ""
         when = speak_day(worst.due_time.date(), today)
         return f"另外，「{worst.title}」{when}就该交了，到现在还没动。"
+
+    #: 「把 X 改到 Y，提前 N 提醒我」—— 一句话两步（V1.498 薄循环的第一步用例）。
+    _REMIND_AFTER_MOVE_RE = re.compile(
+        r"^\s*把?\s*(?P<obj>[^，,。]{1,24}?)\s*(?:改到|改在|挪到|推到|改期到)\s*"
+        r"(?P<when>[^，,。]{1,16}?)\s*[，,、]?\s*(?:并且|并|再|顺便|然后)?\s*"
+        r"(?:提前|预先|事先)?\s*(?P<num>[0-9一二两三四五六七八九十半]+)\s*"
+        r"(?P<unit>分钟|小时|钟头|天)?\s*(?:前)?(?:提醒我|叫我|通知我)"
+    )
+
+    @staticmethod
+    def _remind_offset_minutes(num: str, unit: str | None) -> int | None:
+        table = {"半": 0.5, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                 "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+        n = float(num) if (num.isascii() and num.isdigit()) else table.get(num)
+        if n is None or n <= 0:
+            return None
+        per = {"分钟": 1, None: 1, "小时": 60, "钟头": 60, "天": 1440}[unit]
+        return int(n * per)
+
+    def _reschedule_then_remind(
+        self, text: str, context_ids: Sequence[str]
+    ) -> ChatReply | None:
+        """薄循环用例：「改到某时，提前 N 提醒我」= 改期 → 设提醒 两步（V1.498）。
+
+        每步走 :class:`services.agent_loop.AgentLoop`：第一步失败就交回常规路径；
+        改期成了、提醒没设成（比如算出来那个时刻已经过了）也**不回滚改期**，
+        而是如实说「改期已完成、提醒没设成、为什么」—— 出了意外直接告诉 CEO。
+        """
+        m = self._REMIND_AFTER_MOVE_RE.search(text.strip())
+        if m is None:
+            return None
+        offset = self._remind_offset_minutes(m.group("num"), m.group("unit"))
+        if offset is None:
+            return None
+        from .agent_loop import AgentLoop, Tool
+        from .receipt import speak_day
+
+        state: dict[str, Any] = {}
+
+        def do_move(arg: Any) -> tuple[bool, str, Any]:
+            obj, when = arg
+            reply = self.mutate(f"把{obj}改到{when}", context_ids=context_ids)
+            if not reply.task_id:
+                return False, (reply.text.splitlines() or ["没改成"])[0], None
+            task = self._repo.get(reply.task_id)
+            if task is None:
+                return False, "改期后读不到那一条", None
+            day = task.scheduled_for
+            when_words = speak_day(day, self._clock.today()) if day else "（没日子）"
+            state["task_id"] = task.id
+            return True, f"「{task.title}」改到{when_words}", task.id
+
+        def do_remind(arg: Any) -> tuple[bool, str, Any]:
+            task_id = arg or state.get("task_id")
+            task = self._repo.get(task_id) if task_id else None
+            if task is None:
+                return False, "改期后读不到那一条，没设提醒", None
+            base = task.due_time or task.reminder_time
+            if base is None and task.scheduled_for is not None:
+                base = datetime.combine(
+                    task.scheduled_for, datetime.min.time()
+                ).replace(hour=9)
+            if base is None:
+                return False, "这条既没排日子也没截止，算不出该什么时候提醒", None
+            remind_at = base - timedelta(minutes=offset)
+            if remind_at <= self._clock.now():
+                return (
+                    False,
+                    f"提前 {offset} 分钟算出来是 {remind_at:%m-%d %H:%M}，"
+                    "那个时刻已经过了，所以没设提醒",
+                    None,
+                )
+            self._tasks.set_reminder_time(task.id, remind_at)
+            return True, f"{remind_at:%m-%d %H:%M} 提醒你", task.id
+
+        loop = AgentLoop(
+            {"reschedule": Tool("reschedule", do_move),
+             "set_reminder": Tool("set_reminder", do_remind)},
+            max_steps=2,
+        )
+        outcome = loop.run(
+            [("reschedule", (m.group("obj"), m.group("when"))),
+             ("set_reminder", None)]
+        )
+        if outcome.steps and not outcome.steps[0].ok:
+            return None  # 第一步没成：交回常规路径说实话（它更懂哪些情况）
+        first, second = outcome.steps[0], outcome.steps[1]
+        task = self._repo.get(state.get("task_id") or "")
+        if second.ok:
+            text_out = f"{first.summary}；提醒设好了：{second.summary}。"
+        else:
+            text_out = f"{first.summary}；但**提醒没设成**：{second.summary}。"
+        return ChatReply(
+            ChatReplyKind.RECORDED,
+            text_out,
+            items=(self._detail_item(task),) if task is not None else (),
+            task_id=task.id if task is not None else None,
+            route="loop",
+        )
 
     def _answer_clock_ask(self, text: str) -> ChatReply | None:
         """「今天几号」「现在几点」（V1.469）。
