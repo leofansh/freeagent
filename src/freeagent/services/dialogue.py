@@ -233,6 +233,7 @@ def build_messages(
     on_screen: Sequence[Any] = (),
     named: Sequence[Any] = (),
     rules: Sequence[str] = (),
+    again: str = "",
 ) -> tuple[str, str]:
     """拼 system / user。**给模型的是「能做什么」，不是「规则清单」。**
 
@@ -240,6 +241,8 @@ def build_messages(
     只有看见那张表才解得开。这也是本仓此前最大的浪费 —— 模型手里没有列表，
     于是「第二个」永远只能靠正则去猜。
     """
+    from . import thinking
+
     lines = [
         f"今天是 {today.isoformat()}（{_weekday(today)}）。",
         # 第一性原理的决策程序（V1.500）：先判他想干什么，再落到闭集；
@@ -247,6 +250,12 @@ def build_messages(
         "先判老板这句话想干什么：问信息 → show；交代一件新事 → record；"
         "改已有的一条 → complete / drop / reschedule；要删 → delete；"
         "都不是 → clarify 或 reply。**事实只来自下面的表，表里没有的不补。**",
+    ]
+    # 复杂问句才附思考骨架（V1.503）：不是每句都加，日常记账/查询不占 token。
+    think_line = thinking.prompt_line(text)
+    if think_line:
+        lines.append(think_line)
+    lines += [
         "你能做的事（每一格是一个**动作**）：" + "、".join(MOVES) + "。",
         "show 是「看点什么」，配一个范围 scope：" + "、".join(SCOPES) + "。",
         # 一句白话说清 tomorrow 与 today 的区别（V1.393）：闭集里只列名字时，
@@ -328,6 +337,12 @@ def build_messages(
     user = (f"最近的对话：\n{context}\n\n" if context else "") + f"用户说：{text}"
     if speaker:
         user += f"\n（说话人：{speaker}）"
+    if again:
+        # 复杂问句第一遍没按骨架答全（V1.503）：只点缺什么，不说判据细节。
+        system += (
+            f"\n上一遍这几处不行：「{again}」。"
+            "按这类问题的骨架把 reply 重写一遍，别加术语，也别编事实。"
+        )
     return system, user
 
 

@@ -2448,34 +2448,57 @@ class ChatService:
             # 到期」，得到的是一句「我没把握」（实测），而他屏幕上明明还有
             # 那两张卡。有屏时**不用**它顶替：屏幕才是用户此刻看到的那份。
             on_screen = list(named)
-        system, user = build_messages(
-            text,
-            today=self._clock.today(),
-            open_tasks=open_tasks,
-            roles=role_names,
-            context=context,
-            speaker=speaker,
-            on_screen=on_screen,
-            named=named,
-            rules=rules,
-        )
-        try:
-            payload = llm.plan_turn(system, user)
-        except Exception:  # noqa: BLE001
-            log.warning("模型裁决这一轮失败，交给规则链", exc_info=True)
-            self._incident = (
-                "刚才模型这一句没答上来（超时或连不上），这一句是按规则答的；"
-                "要是答得不对，换个说法再问一次。"
+        # 复杂问句的思考骨架（V1.503）：只有四类开放问句才配卡；答完用代码
+        # 检查 reply 是否按骨架给全，缺了**重问一遍**，还缺就如实告诉老板。
+        from . import thinking
+
+        kind = thinking.judge(text)
+        again = ""
+        plan: TurnPlan | None = None
+        for attempt in (1, 2):
+            system, user = build_messages(
+                text,
+                today=self._clock.today(),
+                open_tasks=open_tasks,
+                roles=role_names,
+                context=context,
+                speaker=speaker,
+                on_screen=on_screen,
+                named=named,
+                rules=rules,
+                again=again,
             )
-            return None
-        plan = parse_plan(payload, open_tasks=open_tasks)
-        if plan is None:
-            # 不合规的裁决不许动库，退回规则链；但**要让 CEO 知道退回了**。
-            log.warning("模型这一句的裁决不合规，退回规则链（raw=%r）", payload)
-            self._incident = (
-                "刚才模型回的话不合规、我没按它办，这一句是按规则答的；"
-                "要是答得不对，换个说法再问一次。"
-            )
+            try:
+                payload = llm.plan_turn(system, user)
+            except Exception:  # noqa: BLE001
+                log.warning("模型裁决这一轮失败，交给规则链", exc_info=True)
+                self._incident = (
+                    "刚才模型这一句没答上来（超时或连不上），这一句是按规则答的；"
+                    "要是答得不对，换个说法再问一次。"
+                )
+                return None
+            plan = parse_plan(payload, open_tasks=open_tasks)
+            if plan is None:
+                # 不合规的裁决不许动库，退回规则链；但**要让 CEO 知道退回了**。
+                log.warning("模型这一句的裁决不合规，退回规则链（raw=%r）", payload)
+                self._incident = (
+                    "刚才模型回的话不合规、我没按它办，这一句是按规则答的；"
+                    "要是答得不对，换个说法再问一次。"
+                )
+                break
+            if kind and plan.verb == "reply":
+                missing = thinking.missing_parts(kind, plan.reply)
+                if missing and attempt == 1:
+                    log.info("「%s」类回答缺 %s，带缺项重问一遍", kind, missing)
+                    again = "；".join(missing)
+                    continue
+                if missing:
+                    log.warning("「%s」类回答重问后仍缺 %s：%r", kind, missing, plan.reply)
+                    self._incident = (
+                        f"刚才这类「{kind}」的问题我没按骨架答全（{'；'.join(missing)}），"
+                        "要是觉得不够用，再问我一次。"
+                    )
+            break
         if log.isEnabledFor(logging.DEBUG):
             log.debug("plan %r -> %r (raw=%r)", text, plan, payload)
         return plan
