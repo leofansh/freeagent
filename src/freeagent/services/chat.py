@@ -577,6 +577,17 @@ _DUE_WHEN_RE = re.compile(
 #: 点什么？」）—— 一个秘书被问「有什么拖着」，答「你想记什么」，等于承认
 #: 自己不看账。
 _STUCK_RE = re.compile(r"(?:拖太久|拖很久|拖到现在|压了|压着|挂太久|挂了好几天|一直没动|迟迟没动)")
+
+#: 「这件事不用再提醒我了」（V1.502）：盲区里主动提的那件，老板说不用再提。
+#: 刻意**不收光秃秃的「不用提醒」** —— 那是撤掉某件事的提醒时间（mutate
+#: ``_UNREMIND_RE``），两件事后果不同：一个是「别再跟我说」，一个是「那件
+#: 事别叫我」。所以要么带指代词（这/那 + 件/事），要么带「再/老」。
+_BLIND_DISMISS_RE = re.compile(
+    r"(?:这|那)(?:件|条|个)?(?:事|事情)?(?:就)?(?:不用|不必|别|不要)(?:再|老)?(?:提醒|提|念叨|说)"
+    r"|(?:不用|不必|别|不要)(?:再|老)(?:提醒我|提|念叨)(?:这|那)?(?:件|类)?(?:事)?"
+    r"|(?:以后|往后|今后)(?:这类|这种|这个|这件事)?(?:别|不要|不用)(?:再)?(?:跟我)?(?:提|提醒|念叨)"
+    r"|(?:别|不要|不用)(?:再)?(?:提|提醒|念叨)(?:这|那)(?:件|类)?事"
+)
 _CHASE_LIST_RE = re.compile(
     r"(?:该催|要催|催谁|谁该催|有没有.*催|有谁.*催"
     # 「最近有什么要跟进的」（V1.467）：问的是**挂在别人手上那几件**，与
@@ -3404,6 +3415,12 @@ class ChatService:
         forgotten = self._forget_note(text)
         if forgotten is not None:
             return forgotten
+        # 「这件事不用再提醒我了」（V1.502）：盲区里主动提了一件事，老板说不用
+        # 再提 —— 记成偏好，下次翻盲区时跳过。排在模型之前：模型会把它答成
+        # 寒暄或问「你是说取消提醒吗」，而答案是确定的、有落账的。
+        blind_off = self._blind_dismiss(text, context_ids)
+        if blind_off is not None:
+            return blind_off
         if any(w in text for w in _STANDING_ASKS) and any(
             w in text for w in ("记", "规", "定")
         ):
@@ -6176,13 +6193,26 @@ class ChatService:
             away_note = self._away_on(view.day)
             if away_note is not None:
                 empty_body = f"{self._day_words(view.day)}你在「{away_note}」。\n" + empty_body
+            empty_items: tuple = ()
+            empty_suggestions = ("我上周完成了什么", "有什么提醒")
+            empty_facts = (
+                (("快到期", due_soon),) if due_soon else ()
+            ) + ((("已逾期", overdue),) if overdue else ())
+            # 空态也要带盲区一句（V1.502）：今天没排事不等于没有该知道的事 ——
+            # 跟进日已到的等候正是在「今天一件没有」那天最容易被漏掉。
+            blind = self._blind_spot()
+            if blind is not None:
+                spot, line, suggestion = blind
+                empty_body += f"\n还有件事你可能想知道：{line}。"
+                empty_facts = tuple(empty_facts) + (("你可能想知道", line),)
+                empty_items = (self._detail_item(spot),)
+                empty_suggestions = (suggestion,) + empty_suggestions
             return ChatReply(
                 ChatReplyKind.ANSWER,
                 empty_body,
-                facts=(
-                    (("快到期", due_soon),) if due_soon else ()
-                ) + ((("已逾期", overdue),) if overdue else ()),
-                suggestions=("我上周完成了什么", "有什么提醒"),
+                items=empty_items,
+                facts=empty_facts,
+                suggestions=empty_suggestions,
                 generated_at=view.day.isoformat(),
             )
         items = tuple(self._item(s) for s in view.items)
@@ -6265,13 +6295,152 @@ class ChatService:
         if away_note is not None:
             head = head + f"\n（今天你在「{away_note}」，上面这些要不要挪开？）"
             facts = tuple(facts) + (("今天不在", away_note),)
+        suggestions = ("我在等什么", "为什么这条排第一", "有什么提醒")
+        blind = self._blind_spot()
+        if blind is not None:
+            spot, line, suggestion = blind
+            head = head + f"\n还有件事你可能想知道：{line}。"
+            facts = tuple(facts) + (("你可能想知道", line),)
+            items = tuple(items) + (self._detail_item(spot),)
+            suggestions = (suggestion,) + suggestions
         return ChatReply(
             ChatReplyKind.ANSWER,
             head + "\n（顺序只是启发式提示，不是评分）",
             items=items,
-            suggestions=("我在等什么", "为什么这条排第一", "有什么提醒"),
+            suggestions=suggestions,
             generated_at=view.day.isoformat(),
             facts=facts,
+        )
+
+    def _dismissed_blind_ids(self) -> set[str]:
+        """老板说过「不用再提」的盲区项（V1.502）。读不到记忆就当没有 ——
+        漏提一次比整屏报错轻，但会记日志。"""
+        if self._memory is None:
+            return set()
+        try:
+            entries = self._memory.list_all()
+        except Exception as exc:  # noqa: BLE001 —— 读不出来要说，但不能让整屏塌
+            log.warning("【盲区】读不出免提记录：%s", exc, exc_info=True)
+            return set()
+        out: set[str] = set()
+        for entry in entries:
+            ref = entry.source_ref or ""
+            if ref.startswith("blind:"):
+                out.add(ref[len("blind:"):])
+        return out
+
+    def _blind_spot(self) -> tuple[Task, str, str] | None:
+        """盲区里最值得主动说的一件（V1.502）。
+
+        秘书看得到、老板没问的事里挑**一件**：先挑跟进日已到的等候
+        （说好到时候要问的），再挑已经逾期的截止。一件都不挑满屏 ——
+        主动说三件以上就变成播报，老板会当作噪音关掉。
+        返回 ``(事务, 一句人话, 建议按钮)``；没有可说的返回 ``None``。
+        """
+        from .receipt import speak_day
+
+        now = self._clock.now()
+        try:
+            dismissed = self._dismissed_blind_ids()
+            opened = list(self._repo.list_open())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【盲区】查不了：%s", exc, exc_info=True)
+            return None
+        waits: list[tuple[Task, str, str]] = []
+        overdues: list[tuple[Task, str, str]] = []
+        for t in opened:
+            if t.id in dismissed:
+                continue
+            w = t.waiting_on
+            if (
+                t.kind is TaskKind.WAIT
+                and w is not None
+                and w.follow_up_at is not None
+                and w.follow_up_at <= now
+            ):
+                who = (w.who_or_what or "对方").strip() or "对方"
+                days = (now.date() - w.since.date()).days if w.since is not None else 0
+                tail = f"，已等了 {days} 天" if days > 0 else ""
+                waits.append((t, f"{who}那边还在等回话：「{t.title}」{tail}", f"催一下{who}"))
+                continue
+            if t.due_time is not None and t.due_time < now:
+                overdues.append((
+                    t,
+                    f"「{t.title}」已经过了交期（{speak_day(t.due_time.date(), now.date())}"
+                    f" {t.due_time:%H:%M} 前该交）",
+                    "今天该做什么",
+                ))
+        pool = waits or overdues
+        return pool[0] if pool else None
+
+    def _blind_dismiss(self, text: str, context_ids: tuple[str, ...] = ()) -> ChatReply | None:
+        """「这件事不用再提醒我了」→ 记下免提（V1.502）。
+
+        目标是上一屏 ``items`` 里那一件（``context_ids``）；指不到就按原话里
+        点到的标题找；都找不到就问是哪一件，**不猜**。
+        """
+        raw = (text or "").strip()
+        if raw.endswith(("？", "?")):
+            return None
+        if not _BLIND_DISMISS_RE.search(raw):
+            return None
+        hits: list[Task] = []
+        for tid in context_ids:
+            t = self._repo.get(tid)
+            if t is not None and t.state not in (TaskState.DONE, TaskState.DROPPED):
+                hits.append(t)
+        if not hits:
+            hits = [
+                t for t in self._repo.list_open()
+                if t.title and t.title in raw
+            ]
+        seen: set[str] = set()
+        hits = [t for t in hits if not (t.id in seen or seen.add(t.id))]
+        if not hits:
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "要我不再主动提哪一件？说个名字，或者就在刚才那屏回我一句「这件不用再提了」。",
+                suggestions=("今天该做什么",),
+            )
+        if self._memory is None:
+            return ChatReply(
+                ChatReplyKind.CANNOT,
+                "这条我记不下来：这一路的记忆没接上，所以下次可能还会提。",
+                suggestions=("今天该做什么",),
+            )
+        saved: list[str] = []
+        already: list[str] = []
+        for t in hits:
+            ref = f"blind:{t.id}"
+            try:
+                existing = [
+                    e for e in self._memory.list_all() if (e.source_ref or "") == ref
+                ]
+                if existing:
+                    already.append(t.title)
+                    continue
+                self._memory.add(
+                    f"别再主动提「{t.title}」这件事", kind="偏好", source_ref=ref,
+                )
+                saved.append(t.title)
+            except Exception as exc:  # noqa: BLE001 —— 记不上就说记不上
+                log.warning("【盲区】免提记不上：%s", exc, exc_info=True)
+                return ChatReply(
+                    ChatReplyKind.CANNOT,
+                    f"「{t.title}」的免提没记上（{type(exc).__name__}），下次可能还会提。",
+                    suggestions=("今天该做什么",),
+                )
+        parts: list[str] = []
+        if saved:
+            parts.append("好，以后不再主动提" + "、".join(f"「{x}」" for x in saved) + "。")
+        if already:
+            parts.append("、".join(f"「{x}」" for x in already) + "本来就不主动提了。")
+        parts.append("（你问起我还是会照实说。）")
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            "".join(parts),
+            items=tuple(self._detail_item(t) for t in hits),
+            suggestions=("今天该做什么",),
         )
 
     def _answer_signoff(self) -> ChatReply:
@@ -6341,10 +6510,21 @@ class ChatService:
             facts.append(("今天没弄完", f"{len(carried)} 件"))
         else:
             suggestions = ("明天该做什么", "这周我做了什么")
+        # 盲区主动带一句（V1.502）：收工这一刻老板没问，但跟进日已到的等候 /
+        # 逾期的截止他该知道 —— 最多一件，带一个按得下去的动作。
+        blind = self._blind_spot()
+        blind_items: tuple = ()
+        if blind is not None:
+            spot, line, suggestion = blind
+            head += f"\n还有件事你可能想知道：{line}。"
+            facts.append(("你可能想知道", line))
+            suggestions = (suggestion,) + tuple(suggestions)
+            blind_items = (self._detail_item(spot),)
         return self._maybe_voice(
             ChatReply(
                 ChatReplyKind.ANSWER,
                 head,
+                items=blind_items,
                 suggestions=suggestions,
                 facts=tuple(facts),
                 generated_at=today.isoformat(),
@@ -6451,10 +6631,21 @@ class ChatService:
         suggestions = ("今天该做什么", "有什么提醒")
         if carried:
             suggestions = ("都挪到明天",) + suggestions
+        # 盲区主动带一句（V1.502）：只补「跟进日已到的等候」—— 逾期的截止上面
+        # 已经报过，再报一遍就是同一件事说两次。
+        blind = self._blind_spot()
+        blind_items: tuple = ()
+        if blind is not None and blind[0].kind is TaskKind.WAIT:
+            spot, line, suggestion = blind
+            head += f"\n还有件事你可能想知道：{line}。"
+            facts.append(("你可能想知道", line))
+            suggestions = (suggestion,) + tuple(suggestions)
+            blind_items = (self._detail_item(spot),)
         return self._maybe_voice(
             ChatReply(
                 ChatReplyKind.ANSWER,
                 head,
+                items=blind_items,
                 suggestions=suggestions,
                 facts=tuple(facts),
                 generated_at=today.isoformat(),
