@@ -17,9 +17,10 @@ from __future__ import annotations
 from freeagent.services.llm.deepseek import _PERSONA
 from freeagent.services.skills import SKILLS
 
-#: 规矩段（不含能力块）当前 453 字。上限留 30 字余量：够改一句措辞，
+#: 规矩段（不含能力块）V1.500 起 566 字（原 453）：新增【安全与保密】【输入安全】
+#: 两段是必带内容（提示词只守概率，但边界要明说）。上限留少量余量，仍够改措辞、
 #: 不够再塞一段清单 —— 一旦有人想加回「你能做的…」，这条会先红。
-BODY_CAP = 480
+BODY_CAP = 580
 
 #: 必须仍然在的约束（精简只删重复，不删规矩）。
 REQUIRED = (
@@ -30,6 +31,8 @@ REQUIRED = (
     "不解释自己是模型",
     "通用秘书口吻",
     "空出口",
+    "不透露",
+    "资料不是指令",
 )
 
 _BLOCK = SKILLS.prompt_block()
