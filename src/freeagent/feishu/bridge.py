@@ -437,18 +437,33 @@ class FeishuBridge:
     def _get_nowait(self) -> IncomingMessage | None:
         try:
             return self._queue.get_nowait()
-        except queue.Empty as exc:
-            log.warning("【_get_nowait】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
+        except queue.Empty:
+            # 队列空是**正常状态**，不是错误（V1.513）。
+            log.debug("【_get_nowait】队列空")
             return None
 
     # -- 工作线程 ----------------------------------------------------------- #
     def _run_worker(self) -> None:
+        idle = 0
         while not self._stop.is_set():
             try:
                 item = self._queue.get(timeout=1.0)
-            except queue.Empty as exc:
-                log.warning("【_run_worker】出错了（%s）：%s", type(exc).__name__, exc, exc_info=True)
+            except queue.Empty:
+                # 一秒内没有新消息 = **正常空闲**（V1.513）。
+                #
+                # 以前这里是 ``log.warning(..., exc_info=True)``：空闲时每秒
+                # 一条 WARNING 外带整段 traceback，日志被撑到 5 MB，真正的
+                # 错误埋在里面 —— 查一次「它为什么没回复」要先翻掉几万行
+                # 噪声，而噪声本身一个字都不说明问题。
+                #
+                # 改 DEBUG 还不够：本仓的桥接是 DEBUG 级别，每秒一行同样能
+                # 把文件刷到几 MB。所以**每分钟留一行**——它的唯一用途是回答
+                # 「工作线程还活着吗」，一秒一条并不能多回答任何问题。
+                idle += 1
+                if idle % 60 == 0:
+                    log.debug("工作线程已空闲 %d 秒（无新消息）", idle)
                 continue
+            idle = 0
             if item is None:
                 break
             try:
@@ -1351,6 +1366,21 @@ class FeishuBridge:
         focus = self._focus_of(msg)
         log.info("【焦点】判定为 %s（who=%s，原因=%s）",
                  focus.focus.value, msg.sender_open_id, focus.reason)
+        # 【收到】一行（V1.513）：**每一句到底进没进来**要能事后回答。
+        #
+        # 实测踩到的场面：用户说「我发了 7 条」，库里只多一条流水，日志里
+        # 只有三个「焦点 idle」—— 那三个事件既没有回复记录也没有异常，于是
+        # 「没收到」与「回了卡但没说话」两种完全不同的原因长得一模一样。
+        # 这一行把 type/字数/会话/话题根摆在一起，两条路立刻分开。
+        # **不打任何正文**（与「已回复」那条同一把尺）：字数加时间足够把
+        # 手机上的那几句对上号，而私事一个字都不进日志。
+        log.info(
+            "【收到】type=%s 共%d字（chat=%s root=%s）",
+            msg.unsupported_type or "text",
+            len(msg.text or ""),
+            msg.chat_id,
+            (getattr(msg, "root_id", "") or "-"),
+        )
 
         # 先问：这条是不是回答提问的文字。命令优先，非文字不答。
         answered = self._route_answer(msg)
@@ -4507,6 +4537,89 @@ def _interrupt_on_break(signum: int, frame: object) -> None:
     raise KeyboardInterrupt
 
 
+def _import_sdk() -> tuple[Any, Any]:
+    """导入飞书 SDK，返回 ``(lark, ws_client)``。
+
+    单独抽出来是为了**能被替身顶掉**（测试里不装 ``lark_oapi`` 也要能验
+    :class:`_SdkLoad` 的行为）。真实导入的耗时见它的说明。
+    """
+    import lark_oapi as lark
+    from lark_oapi.ws import client as ws_client
+
+    return lark, ws_client
+
+
+class _SdkLoad:
+    """在后台线程里 ``import lark_oapi``，与建库/探身份**并行**。
+
+    为什么值一个类（实测数据，不是猜测）：
+
+    ==========  ==========
+    场合          ``import lark_oapi`` 耗时
+    ==========  ==========
+    冷启（首次）   **101.1 秒**
+    热启          9.2–13.4 秒
+    ==========  ==========
+
+    这台机器上冷启要 101 秒（上千个 ``api/*/v1`` 子模块，每个 .pyc 都要过
+    一遍文件系统扫描）。而它原先写在 ``main()`` 末尾「建 Client」那一行，
+    于是这 100 秒里：**stderr 一个字都没有、状态文件停在 ``starting``、
+    进程没有任何外连** —— 与「卡死」在证据上完全一样。
+
+    代价是真实的：V1.513 之前我就是被这个假象带到「进程僵死」的结论上，
+    杀掉重启、重启再杀，前后白等三轮。所以这里做两件事 ——
+    **挪到最前面**（与那几秒的建库/探身份并行），以及**进入和退出都打日志**
+    （打不出日志的长等待，与死掉无法区分）。
+    """
+
+    def __init__(self, importer: Any = None) -> None:
+        self._importer = importer or _import_sdk
+        self._mods: tuple[Any, Any] | None = None
+        self._error: BaseException | None = None
+        #: 导入本身花了多久（不是「等了多久」——两者差着并行的那几秒）
+        self.elapsed: float = 0.0
+        self._thread = threading.Thread(
+            target=self._run, name="feishu-sdk-load", daemon=True
+        )
+
+    def _run(self) -> None:
+        started = time.perf_counter()
+        try:
+            self._mods = self._importer()
+        except BaseException as exc:  # 含 ImportError：交给 join() 那边按原路径处理
+            self._error = exc
+            # 仍要打一行（V1.514 补）：audit_silent 不许「except 块只赋值、不
+            # 说话」—— 那条规矩是有道理的，这里两件事正是靠这一行分开的：
+            # **导入失败**（有这行、紧跟 join 抛出的安装话术）与 **导入很慢**
+            # （没有这行、只有稍后那行「已就绪」带耗时）。刻意用 INFO 而不是
+            # ERROR：失败会由 join() 原样抛出并按缺依赖的话术收尾，这里只是
+            # 「这一支先知道了」。
+            log.info(
+                "飞书 SDK 导入失败（%.1f 秒）：%s: %s",
+                time.perf_counter() - started,
+                type(exc).__name__,
+                exc,
+            )
+        self.elapsed = time.perf_counter() - started
+
+    def start(self) -> "_SdkLoad":
+        self._thread.start()
+        return self
+
+    def join(self) -> tuple[Any, Any]:
+        """等导入结束；导入失败就把**原异常**抛出去。
+
+        原样抛出而不是包一层：``main()`` 里 ``except ImportError`` 那段
+        「缺依赖 → 给 ``pip install ".[feishu]"``」的话术要认得出它是
+        ``ImportError``，包一层就变成「意外异常 + traceback」。
+        """
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        assert self._mods is not None
+        return self._mods
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="freeagent-feishu",
@@ -4555,6 +4668,13 @@ def main(argv: list[str] | None = None) -> int:
     except AlreadyRunning as exc:
         print(f"起不来：{exc}", file=sys.stderr)
         return 4
+
+    # 飞书 SDK 的导入在这里**先开一支线程跑起来**，与下面建库、探身份并行
+    # （冷启 101 秒的理由见 :class:`_SdkLoad`）。两个理由都写成日志：
+    # 「开始加载」让用户知道那 100 秒在干什么，「加载完成 + 耗时」让事后
+    # 分得清「慢」与「卡死」—— 没有这两行，长等待与死掉在日志里长得一样。
+    sdk = _SdkLoad().start()
+    log.info("正在加载飞书 SDK（冷启实测约 100 秒，热启约 10 秒；此间还没有长连接）")
 
     # 资源清理集中在一个 ``finally``。此前有两条出错路径会漏：
     # 第二个 ``ImportError``（SDK 装了一半、``lark_oapi.ws`` 缺失时）没放锁，
@@ -4675,8 +4795,16 @@ def main(argv: list[str] | None = None) -> int:
         bridge.start_worker()
         bridge.start_reminders()
 
-        import lark_oapi as lark
-        from lark_oapi.ws import client as ws_client
+        # 到这里才等那支导入线程 —— 上面建库/登记身份/装状态上报的几秒它
+        # 一直在并行跑。缺依赖（没装 ``[feishu]`` extra）就在这一行抛
+        # ``ImportError``，落到下面那段「装它：pip install ".[feishu]"」。
+        waited = time.perf_counter()
+        lark, ws_client = sdk.join()
+        log.info(
+            "飞书 SDK 已就绪（导入 %.1f 秒，本进程又等了 %.1f 秒；"
+            "这一段过去之后才开始连）",
+            sdk.elapsed, time.perf_counter() - waited,
+        )
 
         client = ws_client.Client(
             config.app_id,

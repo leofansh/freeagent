@@ -827,6 +827,22 @@ class FakeSender:
         #: 白名单条目 → 归一出的 open_id（``None`` = 解析不动）。
         #: 测试按需改这张表；默认按形状：ou_ 原样，其余 ``None``。
         self.resolved: dict[str, "str | None"] = {}
+        #: 发出去的卡（``_transport`` 收到的 payload）。V1.513 起桥接自己也会
+        #: 发建议卡（总览底下那几颗按钮），所以这几个字段必须真的在 ——
+        #: 缺了的后果是「卡发不出去、只留一行 warning」，而那种失败不报错。
+        self.cards: list[dict] = []
+        self.config = NS(base_url="https://open.feishu.cn")
+        self.timeout = 5.0
+
+    def token(self):
+        return "t"
+
+    def _receive_id_type(self, receive_id):
+        return "open_id" if str(receive_id).startswith("ou_") else "user_id"
+
+    def _transport(self, url, payload, headers, timeout=None):
+        self.cards.append(payload)
+        return {"code": 0, "data": {"message_id": f"om_{len(self.cards)}"}}
 
     def send_text(self, chat_id, text):
         self.sent.append((chat_id, text))
@@ -1464,36 +1480,12 @@ class TestBridgeWorker:
 
 
 class TestDailyDigestButtons:
-    """总览底下那几颗按钮（V1.511）。
+    """总览底下那几颗按钮（V1.512）。
 
     截图里那句「待处理 5 条（…，/pending 或 Web 待处理看）」在推送上教人打
     命令。改法：正文只报数，命令藏进按钮的 ``value`` —— 用户永远看不见它
     长什么样，点一下就到。
     """
-
-    class _CardSender(FakeSender):
-        """补上 ``send_suggestion_card`` 会摸的那几个字段。
-
-        仓规：替身只声明被摸到的字段、缺了就炸（不 ``getattr`` 兜底）。
-        这张卡走的是 ``_receive_id_type`` / ``_transport`` 那条发卡老路，
-        于是替身得有它们 —— 否则卡发不出去而我只能在日志里看到一行 warning。
-        """
-
-        def __init__(self):
-            super().__init__()
-            self.cards: list[dict] = []
-            self.config = NS(base_url="https://open.feishu.cn")
-            self.timeout = 5.0
-
-        def token(self):
-            return "t"
-
-        def _receive_id_type(self, receive_id):
-            return "open_id" if str(receive_id).startswith("ou_") else "user_id"
-
-        def _transport(self, url, payload, headers, timeout=None):
-            self.cards.append(payload)
-            return {"code": 0, "data": {"message_id": f"om_{len(self.cards)}"}}
 
     @staticmethod
     def _batch(pending=0, nudge=0, overdue=0):
@@ -1517,7 +1509,7 @@ class TestDailyDigestButtons:
         assert all(task_id == "" for _, _, task_id in items), "计数命令不带对象"
 
     def test_card_follows_the_text(self, bridge):
-        bridge.sender = self._CardSender()
+        bridge.sender = FakeSender()
         items = (("看待处理 5 条", "/pending", ""),)
         assert bridge._notify_operators("待处理 5 条", suggestions=items) is True
 
@@ -1530,13 +1522,13 @@ class TestDailyDigestButtons:
         assert button["text"]["content"] == "看待处理 5 条"
 
     def test_no_suggestions_no_card(self, bridge):
-        bridge.sender = self._CardSender()
+        bridge.sender = FakeSender()
         assert bridge._notify_operators("待处理 5 条") is True
         assert bridge.sender.cards == [], "没有计数就别在正文底下挂空卡"
 
     def test_card_failure_does_not_undo_delivery(self, bridge):
         """卡丢了只是少一个捷径 —— 正文已经说清了数目，别让推送看起来失败。"""
-        sender = self._CardSender()
+        sender = FakeSender()
 
         def boom(url, payload, headers, timeout=None):
             raise RuntimeError("发卡接口炸了")
@@ -2726,3 +2718,65 @@ class TestSuggestionCard:
         bridge.on_message(_sdk_event(text="/today"))
         bridge._process(bridge._queue.get_nowait())
         assert calls == [], "建议不该粘到下一条消息"
+
+
+class TestSdkLoadIsOffTheCriticalPath:
+    """飞书 SDK 的导入不许压在启动路径上（V1.513）。
+
+    实测（2026-12-18，本机 Python 3.11）：``import lark_oapi`` **冷启 101 秒**、
+    热启 9–13 秒。它原先写在 ``main()`` 末尾「建 Client」那一行，于是这 100
+    秒里 stderr 一个字没有、状态文件停在 ``starting``、进程没有任何外连 ——
+    与「卡死」在证据上完全一致，我因此白杀了三轮进程。
+
+    所以钉两件事：**并行**（``start()`` 立刻返回，不阻塞启动）与**顺序**
+    （在 ``build_app`` 之前开跑，只在造 Client 之前 ``join``）。
+    """
+
+    def test_start_returns_immediately_and_join_has_the_modules(self):
+        import threading as _threading
+        import time as _time
+
+        started = _threading.Event()
+
+        def slow_import():
+            started.set()
+            _time.sleep(0.3)
+            return ("L", "W")
+
+        load = bridge_mod._SdkLoad(importer=slow_import)
+        t0 = _time.perf_counter()
+        load.start()
+        start_cost = _time.perf_counter() - t0
+        assert start_cost < 0.2, f"start() 把导入同步做了（{start_cost:.2f}s）"
+        assert started.wait(2), "导入线程没跑起来"
+        assert load.join() == ("L", "W")
+        assert load.elapsed >= 0.25, "elapsed 要记导入自己的耗时"
+
+    def test_import_error_is_not_wrapped(self):
+        """``main()`` 靠 ``except ImportError`` 给安装提示，包一层就接不住了。"""
+
+        def boom():
+            raise ImportError("No module named 'lark_oapi'")
+
+        load = bridge_mod._SdkLoad(importer=boom).start()
+        with pytest.raises(ImportError):
+            load.join()
+        assert load.elapsed >= 0        # 失败也要有耗时记录
+
+    def test_main_starts_loading_before_building_the_app(self):
+        """顺序钉子：开跑在建库之前，join 在造 Client 之前。
+
+        反过来写（先 join 再建库）也能连上，但那 100 秒就白等 —— 而那正是
+        这一版要消掉的东西，写成静态断言才守得住。
+        """
+        import inspect
+
+        body = inspect.getsource(bridge_mod.main)
+        order = [
+            body.index("_SdkLoad().start()"),
+            body.index("build_app("),
+            body.index("sdk.join()"),
+        ]
+        assert order == sorted(order), (
+            "SDK 导入要在 build_app 之前开跑、在 sdk.join() 之前不许等它"
+        )

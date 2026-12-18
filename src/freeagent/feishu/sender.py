@@ -1332,6 +1332,13 @@ def _note_sent(sender: Any, body: dict[str, Any], chat_id: str = "") -> str:
     :func:`_sent_ids` 里取，于是发到 ``open_id`` 的卡也登记得上。
     """
     message_id, chat_id = _sent_ids(body, chat_id)
+    # 卡发出去了就留一行（V1.513）。**卡片这条路以前一句日志都没有** ——
+    # 文本路径打完「已回复：N 字」，卡片路径静悄悄，于是「用户说发了 4 条，
+    # 库里只多一条」这种场面无法事后回答：是没收到、还是回了卡？
+    # 一行 message_id 就能分开这两种情况，且不打消息内容。
+    log.info(
+        "已发卡：message_id=%s chat=%s", message_id or "(无)", chat_id or "(无)"
+    )
     note = getattr(sender, "note_sent", None)
     if note is None:
         return message_id

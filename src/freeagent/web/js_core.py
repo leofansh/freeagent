@@ -28,17 +28,11 @@ let detail = null;
 let history_ = [];   // 对话历史，落在 localStorage（刷新/换视图都不丢）
 
 // --- 批量「算了」的勾选态 --------------------------------------------------- //
-//
-// 独立变量而不是 Set 的属性：读它的地方有三处（工具条、卡片渲染、视图
-// 切换清理）。挂属性在 Set 上是「聪明写法」，但 clear() 会不会清掉它、
-// 展开时会不会带出来，都要读代码的人多想一步 —— 少一个这种念头。
-// 集合存 id：勾选/取消 O(1) 且天然去重。
-//
-// 只在「今天 / 全部未结束」两个列表视图生效：终态视图（已结束）没有
-// 批量意义，角色视图根本不是事务列表。**离开列表视图即清零**
-// （renderList 里判）—— 两个列表视图之间保留：人在「全部」里勾到一半
-// 去「今天」看一眼很常见，为此清空是惩罚正确行为。但勾选绝不比一次
-// 操作活得更久：刷新、离开列表、批量完成，三条路都清。
+// 独立变量而不是 Set 的属性：读它的地方有三处（工具条、卡片渲染、视图切换
+// 清理），挂属性在 Set 上虽然短，但 clear() 会不会连它一起清掉要靠猜。
+// 集合存 id：勾选/取消 O(1) 且天然去重。只在「今天 / 全部未结束」两个列表
+// 视图生效；**离开列表视图即清零**，两个列表视图之间保留（勾到一半去「今天」
+// 看一眼是常见动作），但刷新、离开列表、批量完成三条路都清。
 let pickMode = false;
 const picked = new Set();
 
@@ -139,10 +133,7 @@ function mountDelete(t) {
 }
 
 async function api(path, opts) {
-  // 会话令牌：服务端给每个 /api/（除白名单）都加了校验（设计方案 12.7）。
-  // 令牌由服务端注入 window.__FREEAGENT_SESSION__，用户不用、也不该看到它。
-  // 拿不到就说明页面没被正确注入 —— 那时报错比静默发出无凭证请求好，
-  // 后者会得到一个 401 然后让人以为「服务坏了」。
+  // 令牌由服务端注入页面，用户不用也不该看到它（设计方案 12.7）。
   const tok = window.__FREEAGENT_SESSION__;
   if (!tok) throw new Error("页面缺少会话令牌，请重新打开这个地址");
   opts = opts || {};
@@ -151,6 +142,18 @@ async function api(path, opts) {
   );
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({ error: "响应不是 JSON" }));
+  // 401 = 这页比服务老：令牌每次启动现生成（session.py 刻意不许注入），
+  // 而 dev_server 改一次代码就重启 Web。替人刷一次（刷新不写库）；
+  // 8 秒内再 401 说明不是旧页面，那就把话说明白，别转圈。
+  if (res.status === 401) {
+    const at = Number(sessionStorage.fa401at || 0);
+    if (!at || Date.now() - at > 8000) {
+      sessionStorage.fa401at = Date.now();
+      location.reload();
+      throw new Error("页面已过期，正在重新载入…");
+    }
+    throw new Error("令牌不被接受：请关掉这个标签页重新打开");
+  }
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
   return data;
 }

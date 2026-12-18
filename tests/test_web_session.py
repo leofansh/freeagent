@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from freeagent.app import App
+from freeagent.web.js_core import JS_CORE
 from freeagent.web.server import create_server
 from freeagent.web.session import (
     PUBLIC_API_PATHS,
@@ -323,3 +324,34 @@ def test_static_page_template_has_no_token_value():
 
     assert not re.search(r'__FREEAGENT_SESSION__\s*=\s*"', INDEX_HTML)
     assert SESSION_TOKEN not in INDEX_HTML
+
+
+class TestStalePageHealsItself:
+    """服务重启后，旧标签页要自己刷新一次（V1.514）。
+
+    令牌每次启动现生成、且刻意不许从环境注入 —— 这条设计对了，代价是
+    **服务一重启，所有开着的页面都成了废纸**：请求 401，界面上只剩一句
+    「出错了：需要会话令牌」，人看到的是「它坏了」，而真相是「这页是旧的」。
+    开发时 `dev_server` 改代码就重启 Web，所以这**不是边角**：老板刚打完
+    一句话，服务在背后重启了一次，她的下一句话就掉进黑洞。
+
+    修法只允许一种形状：**401 时替人刷新一次**。三条钉子——
+    只在 401 上做（别的错误刷新没有意义、还会吞掉真正的报错）、
+    有 8 秒窗口（刷新后仍 401 说明不是旧页面，再刷就是死循环）、
+    窗口过了要说人话（「关掉标签页重新打开」，而不是原样再抛 401）。
+    """
+
+    def test_401_triggers_one_reload(self):
+        assert "res.status === 401" in JS_CORE
+        assert "location.reload()" in JS_CORE
+        # 只在 401 分支里刷 —— 别处出现 reload 就意味着「什么错都刷新」
+        assert JS_CORE.count("location.reload()") == 1
+
+    def test_reload_is_rate_limited_in_session_storage(self):
+        """``sessionStorage`` 活过刷新，才能「只刷一次」。"""
+        assert "sessionStorage.fa401at" in JS_CORE
+        assert "8000" in JS_CORE, "窗口要有限，否则刷新-401-刷新会转圈"
+
+    def test_second_401_says_what_to_do(self):
+        assert "令牌不被接受" in JS_CORE
+        assert "重新打开" in JS_CORE
