@@ -11,8 +11,18 @@ PAGE_MARKUP = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>值守 · 个人事务助手</title>
+<!-- 装到主屏（V1.511）：manifest 给安卓，下面四条 meta 给 iOS ——
+     iOS 不看 manifest 的 display，只认 apple-mobile-web-app-capable。
+     viewport-fit=cover 让全屏时能吃到刘海与圆角，安全区由 CSS 的
+     env(safe-area-inset-*) 补。 -->
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#2f6f4f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="值守">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 </head>
 <body>
 <div class="wrap">

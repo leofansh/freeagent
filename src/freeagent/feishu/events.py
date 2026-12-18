@@ -612,10 +612,13 @@ class AttachmentRef:
     只存**引用**（image_key / file_key），不存字节 —— 字节由桥接按需下载落盘。
     """
 
-    type: str           # "image" / "file" / ...
+    type: str           # "image" / "file" / "audio" / ...
     key: str            # image_key 或 file_key
     name: str           # 文件名（image 无文件名时用 "image"）
     size: int           # 字节数（未知为 0）
+    #: 语音时长（秒）。飞书只对 audio 给，其余是 0 —— 它只用来在回执里
+    #: 说一句「这段多长」，不参与任何判定。
+    seconds: float = 0.0
 
 
 def _extract_attachment(
@@ -640,6 +643,24 @@ def _extract_attachment(
         return None
     if "image_key" in inner:
         return AttachmentRef(type="image", key=inner["image_key"], name="image", size=0)
+    # 语音（V1.511）：content 形如 ``{"file_key": "...", "duration": 3000}``。
+    # 必须**排在通用的 ``file_key`` 分支之前** —— 否则它会变成 type="file"，
+    # 被当成文档抽正文（一个 .ogg 抽不出字），而「抽不出字」与「没转写」
+    # 是两件不同的事，混在一起用户只会得到一句误导性的「读不出文字」。
+    if message_type == "audio" and "file_key" in inner:
+        duration = inner.get("duration")
+        seconds = (
+            round(float(duration) / 1000.0, 1)
+            if isinstance(duration, (int, float)) and duration > 0
+            else 0.0
+        )
+        return AttachmentRef(
+            type="audio",
+            key=inner["file_key"],
+            name="语音",
+            size=0,
+            seconds=seconds,
+        )
     if "file_key" in inner:
         raw_size = inner.get("file_size") or 0
         return AttachmentRef(

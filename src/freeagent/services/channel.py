@@ -247,6 +247,12 @@ class DailyBatch:
     text: str
     #: 去重日；``text`` 为空时为 ``None``。
     day: str | None = None
+    #: 三个计数（V1.511）。推送侧要拿它们**摆按钮**：正文里不再写
+    #: 「/pending」这类命令（V1.231），而按钮该有哪几颗只能由这三个数决定。
+    #: 让桥接自己再读一遍库会得到第二份数字，且可能与正文对不上。
+    pending_count: int = 0
+    nudge_count: int = 0
+    overdue_count: int = 0
 
 
 class ChannelService:
@@ -711,7 +717,7 @@ class ChannelService:
             self.app.reminders.release(batch.digest)
 
     # -- 每日「该看总览」 ----------------------------------------------------- #
-    def due_daily(self) -> DailyBatch:
+    def due_daily(self, *, hints: bool = True) -> DailyBatch:
         """每天一次的「该看总览」（V1.60；V1.233 改**占坑式**）。
 
         由传输层按节奏调用（与 ``due_reminders`` 同一轮询）。**返回非空正文
@@ -772,8 +778,16 @@ class ChannelService:
                 nudge_count=nudge_count,
                 overdue_count=overdue_count,
                 cares=care_due,
+                # 推送通道不给命令提示（V1.511）：那几行改成按钮发。
+                hints=hints,
             )
-        return DailyBatch(text=text, day=day)
+        return DailyBatch(
+            text=text,
+            day=day,
+            pending_count=pending_count,
+            nudge_count=nudge_count,
+            overdue_count=overdue_count,
+        )
 
     def release_daily(self, batch: DailyBatch) -> None:
         """总览没送达，退掉今天占的坑（V1.233）。下一轮 :meth:`due_daily`

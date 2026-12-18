@@ -1303,6 +1303,12 @@ class FeishuBridge:
         if msg.unsupported_type:
             # 不支持的消息类型：回一句提示，但**绝不进派发逻辑**。
             # 见设计方案 11.9.1「不支持的消息类型要回一句提示，不能沉默」。
+            #
+            # 语音是唯一的例外（V1.511）：它**有内容**，只是一层壳。转成文字
+            # 之后就该走文字那条路 —— 在车上说一句，与打一行字是同一件事。
+            # 转不成 / 没配转写时落回 ``_capture_unsupported``：照旧收下。
+            if msg.unsupported_type == "audio" and self._answer_with_voice(msg):
+                return
             self._capture_unsupported(msg)
             return
         # 去重键用 ``msg.dedup_key``（``event_id`` → ``message_id`` 兜底），
@@ -1930,7 +1936,16 @@ class FeishuBridge:
         # 一步「还知道图里有什么」。
         if self._answer_with_image(msg, note):
             return
-        self.sender.send_text(msg.chat_id, note.note)
+        body = note.note
+        # 语音没转成文字时，别让「已收下」这一句被当成「我听懂了」（V1.511）。
+        # 「收下」与「听出内容」是两件事，混起来用户会以为那件事已经交代过了。
+        if msg.attachment is not None and msg.attachment.type == "audio":
+            body += (
+                "\n\n（这台机器没配语音转写，我听不出这段说了什么。"
+                "在输入框右下角选「语音转文字」说一句，发过来的就是字；"
+                "或者给 llm.transcribe 填一个模型名，让我自己转。）"
+            )
+        self.sender.send_text(msg.chat_id, body)
 
     def _receive_attachment(
         self, msg: IncomingMessage, key: str
@@ -1960,8 +1975,11 @@ class FeishuBridge:
         if att is None:
             return None
         is_image = att.type == "image"
-        # 图片说「这条图片」，文件直接点名 —— 「这条文件（报表.pdf）」是病句
-        label = "这条图片" if is_image else f"「{att.name}」"
+        # 语音与图片同属「没有文字层」（V1.511）：硬对它调文本抽取只会得到
+        # 一句「没找到文字」，而那句话说的是抽取器的事，不是用户的事。
+        is_audio = att.type == "audio"
+        # 图片说「这条图片」，文件直接点名 —— 「这条文件（报表.pdf）」是病句。
+        label = "这条图片" if is_image else ("这条语音" if is_audio else f"「{att.name}」")
         # 收下：下载字节落盘；失败则记引用，都不丢。
         home = self._home if self._home is not None else state_home(None)
         attach_dir = home / "attachments"
@@ -2025,7 +2043,7 @@ class FeishuBridge:
         # 读正文（V1.225）。**图片不读**：它没有文字层，那是视觉能力的活；
         # 硬对图片调文本抽取只会得到「没找到文字」这种误导性的说明。
         doc = None
-        if not is_image:
+        if not is_image and not is_audio:
             from ..services import doc_text
 
             doc = doc_text.extract(dest)
@@ -2220,6 +2238,91 @@ class FeishuBridge:
         self.sender.send_text(msg.chat_id, body)
         return True
 
+    def _answer_with_voice(self, msg: IncomingMessage) -> bool:
+        """语音：转成文字后**当成打了一行字派发**（V1.511）。返回「是否已处理」。
+
+        ## 为什么它不该走「收下」那条路
+
+        图片和文件是**要带进来处理**的东西（进待处理队列），而一句语音就是
+        一句话 —— 用户说「明天下午三点提醒我交周报」，他要的是那件事被记下，
+        不是那个 .ogg 被存起来。所以转写成功后**重入 ``_process``**：
+        后面那些闸（菜单 / 起手 / 简报 / 派发）一条都不用改，走的就是文字那条路。
+
+        重入而不在这里手动调 ``channel.handle``：文字那条路不止 handle 一家，
+        还有菜单、起手追问、简报。这里再分一遍流，等于把五条路由抄成两份。
+
+        ## 三种「没转成」各自说得出下一步
+
+        - **没配转写**（返回 ``False``）：落回 ``_capture_unsupported``，
+          语音照旧收下、进待处理清单，回执说「已收下」而不是「听不出」；
+        - **下载失败**：说清原因（``_download_fail_reason`` 已经在用同一把尺子）；
+        - **转写报错**：``stt`` 抛的是一句人话（没接口 / Key 被拒 / 超时），
+          原样转给用户 —— 自己再编一句「转写失败」只会把原因盖掉。
+        """
+        att = msg.attachment
+        if att is None or att.type != "audio":
+            return False
+        # 白名单**先于花钱**：转写是按量计费的，对陌生人转一段等于替他付费。
+        if not self.channel.is_allowed(msg.sender_ids):
+            log.info(
+                "发送者不在白名单，语音不转写：%s（event_id=%s）",
+                self.channel.allowlist_mismatch(msg.sender_ids), msg.event_id,
+            )
+            return True
+        stt = getattr(getattr(self.channel, "app", None), "stt", None)
+        if stt is None:
+            log.info("收到语音但没有转写能力，按原路收下：%s", att.key)
+            return False
+        try:
+            # 资源端点的 type 只有 image / file 两种，语音走 file。
+            data = self.sender.download_media(
+                att.key, media_type="file", message_id=msg.message_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - 下载失败不得把消息带崩
+            why = _download_fail_reason(exc)
+            log.exception("语音下载失败（key=%s）", att.key)
+            self.sender.send_text(
+                msg.chat_id,
+                f"这条语音没能下载下来（{why}），所以没转成文字。"
+                "联网后再发一次就行。",
+            )
+            return True
+        # 分钟数写进日志：判断「转写是不是变慢了」只能靠这个数。
+        log.info(
+            "收到语音（%s、%.1f 秒、%d 字节），开始转写",
+            msg.sender_label, att.seconds, len(data),
+        )
+        try:
+            heard = stt.transcribe(data)
+        except Exception as exc:  # noqa: BLE001 - 转写失败要说，不能让消息哑掉
+            log.exception("语音转写失败（%s）", msg.sender_label)
+            self.sender.send_text(
+                msg.chat_id,
+                f"这条语音没转成文字：{exc}\n"
+                "也可以直接把那句话打出来，我照它办。",
+            )
+            return True
+        text = (heard.text or "").strip()
+        if not text:
+            log.info("语音转出来是空的（%.1f 秒）—— 不猜，如实说", att.seconds)
+            self.sender.send_text(
+                msg.chat_id,
+                "这条语音里我没听出字。"
+                "可能太短或太吵 —— 再说一遍，或者直接打字。",
+            )
+            return True
+        log.info("语音已转写（%d 字），按文字派发：%s", len(text), text[:40])
+        # 重入：一个字段之差，后面完全是文字那条路（含去重、菜单、派发）。
+        #
+        # ``attachment=None`` 是**必须的**，不是顺手：留着它，文字那条路会把
+        # 这条语音当「文件 + 一句话」处理（type != image），于是去读一个
+        # .ogg 的正文（读不出）、回一句「看不见内容」、**不派发** ——
+        # 症状是「转写成功了，但我的话没人理」。
+        # 语音也不落盘：它已经变成文字进了流水，留一份听不出内容更全的
+        # 二进制只会让 ``attachments/`` 越积越多。
+        self._process(replace(msg, text=text, unsupported_type="", attachment=None))
+        return True
+
     # -- 身份恢复 ------------------------------------------------------------ #
     def start_identity_recovery(self, sender, home=None) -> None:
         """身份探测失败后，**后台按退避重试**，成功即让群聊门控生效。
@@ -2300,12 +2403,14 @@ class FeishuBridge:
             # 再占再推 —— 「宁可晚推，不吞也不重」。
             daily = None
             try:
-                daily = self.channel.due_daily()
+                daily = self.channel.due_daily(hints=False)
             except Exception:
                 log.exception("取每日总览时出错")
             if daily is not None and daily.text:
                 try:
-                    delivered = self._notify_operators(daily.text)
+                    delivered = self._notify_operators(
+                        daily.text, suggestions=self._daily_buttons(daily)
+                    )
                 except Exception:
                     log.exception("推送每日总览时出错")
                     delivered = False
@@ -2315,7 +2420,26 @@ class FeishuBridge:
                     except Exception:
                         log.exception("退每日总览坑位时出错")
 
-    def _notify_operators(self, text: str) -> bool:
+    def _daily_buttons(self, daily) -> tuple[tuple[str, str, str], ...]:
+        """总览底下那几颗按钮（V1.511）：**只按有数的项摆**。
+
+        以前这几行是正文里的「/pending 或 Web 待处理看」—— 推送通道上教人
+        打命令，正是 V1.231 说的「把能力入口写成拼写课」。现在命令留在按钮
+        的 ``value`` 里，用户永远看不见它长什么样。
+
+        文案必须说它做什么（``TestButtonSaysWhatItDoes``）：写「看待处理 5 条」
+        而不是「了解更多」。一件都没有就返回空 —— 空卡比没有卡更费解。
+        """
+        items: list[tuple[str, str, str]] = []
+        if daily.pending_count:
+            items.append((f"看待处理 {daily.pending_count} 条", "/pending", ""))
+        if daily.nudge_count:
+            items.append((f"看该催的 {daily.nudge_count} 件", "/nudge", ""))
+        if daily.overdue_count:
+            items.append((f"看承诺逾期 {daily.overdue_count} 条", "/promise", ""))
+        return tuple(items)
+
+    def _notify_operators(self, text: str, suggestions=()) -> bool:
         """推给每个白名单用户。**返回是否至少有一个送达。**
 
         这里推**私聊**而不是某个群：提醒是给「你」的，落到工作群里
@@ -2367,6 +2491,24 @@ class FeishuBridge:
                 delivered = True
                 if open_id:
                     sent_to.add(open_id)
+                # 按钮紧跟正文（V1.511）：正文说「待处理 5 条」，按钮就是那
+                # 五条的去处。发卡失败只少一个捷径 —— 正文已经说清了数目，
+                # 不为一张附属卡让整条总览看起来没送到。
+                if suggestions:
+                    try:
+                        send_suggestion_card(
+                            self.sender,
+                            # 解析得动就用解析出的 open_id（一定是人 id），
+                            # 解析不动退回原条目，按它的形状选 id 类型。
+                            open_id=open_id or user,
+                            note="要看哪一块（点一下就行）：",
+                            items=suggestions,
+                            # 推送是私聊，这里没有 ``oc_`` 会话 id；
+                            # 空串 = 不挂话题，与发送器那边的空值语义一致。
+                            chat_id="",
+                        )
+                    except Exception:  # noqa: BLE001 - 卡丢了不是事故
+                        log.warning("发总览建议卡失败，正文照旧", exc_info=True)
         return delivered
 
 

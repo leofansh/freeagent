@@ -70,6 +70,7 @@ from .js_settings_curated import JS_SETTINGS_CURATED
 from .js_settings_llm import JS_SETTINGS_LLM
 from .js_settings_groups import JS_SETTINGS_GROUPS
 from .js_vision import JS_VISION
+from .js_pwa import JS_PWA
 from .markup import PAGE_MARKUP
 from .style import STYLE_CSS
 from .style_contrast import STYLE_CONTRAST_CSS
@@ -88,6 +89,7 @@ from .style_chat_ask import STYLE_CHAT_ASK_CSS
 from .style_chat_steps import STYLE_CHAT_STEPS_CSS
 from .style_chat_rail import STYLE_CHAT_RAIL_CSS
 from .style_chat_plain import STYLE_CHAT_PLAIN_CSS
+from .style_mobile import STYLE_MOBILE_CSS
 
 __all__ = ["INDEX_HTML"]
 
@@ -103,11 +105,17 @@ INDEX_HTML = (
     + STYLE_CHAT_START_CSS + "\n"
     # 简约覆盖层（V1.192）必须拼在最后：它改的是前面几份已经声明过观感的
     # 同一批元素，靠「后声明者胜」生效（顺序反了等于没改）。
-    + STYLE_CHAT_PLAIN_CSS + "\n</style>\n"
+    + STYLE_CHAT_PLAIN_CSS + "\n"
+    # 窄屏覆盖层（V1.511）拼在最后：它只调布局与尺寸，靠「后声明者胜」压住
+    # 上面几份的桌面尺寸；顺序反了等于没改。
+    + STYLE_MOBILE_CSS + "\n</style>\n"
     + "<script>\n"
     # 顺序要紧：core 提供 helper，vision/chat 依赖它，boot 最后接线并启动。
     + "\n\n".join(
         (
+            # pwa（V1.511）第一段：注册 service worker 与任何逻辑无关，
+            # 越早注册越好 —— 但它只在 http(s) 下动作，file:// 打开时静默跳过。
+            JS_PWA,
             JS_CORE,
             # nav 提供「更多」下拉开合与 MENU_VIEWS；boot 的 load() 引用
             # closeMore / MENU_VIEWS，所以排在 boot 之前（同一块脚本内运行期调用）。

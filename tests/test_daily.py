@@ -149,6 +149,28 @@ class TestRenderDailyDigest:
         assert "待处理 2 条" in text
         assert "先做哪个" in text, "只摆事实，不替用户决定"
 
+    def test_hints_off_drops_command_spelling(self):
+        """**V1.511**：推送侧不写命令（V1.231 主体是语言、选择是辅助）。
+
+        那句「（未澄清的收件，/pending 或 Web 待处理看）」以前同时供给终端与
+        飞书推送 —— 推送上教人打命令正是「把能力入口写成拼写课」。终端只能
+        敲，保留；推送改挂按钮，正文一个字都不提命令。
+        """
+        from freeagent.cli.render import render_daily_digest
+
+        kw = dict(
+            today_items=[], today_count=0,
+            pending_count=2, nudge_count=1, overdue_count=3,
+        )
+        hinted = render_daily_digest("2026-10-23", **kw)
+        assert "/pending" in hinted, "终端那一路照旧给命令"
+
+        quiet = render_daily_digest("2026-10-23", hints=False, **kw)
+        for cmd in ("/pending", "/nudge", "/promise", "Web 待处理看"):
+            assert cmd not in quiet, f"推送正文不该出现 {cmd!r}"
+        assert "待处理 2 条" in quiet and "该催 1 件" in quiet
+        assert "先做哪个" in quiet, "只摆事实这条不能因为去掉提示一起丢"
+
 
 # ----------------------------------------------------------------- 迁移
 class TestMigration:

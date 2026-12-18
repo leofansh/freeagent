@@ -46,6 +46,8 @@ __all__ = [
     "PROVIDER_ENV",
     "DEFAULT_PROVIDER",
     "resolve_provider",
+    "TRANSCRIBE_MODEL_ENV",
+    "TRANSCRIBE_BASE_URL_ENV",
 ]
 
 API_KEY_ENV = "DEEPSEEK_API_KEY"
@@ -55,6 +57,12 @@ TIMEOUT_ENV = "DEEPSEEK_TIMEOUT"
 #: 视觉模型**独立**于文本模型：文本可能配 deepseek-pro，但视觉只有
 #: deepseek-flash 能用（2026-09 起该模型原生多模态）。
 VISION_MODEL_ENV = "DEEPSEEK_VISION_MODEL"
+
+#: 语音转写**独立于**文本与视觉（V1.511）：主模型多半没有
+#: ``/audio/transcriptions``，硬挂在它下面会变成「配了 Key 却说没有能力」。
+#: 模型名为空 = **没配转写**（那不是错误，是没开这项能力）。
+TRANSCRIBE_MODEL_ENV = "FREEAGENT_TRANSCRIBE_MODEL"
+TRANSCRIBE_BASE_URL_ENV = "FREEAGENT_TRANSCRIBE_BASE_URL"
 
 #: 开启后，即使有 key 也不用真实模型（用于演示与离线排查）。
 DISCLAIM_PROVIDER = "FREEAGENT_RULES_ONLY"
@@ -253,6 +261,11 @@ class Config:
 
     model: str = DEFAULT_MODEL
     vision_model: str = DEFAULT_VISION_MODEL
+    #: 语音转写的模型名（V1.511）。**空 = 没配转写** —— 飞书语音照旧收下，
+    #: 只是读不出说了什么。这一格的失败方向是「明说没配」，不是「假装听过」。
+    transcribe_model: str = ""
+    #: 转写服务的地址。空 = 借用主 provider 的 ``base_url``（同一家时省一格）。
+    transcribe_base_url: str = ""
     base_url: str = DEFAULT_BASE_URL
     timeout: float = DEFAULT_TIMEOUT
     #: 用哪家的模型。见 :mod:`freeagent.services.llm.providers`。
@@ -497,6 +510,21 @@ def load_config(home: str | Path | None = None) -> Config:
     base_url = os.environ.get(BASE_URL_ENV) or llm.get("base_url") or DEFAULT_BASE_URL
     timeout = _env_float(TIMEOUT_ENV, float(llm.get("timeout", DEFAULT_TIMEOUT)))
 
+    # 转写（V1.511）：与视觉同一种「可选能力」形状 —— 模型名空就是不配。
+    transcribe_raw = llm.get("transcribe") or {}
+    if not isinstance(transcribe_raw, dict):
+        raise ValidationError("config.llm.transcribe 必须是对象")
+    transcribe_model = str(
+        os.environ.get(TRANSCRIBE_MODEL_ENV)
+        or transcribe_raw.get("model")
+        or ""
+    ).strip()
+    transcribe_base_url = str(
+        os.environ.get(TRANSCRIBE_BASE_URL_ENV)
+        or transcribe_raw.get("base_url")
+        or ""
+    ).strip().rstrip("/")
+
     provider = resolve_provider(
         os.environ.get(PROVIDER_ENV) or llm.get("provider")
     )
@@ -512,6 +540,8 @@ def load_config(home: str | Path | None = None) -> Config:
     return Config(
         model=str(model),
         vision_model=str(vision_model),
+        transcribe_model=transcribe_model,
+        transcribe_base_url=transcribe_base_url,
         base_url=str(base_url).rstrip("/"),
         timeout=timeout,
         provider=provider,
@@ -549,6 +579,10 @@ def overridden_by_env(config: Config) -> list[str]:
         out.append("timeout")
     if os.environ.get(PROVIDER_ENV):
         out.append("provider")
+    if os.environ.get(TRANSCRIBE_MODEL_ENV):
+        out.append("transcribe_model")
+    if os.environ.get(TRANSCRIBE_BASE_URL_ENV):
+        out.append("transcribe_base_url")
     if _truthy(DISCLAIM_PROVIDER):
         out.append("llm_enabled")
     if os.environ.get(_ALLOW_FALLBACK_ENV) is not None:
@@ -647,6 +681,10 @@ def config_from_settings(
     return Config(
         model=model,
         vision_model=vision_model,
+        # 转写两格**从 base 原样带上**（与委派字段同一把尺）：设置页不管它，
+        # 漏掉的后果是「在设置页存一次，转写就被静默关掉」。
+        transcribe_model=base.transcribe_model,
+        transcribe_base_url=base.transcribe_base_url,
         base_url=base_url,
         timeout=timeout,
         provider=provider,
@@ -713,6 +751,12 @@ def save_config(config: Config, home: str | Path | None = None) -> Path:
             "allow_fallback": config.allow_fallback,
             "view_routing": config.llm_view_routing,
             "intent_routing": config.llm_intent_routing,
+            # 转写（V1.511）：两格都在这里写回，否则存一次设置就把它们
+            # 从文件里抹掉，而环境变量压不住「本来就没设」这件事。
+            "transcribe": {
+                "model": config.transcribe_model,
+                "base_url": config.transcribe_base_url,
+            },
         },
         "energy_windows": _ENERGY_TO_RAW(config.energy_windows),
         "quiet_hours": _QUIET_TO_RAW(config.quiet_hours),

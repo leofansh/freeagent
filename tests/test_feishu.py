@@ -1463,6 +1463,121 @@ class TestBridgeWorker:
         assert bridge._queue.qsize() <= _QUEUE_MAX
 
 
+class TestDailyDigestButtons:
+    """总览底下那几颗按钮（V1.511）。
+
+    截图里那句「待处理 5 条（…，/pending 或 Web 待处理看）」在推送上教人打
+    命令。改法：正文只报数，命令藏进按钮的 ``value`` —— 用户永远看不见它
+    长什么样，点一下就到。
+    """
+
+    class _CardSender(FakeSender):
+        """补上 ``send_suggestion_card`` 会摸的那几个字段。
+
+        仓规：替身只声明被摸到的字段、缺了就炸（不 ``getattr`` 兜底）。
+        这张卡走的是 ``_receive_id_type`` / ``_transport`` 那条发卡老路，
+        于是替身得有它们 —— 否则卡发不出去而我只能在日志里看到一行 warning。
+        """
+
+        def __init__(self):
+            super().__init__()
+            self.cards: list[dict] = []
+            self.config = NS(base_url="https://open.feishu.cn")
+            self.timeout = 5.0
+
+        def token(self):
+            return "t"
+
+        def _receive_id_type(self, receive_id):
+            return "open_id" if str(receive_id).startswith("ou_") else "user_id"
+
+        def _transport(self, url, payload, headers, timeout=None):
+            self.cards.append(payload)
+            return {"code": 0, "data": {"message_id": f"om_{len(self.cards)}"}}
+
+    @staticmethod
+    def _batch(pending=0, nudge=0, overdue=0):
+        from freeagent.services.channel import DailyBatch
+
+        return DailyBatch(
+            text="该看 · 2026-12-17（今天）",
+            day="2026-12-17",
+            pending_count=pending,
+            nudge_count=nudge,
+            overdue_count=overdue,
+        )
+
+    def test_only_counts_with_numbers_get_a_button(self, bridge):
+        empty = bridge._daily_buttons(self._batch())
+        assert empty == (), "一件都没有就别发空卡"
+
+        items = bridge._daily_buttons(self._batch(pending=5, overdue=2))
+        assert [cmd for _, cmd, _ in items] == ["/pending", "/promise"]
+        assert items[0][0] == "看待处理 5 条", "文案要说它做什么，且带数目"
+        assert all(task_id == "" for _, _, task_id in items), "计数命令不带对象"
+
+    def test_card_follows_the_text(self, bridge):
+        bridge.sender = self._CardSender()
+        items = (("看待处理 5 条", "/pending", ""),)
+        assert bridge._notify_operators("待处理 5 条", suggestions=items) is True
+
+        assert len(bridge.sender.cards) == 2, "每个收到正文的人各一张"
+        payload = bridge.sender.cards[0]
+        assert payload["msg_type"] == "interactive"
+        card = json.loads(payload["content"])
+        button = card["elements"][-1]["actions"][0]
+        assert button["value"]["cmd"] == "/pending", "命令藏在 value 里，界面不显示"
+        assert button["text"]["content"] == "看待处理 5 条"
+
+    def test_no_suggestions_no_card(self, bridge):
+        bridge.sender = self._CardSender()
+        assert bridge._notify_operators("待处理 5 条") is True
+        assert bridge.sender.cards == [], "没有计数就别在正文底下挂空卡"
+
+    def test_card_failure_does_not_undo_delivery(self, bridge):
+        """卡丢了只是少一个捷径 —— 正文已经说清了数目，别让推送看起来失败。"""
+        sender = self._CardSender()
+
+        def boom(url, payload, headers, timeout=None):
+            raise RuntimeError("发卡接口炸了")
+
+        sender._transport = boom            # type: ignore[method-assign]
+        bridge.sender = sender
+        assert bridge._notify_operators("待处理 5 条", suggestions=(("看", "/pending", ""),)) is True
+
+    def test_digest_body_carries_no_command(self, bridge):
+        """桥接取总览时必须 ``hints=False``（V1.511）。
+
+        这条钉的是**调用点**而不是渲染函数：渲染默认给命令（终端要用），
+        忘了传 ``hints=False`` 时正文就会把命令又写回推送里 —— 而那正是
+        这一步要修的东西，且不报错、只有人眼能看出。
+        """
+        import dataclasses
+
+        from freeagent.services.channel import DailyBatch
+
+        seen: dict = {}
+        hit = threading.Event()
+
+        def spy(**kwargs):
+            seen.update(kwargs)
+            hit.set()
+            return DailyBatch()          # 空正文 → 不推，只验调用形状
+
+        # ``_run_reminders`` 是线程体（``while not _stop.wait(...)``），直接
+        # 调用会永远不返回 —— 起个线程，见到那一轮就置 ``_stop`` 收工。
+        bridge.config = dataclasses.replace(bridge.config, reminder_poll=0.01)
+        bridge.channel.due_daily = spy   # type: ignore[method-assign]
+        worker = threading.Thread(target=bridge._run_reminders, daemon=True)
+        worker.start()
+        try:
+            assert hit.wait(5), "总览那一路没被调到"
+        finally:
+            bridge._stop.set()
+            worker.join(5)
+        assert seen == {"hints": False}
+
+
 class TestBridgeReminders:
     def test_pushes_to_each_allowed_user(self, bridge):
         bridge._notify_operators("该交周报了")

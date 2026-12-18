@@ -874,6 +874,7 @@ def render_daily_digest(
     nudge_count: int,
     overdue_count: int,
     cares: Iterable[CareDue] = (),
+    hints: bool = True,
 ) -> str:
     """渲染每日「该看总览」（V1.60）。
 
@@ -882,6 +883,12 @@ def render_daily_digest(
     「知道今天有没有事」的入口，不是让用户在这里把一天过完。
     ``cares``（V1.68）是今天到期的**人生角色关注面** —— 只报「该看看」，
     是持续责任不是待办（看完推到下周期，不因做了而消失）。
+
+    ``hints``（V1.511）：**终端才给命令提示**。以前这行统一写成
+    「/pending 或 Web 待处理看」，可它同时是飞书推送的正文 —— 推送通道
+    上教人打命令是「命令拼写课」（V1.231），而那条路的正确形状是按钮
+    （见 ``bridge._run_reminders`` 底下那张建议卡）。终端没有卡片、只能敲，
+    所以默认保留；推送侧显式传 ``hints=False``。
     """
     lines = [f"该看 · {day}（今天）"]
     if today_count:
@@ -890,18 +897,24 @@ def render_daily_digest(
         extra = f" …共 {today_count} 件" if today_count > len(titles) else ""
         lines.append(f"今天排了 {today_count} 件：{shown}{extra}")
     if pending_count:
-        lines.append(f"待处理 {pending_count} 条（未澄清的收件，/pending 或 Web 待处理看）")
+        tail = "（未澄清的收件，/pending 或 Web 待处理看）" if hints else ""
+        lines.append(f"待处理 {pending_count} 条{tail}")
     if nudge_count:
-        lines.append(f"该催 {nudge_count} 件（跟人 follow_up 已过或承诺逾期，/nudge 或 Web 催办看）")
+        tail = "（跟人 follow_up 已过或承诺逾期，/nudge 或 Web 催办看）" if hints else ""
+        lines.append(f"该催 {nudge_count} 件{tail}")
     if overdue_count:
-        lines.append(f"承诺逾期 {overdue_count} 条（我欠对方，/promise 或 Web 承诺看）")
+        tail = "（我欠对方，/promise 或 Web 承诺看）" if hints else ""
+        lines.append(f"承诺逾期 {overdue_count} 条{tail}")
     cares = list(cares)
     if cares:
         lines.append(
             "该看看（人生角色关注面）："
             + "；".join(f"{a.area.text}（{a.role_name}）" for a in cares)
         )
-    lines.append("系统只摆事实，不替你决定先做哪个。详情点开 Web 看。")
+    lines.append(
+        "系统只摆事实，不替你决定先做哪个。"
+        + ("详情点开 Web 看。" if hints else "")
+    )
     return "\n".join(lines)
 
 

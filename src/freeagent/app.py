@@ -149,6 +149,9 @@ class App:
     #: 视觉能力。**没配 Key 时是 None** —— 那就是「没有这个能力」，
     #: 不是「有个能力返回失败」。界面据此直接说清原因，不假装试过了。
     vision: VisionProvider | None = None
+    #: 语音转写（V1.511）。**没配就是 None** —— 飞书语音照旧收下，只是
+    #: 读不出说了什么。与 ``vision`` 同一种形状：能力缺席不是「调用失败」。
+    stt: Any = None
     #: Web 表面的 :class:`~freeagent.cli.app.Repl`，**懒建**（见
     #: :func:`freeagent.web.endpoints_read._web_repl`）。
     #:
@@ -215,6 +218,9 @@ class App:
         # llm 已是 DeepSeek，vision 却还是启动时那个 None，页面继续说「没有
         # DEEPSEEK_API_KEY」—— 配置声称立即生效，视觉这一半却要重启才生效。
         self.vision = build_vision_provider(config)
+        # 转写同理（V1.511）：改完 ``llm.transcribe`` 却要重启才生效，
+        # 表现是「配好了还是说没配」。
+        self.stt = build_transcriber(config)
         self.energy_windows = config.energy_windows
         self.today.set_energy_windows(config.energy_windows)
         self.quiet_hours = config.quiet_hours
@@ -282,6 +288,35 @@ def build_vision_provider(config: Config | None) -> VisionProvider | None:
             timeout=max(config.timeout, 30.0),   # 图比文慢，超时给得宽松些
         ),
         config.api_key.use() if config.api_key else "",
+    )
+
+
+def build_transcriber(config: Config | None):
+    """按配置建语音转写（V1.511）。**没配模型就返回 None**。
+
+    与 :func:`build_vision_provider` 同一条规矩：能力缺席说「没配」，
+    不要返回一个「每次都失败」的实现 —— 后者在界面上与「服务挂了」分不开。
+
+    凭据先找 ``FREEAGENT_TRANSCRIBE_KEY``，没有再退回主 provider 的 Key：
+    同一家的对话与转写往往共用一把钥匙，为这件事逼人配两次是白收一道门槛。
+    """
+    if config is None or not config.transcribe_model:
+        return None
+    from .llm_env import resolve_key
+    from .services.stt import TRANSCRIBE_KEY_ENV, SttConfig, Transcriber
+
+    key, _source = resolve_key(TRANSCRIBE_KEY_ENV, home=config.home)
+    secret = key.use() if key is not None else ""
+    if not secret and config.api_key is not None:
+        secret = config.api_key.use()
+    return Transcriber(
+        SttConfig(
+            model=config.transcribe_model,
+            base_url=config.transcribe_base_url or config.base_url,
+            api_key=secret,
+            # 转写比对话慢得多（一两分钟的语音要几十秒），超时给宽些。
+            timeout=max(config.timeout, 60.0),
+        )
     )
 
 
@@ -620,4 +655,5 @@ def build_app(
         quiet_hours=quiet_hours,
         config=the_config,
         vision=vision,
+        stt=build_transcriber(the_config),
     )

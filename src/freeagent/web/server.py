@@ -29,11 +29,13 @@ from ..domain import FreeAgentError
 from . import endpoints_read
 from .body import discard_body, read_json
 from .page import INDEX_HTML
+from . import pwa
 from .routes import READ_ROUTES as _READ_ROUTES
 from .routes_write import dispatch_post
 from .session import (
     PUBLIC_API_PATHS,
     SESSION_HEADER,
+    CSP,
     inject_token,
     token_matches,
 )
@@ -75,11 +77,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", route.content_type)
         self.send_header("Content-Length", str(len(route.body)))
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'none'; style-src 'unsafe-inline'; "
-            "script-src 'unsafe-inline'; connect-src 'self'",
-        )
+        self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -162,6 +160,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             handler = _READ_ROUTES.get(path)
             if handler is not None:
                 self._send(self._json(_call(handler, self.app, query)))
+                return
+            static = pwa.static_response(path)
+            if static is not None:
+                self._send(_Route(200, *static))
                 return
             if path.startswith("/api/task/"):
                 self._send(

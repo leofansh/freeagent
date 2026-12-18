@@ -190,11 +190,20 @@ class TestFeishuPageWiring:
         只查**会触发网络请求**的形态，不查 URL 文本本身 ——
         设置页有一句「必须以 http:// 或 https:// 开头」是**给人看的说明文字**，
         把它也算成外部资源就成了假警报（第一版就栽在这）。
+
+        V1.511 起放开两条 **同源** ``<link>``：manifest 与 iOS 主屏图标。
+        它们不破「断网照常能用」—— 请求的是本机服务，而断网时页面本身也
+        打不开，所以不存在「联网才可用」的问题；别的一律照旧不许。
         """
         import re
+        rest = INDEX_HTML
+        for tag in re.findall(
+            r'<link[^>]+rel="(?:manifest|apple-touch-icon)"[^>]*>', INDEX_HTML
+        ):
+            rest = rest.replace(tag, "", 1)
         for bad in ("<link", "<iframe", "<img", "cdn.", "unpkg", "jsdelivr",
                     "googleapis", "src=\"http", "src='http", "href=\"http://cdn"):
-            assert bad not in INDEX_HTML, f"引入了外部资源：{bad}"
+            assert bad not in rest, f"引入了外部资源：{bad}"
         # 真的会被浏览器去请求的属性，一律不许有
         for m in re.finditer(r'(?:src|href)\s*=\s*["\']([^"\']+)', INDEX_HTML):
             url = m.group(1)

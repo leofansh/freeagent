@@ -51,6 +51,20 @@ PUBLIC_API_PATHS: frozenset[str] = frozenset({
 })
 
 
+#: 页面与接口的统一 CSP。**``default-src 'none'`` 是一切的地基** ——
+#: manifest 与 service worker 也要显式开（V1.511），否则「装到主屏」失败
+#: 只在浏览器控制台留一句，页面上完全看不出来（页面本身是好的）。
+#:
+#: 放在这个文件而不是 ``server.py``：它和令牌一样是**安全策略**，而且
+#: ``server.py`` 贴着 250 行上限（``TestWebPackageStaysSmall``），
+#: 一组策略常量不该把那个上限顶破。
+CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; "
+    "script-src 'unsafe-inline'; connect-src 'self'; "
+    "manifest-src 'self'; worker-src 'self'"
+)
+
+
 def make_token() -> str:
     """新令牌。测试用（生产走模块级的 :data:`SESSION_TOKEN`）。"""
     return secrets.token_urlsafe(_TOKEN_BYTES)
