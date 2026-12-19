@@ -131,3 +131,14 @@ class TestPendingIsNotClobbered:
         )
         store.touch_items(conv.id, ("abc",), now=old)
         assert recall_items(app, CHANNEL, KEY) == ()
+
+
+class TestOrphanRecalled:
+    """指向已删事务的悬空 id 读回时剔除（V1.515 实测崩溃根因）。"""
+
+    def test_orphan_id_is_dropped_on_recall(self, app):
+        real = app.tasks.list_all()[0]
+        remember_items(app, CHANNEL, KEY, [real.id, "orphan-not-exists"])
+        ids = recall_items(app, CHANNEL, KEY)
+        assert real.id in ids
+        assert "orphan-not-exists" not in ids

@@ -115,6 +115,9 @@ _RESUME_RE = re.compile(
     # ③ 连指代都不带（V1.410）：「接着跟吧」「这件我接着跟」。「接着跟」
     #    三个字本身就是在续接某件已有的事，没有别的意思可用。
     r"|(?:接着|继续)(?:跟|办|做|推进)"
+    # ④ 直接说要把放下的那件拿回来（V1.516）：「把报价单捡回来」。
+    #    不收光秃秃的「恢复」——「恢复出厂 / 恢复设置」不是续接事务。
+    r"|(?:捡回来?|捞回来?|重新捡起来|重新捞回来)"
 )
 
 #: 「把它标完成」「这件事做完了」—— 完成态的动词都在这里。
@@ -857,7 +860,13 @@ def apply_mutation(
 
             if task.state is TaskState.DROPPED:
                 return tasks.reopen(task.id)
-            return tasks.set_kind(task.id, "action")
+            if task.state is TaskState.BLOCKED:
+                # 等候中被说「接着跟」：解除等待、拉回手上（旧语义保留）。
+                return tasks.set_kind(task.id, "action")
+            # 已经在自己手上：RESUME 只是一句「我接着跟」，幂等返回，
+            # 不动 kind/state —— 否则提醒件会被静默改成动作件（V1.516
+            # 真机逮到：报价单 14:00 提醒被改成动作件，提醒归类跟着丢了）。
+            return tasks.get(task.id)
         if mutation.action is RESCHEDULE and mutation.when is None:
             # 只说了钟点、没说日子（V1.391）：「把设计那个改到十点半」。
             # 此前这种情况一律回「改到哪天？」，等于把他刚说的时间丢回给他 ——

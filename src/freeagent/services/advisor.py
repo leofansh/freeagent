@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .sorting import clock_moment, ordered_by_clock
+
 __all__ = [
     "AdvisorItem",
     "AdvisorReport",
@@ -118,8 +120,12 @@ class AdvisorService:
         for target in targets:
             if target.direction == "wait":
                 top.append(self._wait_item(target))
-        # 优先级 3：今天排期（前 N 条；顺序已是 today 全局打分结果）。
-        for scored in today_view.items[:_TODAY_TOP_N]:
+        # 优先级 3：今天排期（前 N 条；先按全局打分，全有钟点再按时间排 —— V1.429 口径）。
+        today_items = ordered_by_clock(
+            list(today_view.items[:_TODAY_TOP_N]),
+            lambda scored: clock_moment(scored.task),
+        )
+        for scored in today_items:
             reason = scored.signals[0].reason if scored.signals else None
             top.append(
                 AdvisorItem(

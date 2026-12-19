@@ -417,6 +417,47 @@ class TestBridgeSupervision:
         assert "SIGBREAK" in inspect.getsource(bridge_mod.main)
 
 
+class TestStopFlag:
+    """Web 点停止写下的 stop.flag：看护器见到后停托管、消费信号，不重拉。"""
+
+    def test_exit_respects_flag_and_consumes(self, monkeypatch, tmp_path) -> None:
+        flag = tmp_path / "stop.flag"
+        flag.touch()
+        monkeypatch.setattr(dev, "STOP_FLAG", flag)
+        server = dev.DevServer(8770, heartbeat=False)
+        server._bridge_last_spawn = time.time() - 60
+
+        class _Dead:
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+        server.bridge_proc = _Dead()
+        spawned: list[object] = []
+        server.spawn_bridge = lambda: spawned.append(1)  # type: ignore[method-assign]
+        server._handle_bridge_exit()
+        assert server._bridge_managed is False
+        assert spawned == []
+        assert not flag.exists(), "信号被消费，不留到下一次启动"
+
+    def test_spawn_bridge_respects_flag(self, monkeypatch, tmp_path) -> None:
+        flag = tmp_path / "stop.flag"
+        flag.touch()
+        monkeypatch.setattr(dev, "STOP_FLAG", flag)
+        server = dev.DevServer(8770, heartbeat=False)
+        assert server.spawn_bridge() is None
+        assert server._bridge_managed is False
+
+    def test_consume_stale_flag_on_start(self, monkeypatch, tmp_path) -> None:
+        flag = tmp_path / "stop.flag"
+        flag.touch()
+        monkeypatch.setattr(dev, "STOP_FLAG", flag)
+        server = dev.DevServer(8770, heartbeat=False)
+        server._consume_stale_stop_flag()
+        assert not flag.exists(), "上一轮残留的停止信号在启动时被消费"
+
+
 # --- 夹具 ------------------------------------------------------------------- #
 
 

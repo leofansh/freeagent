@@ -12,7 +12,7 @@ from pathlib import Path
 
 from freeagent.app import App, build_app
 from freeagent.services.clock import FrozenClock
-from freeagent.services.sorting import EnergyWindows
+from freeagent.services.sorting import EnergyWindows, ordered_by_clock
 
 TODAY = date(2026, 12, 16)  # 周三
 
@@ -60,3 +60,8 @@ class TestTheClockOrder:
             assert "按时间排" not in text, text
         finally:
             app.close()
+
+    def test_helper_混一件没钟点保持原序(self) -> None:
+        items = [("late", datetime(2026, 12, 16, 15, 0)), ("none", None)]
+        out = ordered_by_clock(items, lambda x: x[1])
+        assert out == items

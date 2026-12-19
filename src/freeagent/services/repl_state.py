@@ -241,6 +241,31 @@ class ReplStateStore:
 # --------------------------------------------------------------------------- #
 # 「这条线上的指代」—— 给不走 Repl 的入口用（V1.331）
 # --------------------------------------------------------------------------- #
+def _alive_task_ids(app) -> set[str] | None:
+    """库里现存事务 id 集合；读不到返回 ``None``（调用方据此不过滤）。"""
+    repo = getattr(app, "tasks", None)
+    if repo is None:
+        return None
+    try:
+        return {t.id for t in repo.list_all()}
+    except Exception as exc:  # noqa: BLE001 - 读不到就别瞎剔
+        log.warning("【_alive_task_ids】读现存事务失败，本轮不过滤悬空指代：%s",
+                    type(exc).__name__, exc_info=True)
+        return None
+
+
+def _drop_orphans(app, ids: tuple[str, ...]) -> tuple[str, ...]:
+    """剔除指向已删除事务的悬空 id；DONE/DROPPED 仍算存在（指代它合理）。
+
+    事务被删后旧指代残留在 repl_state 里，会把记事/视图整句顶崩
+    （V1.515 实测）。读回时清掉，脏状态不会跟着一轮轮累积。
+    """
+    alive = _alive_task_ids(app)
+    if alive is None:
+        return tuple(ids)
+    return tuple(i for i in ids if i in alive)
+
+
 def recall_items(app, channel: str, external_key: str) -> tuple[str, ...]:
     """读回这个位置上一轮给了哪些事务 id。读不到 / 过期 / 没绑会话 → 空。
 
@@ -258,7 +283,7 @@ def recall_items(app, channel: str, external_key: str) -> tuple[str, ...]:
         saved = ReplStateStore(app.conn).load(bound.id)
     except Exception:  # noqa: BLE001 - 读不回就当没在指代
         return ()
-    return saved.last_items if saved is not None else ()
+    return _drop_orphans(app, saved.last_items) if saved is not None else ()
 
 
 def recall_named(app, channel: str, external_key: str) -> tuple[str, ...]:
@@ -278,7 +303,7 @@ def recall_named(app, channel: str, external_key: str) -> tuple[str, ...]:
         saved = ReplStateStore(app.conn).load(bound.id)
     except Exception:  # noqa: BLE001 - 读不回就当没提到过
         return ()
-    return saved.named_items if saved is not None else ()
+    return _drop_orphans(app, saved.named_items) if saved is not None else ()
 
 
 def remember_items(

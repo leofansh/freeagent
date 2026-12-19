@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 from ..domain import (
     SORT_SIGNAL_WEIGHTS,
@@ -30,6 +30,8 @@ __all__ = [
     "score_task",
     "sort_tasks",
     "score_and_sort",
+    "clock_moment",
+    "ordered_by_clock",
 ]
 
 #: 输出必须原样带上这句话，否则就变成了「助手在替用户打分」。
@@ -290,6 +292,23 @@ def score_task(
     return ScoredTask(
         task=task, signals=signals, total_weight=sum(s.weight for s in signals)
     )
+
+
+def clock_moment(task: Task) -> datetime | None:
+    """一件事务可比较的钟点：截止优先，其次提醒时间。"""
+    return task.due_time or task.reminder_time
+
+
+def ordered_by_clock(items: Sequence[Any], moment_of: Callable[[Any], datetime | None]) -> list[Any]:
+    """全有钟点则按时间升序；有一件没钟点就保持原序（V1.429 口径）。
+
+    没有可比时间的件硬排进时间序就是编 —— 与 today 视图同一道判断。
+    """
+    if len(items) <= 1:
+        return list(items)
+    if all(moment_of(it) is not None for it in items):
+        return sorted(items, key=moment_of)
+    return list(items)
 
 
 def sort_tasks(scored: Sequence[ScoredTask]) -> list[ScoredTask]:

@@ -64,6 +64,10 @@ tools/pack/.cache/
 .dev_server.pid
 .dev_bridge.pid
 
+# 停止桥接的看护信号（tools/stop.flag）：Web 点停止时写、主动启动时清，
+# 是这台机器的运行状态，不是项目内容。
+tools/stop.flag
+
 # 意图路由探针离线复测落盘的统计快照（tools/probe_intent_routing.py 写，测试不读）。
 intent_routing_probe.json
 

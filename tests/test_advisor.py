@@ -109,6 +109,24 @@ def test_today_items_included(env):
     assert [i.task_id for i in today] == [task.id]
 
 
+def test_today_group_sorted_by_clock_when_all_have(env):
+    """今天一组都有钟点时，时间早的排前（与 today 视图 V1.429 同口径）。"""
+    app, _clock, role = env
+    late = app.tasks.create(
+        "下午三点的电话", [role.id], scheduled_for=WEDNESDAY.date(),
+        reminder_time=datetime(2026, 10, 21, 15, 0),
+    )
+    early = app.tasks.create(
+        "下午两点的报价单", [role.id], scheduled_for=WEDNESDAY.date(),
+        reminder_time=datetime(2026, 10, 21, 14, 0),
+    )
+
+    report = app.advisor.report()
+    assert report is not None
+    today = [i for i in report.top if i.source == SRC_TODAY]
+    assert [i.task_id for i in today] == [early.id, late.id]
+
+
 def test_unscheduled_goes_to_watch_not_top(env):
     """悬空（记了没排期）进风险面 watch，不混进建议先看的 top。"""
     app, _clock, role = env

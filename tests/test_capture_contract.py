@@ -34,6 +34,7 @@ from freeagent.services.capture import (
     capture_task,
     guess_intent,
     guess_wait_target,
+    has_actionable_subject,
 )
 from freeagent.services.clock import FrozenClock
 from freeagent.services.sorting import EnergyWindows
@@ -387,4 +388,38 @@ class TestTheDayIsNotPartOfTheTitle:
             assert got.reminder is not None
         finally:
             app.close()
+
+
+class TestMissingSubjectIsAskedNotRecorded:
+    """剥掉时间 / 提醒壳后没有事项的句子，不许落成空标题事务（V1.516）。
+
+    真机「明天提醒我」记成一条标题就叫「明天」的事务，回执还说「记下了」——
+    他第二天以为有一条、其实没有。这类句子该反问「提醒做什么」，而不是记空。
+    """
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "明天提醒我",
+            "下午三点提醒我",
+            "提醒我",
+            "明天记得提醒我",
+            "下午三点叫我",
+        ],
+    )
+    def test_missing_subject_is_not_recordable(self, text: str) -> None:
+        assert not has_actionable_subject(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "明天提醒我带合同",
+            "明天开会",
+            "提醒我跟产品对需求",
+            "下午三点给张总回电话",
+            "等张总回合同条款",
+        ],
+    )
+    def test_has_subject_is_recordable(self, text: str) -> None:
+        assert has_actionable_subject(text)
 

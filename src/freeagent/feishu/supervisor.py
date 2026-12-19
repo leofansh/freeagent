@@ -34,6 +34,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
@@ -89,6 +90,13 @@ def _repo_root() -> Path:
     """
     # <root>/src/freeagent/feishu/supervisor.py -> <root>
     return Path(__file__).resolve().parents[3]
+
+
+#: 停止看护信号（与 ``services.svcs`` / ``tools/dev_server`` 同一个文件）。
+#: 文件名三处必须一致；这里刻意不 import svcs（svcs 已 import 本模块，反向
+#: 依赖会成环）。
+def _stop_flag() -> Path:
+    return _repo_root() / "tools" / "stop.flag"
 
 
 def port_probe(home: str | Path | None = None) -> dict[str, Any]:
@@ -188,6 +196,14 @@ def _do_start(home: str | Path | None = None) -> None:
     if _child is not None and _child.poll() is None:
         raise SupervisorError("已经在跑了（进程是我启的，还在）。")
 
+    # 主动启动：撤销上次的停止看护信号。
+    try:
+        _stop_flag().unlink()
+    except OSError as exc:
+        # 不存在 = 没有停止信号，正常；其余（权限等）不能吞。
+        if exc.errno != errno.ENOENT:
+            raise
+
     probe = port_probe(home)
     if probe["running"]:
         # 不硬顶。顶掉一个可能正在正常收消息的桥接，比报错坏得多。
@@ -271,6 +287,15 @@ def _do_stop() -> None:
         code = proc.returncode
         _child = None
         raise SupervisorError(f"那个桥接已经自己退了（退出码 {code}），没什么可停的。")
+
+    # 先写停止看护信号：否则 dev_server / loop.cmd 会把它重新拉回来。
+    try:
+        flag = _stop_flag()
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.touch(exist_ok=True)
+    except OSError as exc:
+        log.warning("【_do_stop】写停止信号失败：%s",
+                    type(exc).__name__, exc_info=True)
 
     proc.terminate()
     try:

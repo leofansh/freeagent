@@ -71,6 +71,50 @@ class TestStartStop:
         svcs.stop("bridge")
         assert sorted(killed) == [11, 12]
 
+    def test_stop_bridge_arms_stop_flag(self, monkeypatch, tmp_path) -> None:
+        """停桥接先写看护信号：dev_server / loop.cmd 见到后不再拉起。"""
+        monkeypatch.setattr("freeagent.services.svcs._repo_root", lambda: tmp_path)
+        _patch_scan(monkeypatch, {"bridge": [(11, "freeagent.feishu.bridge")],
+                                  "executor": []})
+        killed: list[int] = []
+        monkeypatch.setattr("freeagent.services.svcs._kill",
+                            lambda pid: killed.append(pid))
+        svcs.stop("bridge")
+        assert killed == [11]
+        assert (tmp_path / "tools" / "stop.flag").exists()
+
+    def test_stop_executor_does_not_arm_flag(self, monkeypatch, tmp_path) -> None:
+        """执行器没有看护循环：不写桥接停止信号。"""
+        monkeypatch.setattr("freeagent.services.svcs._repo_root", lambda: tmp_path)
+        _patch_scan(monkeypatch, {"bridge": [], "executor": [(12, "freeagent.delegate")]})
+        monkeypatch.setattr("freeagent.services.svcs._kill", lambda pid: None)
+        svcs.stop("executor")
+        assert not (tmp_path / "tools" / "stop.flag").exists()
+
+    def test_disarm_removes_flag(self, monkeypatch, tmp_path) -> None:
+        """主动启动桥接：撤销上次的停止看护信号。"""
+        monkeypatch.setattr("freeagent.services.svcs._repo_root", lambda: tmp_path)
+        flag = tmp_path / "tools" / "stop.flag"
+        flag.parent.mkdir(parents=True)
+        flag.touch()
+        svcs._disarm_bridge_stop()
+        assert not flag.exists()
+
+    def test_kill_failure_raises_instead_of_success(self, monkeypatch) -> None:
+        """杀失败必须如实抛错 —— 不许回「已停止」。"""
+        if os.name != "nt":
+            pytest.skip("taskkill 分支仅 Windows")
+
+        class _Run:
+            returncode = 1
+            stdout = b""
+            stderr = b"Access is denied"
+
+        monkeypatch.setattr(
+            "freeagent.services.svcs.subprocess.run", lambda *a, **k: _Run())
+        with pytest.raises(svcs.ServiceRefused, match="失败"):
+            svcs._kill(999)
+
     def test_unknown_key_refused(self) -> None:
         with pytest.raises(svcs.ServiceRefused, match="不认识的服务"):
             svcs.start("hermes")   # 登记表里没有：未接线就不给按钮

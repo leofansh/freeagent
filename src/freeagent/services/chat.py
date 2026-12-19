@@ -46,7 +46,13 @@ log = logging.getLogger(__name__)
 from typing import TYPE_CHECKING
 
 from ..services.clock import Clock
-from ..services.capture import capture_task, deadline_moment, is_deadline_only, same_slot
+from ..services.capture import (
+    capture_task,
+    deadline_moment,
+    has_actionable_subject,
+    is_deadline_only,
+    same_slot,
+)
 from ..services.conversation_log import ROLE_BOT, ROLE_USER
 from ..services.mutate import (
     DONE,
@@ -110,7 +116,7 @@ from ..services.llm.provider import (
 from ..services.roles import RoleService
 from ..services.restore import RestoreService
 from ..services.selfcheck import MAX_SPEAKINGS, Check, run_checks
-from ..services.sorting import score_and_sort
+from ..services.sorting import clock_moment, ordered_by_clock, score_and_sort
 from ..services.tasks import TaskService
 from ..storage.repos import TaskRepo
 
@@ -378,10 +384,11 @@ _DONE_WORDS = ("完成", "做完", "搞定", "结束", "交付了")
 _DID_WORDS = ("做了什么", "干了什么", "做了哪些", "干了哪些", "做了些啥", "干了些啥")
 _WHY_WORDS = ("为什么", "凭什么", "排第", "排最前", "原因")
 
-#: 「什么时候到期」这一类**只要那一天**的问句（V1.340）。
+#: 「什么时候到期 / 几点提醒」这一类**时间**问句（V1.340）。
 #: 与 ``_WHY_WORDS`` 一样是先行判据：判错了顶多答得浅一点，不会动库。
-#: 「排」不收 —— 「排第几」是 why，不是 due。
-_DUE_WORDS = ("什么时候", "到期", "截止", "哪天", "几号", "什么时候到", "due")
+#: 「排」不收 —— 「排第几」是 why，不是 due。「几点」也走这里：问的是
+#: 提醒钟点，落到进度答复会只说状态、把时间漏掉（V1.515 实测）。
+_DUE_WORDS = ("什么时候", "到期", "截止", "哪天", "几号", "几点", "什么时候到", "due")
 
 #: 判「模型挑的目标有没有句中依据」时剥掉的噪声（V1.494）：时间词、动词、
 #: 语气词 —— 它们说的是**什么时候/怎么改**，不指向**哪一件事**。
@@ -667,6 +674,38 @@ _STANDING_NOT = ("提醒", "叫我", "通知我", "每天", "每周", "每月", 
 #: 「你记住了什么」的几种问法。
 _STANDING_ASKS = ("记住了什么", "记得什么", "记住了哪些", "记了哪些", "有哪些规矩",
                   "什么规矩", "定过什么")
+#: 定向约定问询（V1.518）：「报价单该发给谁 / 交给哪个部门 / 找谁办」——
+#: 问的是**已定的规矩**，不是某条事务的状态。封闭集：去向词与对象疑问词成对出现，
+#: 不收光秃秃「谁」（「张总电话谁打的」是事务追问，交下游）。
+_RULE_DIRECT_ASK_RE = re.compile(
+    r"(?:发给|交给|报给|呈报|送到|转给|递给|发到|交到|报|归|找)\s*谁"
+    r"|谁\s*(?:来|去)?\s*(?:办|发|交|处理|跟|联系|对接)"
+    r"|(?:发给|交给|报给|送到|转给|报到|交到)\s*(?:哪个|哪一位|哪位|哪)"
+)
+
+
+#: 不具事项区分度的二字组：去向动词与虚词，两边问句都沾，配到一起会误配。
+_RULE_STOP_GRAMS = {
+    "发给", "交给", "报给", "转给", "递给", "发到", "交到", "报到", "呈报",
+    "一律", "应该", "可以", "一下", "联系", "对接", "先来", "再看",
+}
+
+
+def _rule_shares_subject(rule: str, text: str) -> bool:
+    """规矩与问句是否落在同一事项：有长度 ≥2 的公共连续汉字片段。
+
+    含「的」的虚词二字组、去向动词二字组不算（「我的事」「发给」两边都沾，
+    会把不相干的规矩配到一起）。
+    """
+    rule = rule or ""
+    text = text or ""
+    for index in range(len(rule) - 1):
+        gram = rule[index : index + 2]
+        if "的" in gram or gram in _RULE_STOP_GRAMS:
+            continue
+        if re.fullmatch(r"[一-龥]{2}", gram) and gram in text:
+            return True
+    return False
 
 #: 个人档案的问法（V1.506）。封闭集，整句或明确短语 —— 不收光秃秃「记得」。
 _PROFILE_ASK_RE = re.compile(
@@ -2456,7 +2495,9 @@ class ChatService:
         rules: list[str] = []
         # 最近五条（新的更相关）；限条数是为了别让十年的规矩吃掉上下文。
         rules = [entry.content for entry in self._rules()][-5:]
-        on_screen = [t for t in (self._repo.get(i) for i in context_ids) if t is not None]
+        # 悬空 id（对应事务已被放弃/删除）必须跳过而不是抛错：用 find 找不到
+        # 返回 None，get 会抛 NotFoundError 把整句顶崩（V1.515 实测：记事直接记不成）。
+        on_screen = [t for t in (self._repo.find(i) for i in context_ids) if t is not None]
         # 「最近提到过的事」与「刚看到的那一屏」是两份（V1.351）。前者跨过
         # 一屏空白仍然有效：问一句「今天该做什么」（今天没排事）之后再说
         # 「刚才那个改到周五」，屏幕空了而话还在 —— 共用一份 id 就会指空。
@@ -2464,7 +2505,7 @@ class ChatService:
         # **不去重**：两处都列同一条是正常的（刚记下的事既在屏上、也在话里），
         # 而按「已在屏上就剔掉」去重的写法会让这一块整块消失 —— 于是模型读到
         # 的是「最近没提到过别的事」，反而答不上「刚才那条是哪天」（实测）。
-        named = [t for t in (self._repo.get(i) for i in named_ids) if t is not None]
+        named = [t for t in (self._repo.find(i) for i in named_ids) if t is not None]
         if not on_screen and named:
             # 屏幕是空的，但话里有东西 —— 「第二个」这时只能指刚才说过的那些
             # （V1.352）。否则会掉进澄清：用户刚记完两件，问「第二个什么时候
@@ -3504,6 +3545,11 @@ class ChatService:
             w in text for w in ("记", "规", "定")
         ):
             return self._answer_remembered()
+        # 「报价单该发给谁」= 问已定规矩（V1.518）：排在记事闸之前，别被当成新待办；
+        # 也排在事务视图之前，别把它答成某条事务的状态。
+        rule_direct = self._answer_rule_direct(text)
+        if rule_direct is not None:
+            return rule_direct
         if self._is_standing_note(text):
             return self._remember(text)
         # 「这件事我想做到财务签收为止」= 定完成标准（V1.402）。排在模型之前：
@@ -4025,7 +4071,11 @@ class ChatService:
             # 「到点提醒你」。模板也要如实说「没设截止」，模型才有话可说。
             bits.append("截止没设")
         if task.reminder_time is not None:
-            bits.append(f"{speak_day(task.reminder_time.date(), today)}提醒你")
+            # 提醒段要带钟点：问「几点提醒我」时只说日子等于没答（V1.515 实测）。
+            bits.append(
+                f"{speak_day(task.reminder_time.date(), today)} "
+                f"{task.reminder_time:%H:%M} 提醒你"
+            )
         if not bits:
             return ChatReply(
                 ChatReplyKind.ANSWER,
@@ -4062,9 +4112,12 @@ class ChatService:
         rows.append(
             (
                 "提醒",
-                speak_day(task.reminder_time.date(), today)
-                if task.reminder_time is not None
-                else _NO_REMINDER,
+                (
+                    f"{speak_day(task.reminder_time.date(), today)} "
+                    f"{task.reminder_time:%H:%M}"
+                    if task.reminder_time is not None
+                    else _NO_REMINDER
+                ),
             )
         )
         return ChatReply(
@@ -4943,6 +4996,15 @@ class ChatService:
         只给「这句话本身已经说明了它是什么」的情形用 —— 比如「等他们回话」
         就是我们刚刚认出来的等候，没必要再让模型猜一遍，猜反了会落成待办。
         """
+        # 缺事项的记事句（「明天提醒我」「下午三点提醒我」）：剥掉时间与提醒
+        # 壳后没有一件要办的事，不落空标题事务 —— 回执说「记下了」、第二天
+        # 却什么都没有，比不记更糟。反问他补上提醒的是什么（V1.516）。
+        if not has_actionable_subject(text):
+            self._expect_write = True
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "你还没说这件事具体要做什么 —— 补上一句，我就记下。",
+            )
         if also:
             # 主句只留**第一件**：模型把第二件的原话给了，可主句仍是整句，
             # 于是第一件的标题变成「…，下午三点把材料发给财务」—— 两件都记了，
@@ -6008,6 +6070,34 @@ class ChatService:
             suggestions=("你了解我什么",),
         )
 
+    def _answer_rule_direct(self, text: str) -> ChatReply | None:
+        """定向约定问询（V1.518）：「报价单该发给谁」答已定规矩，不落到事务状态。
+
+        没记过相关规矩时如实说没定过，并引导他定一条 —— 不替他猜一个对象。
+        """
+        if not _RULE_DIRECT_ASK_RE.search(text or ""):
+            return None
+        entries = self._rules()
+        hits = [entry for entry in entries if _rule_shares_subject(entry.content, text)]
+        if not hits:
+            return ChatReply(
+                ChatReplyKind.CLARIFY,
+                "这条还没定过规矩。你说一句我就记下，比如「报价单一律发给财务」。",
+                suggestions=("你记住了什么",),
+            )
+        if len(hits) == 1:
+            return ChatReply(
+                ChatReplyKind.ANSWER,
+                f"按你定的规矩，{hits[0].content}。",
+                suggestions=("你记住了什么",),
+            )
+        lines = [f"{idx}. {entry.content}" for idx, entry in enumerate(hits, 1)]
+        return ChatReply(
+            ChatReplyKind.ANSWER,
+            "按你定的规矩：\n" + "\n".join(lines),
+            suggestions=("你记住了什么",),
+        )
+
     def _answer_remembered(self) -> ChatReply:
         """「你记住了什么」（V1.399）。**一份计算**：列与删都走 :meth:`_rules`。"""
         entries = self._rules()
@@ -6825,24 +6915,13 @@ class ChatService:
         # 日程，而他看到的是「秘书把我四点的活排到三点前面」。
         # 全是钟点时才按时间排：有一件没钟点（「明天把材料发出去」）就退回
         # 原来的信号顺序，因为那件没有可比的时间。
-        clocked_all = all(
-            (
-                getattr(getattr(s, "task", s), "due_time", None)
-                or getattr(getattr(s, "task", s), "reminder_time", None)
-            )
-            is not None
-            for s in view.items
+        ordered_view = ordered_by_clock(
+            list(view.items), lambda scored: clock_moment(scored.task)
         )
+        clocked_all = all(clock_moment(s.task) is not None for s in view.items)
         if clocked_all and len(items) > 1:
-            order = sorted(
-                range(len(view.items)),
-                key=lambda i: (
-                    getattr(getattr(view.items[i], "task", view.items[i]), "due_time", None)
-                    or getattr(getattr(view.items[i], "task", view.items[i]), "reminder_time")
-                ),
-            )
-            items = tuple(items[i] for i in order)
-            view_items = tuple(view.items[i] for i in order)
+            items = tuple(self._item(s) for s in ordered_view)
+            view_items = tuple(ordered_view)
         else:
             view_items = tuple(view.items)
         by_clock = clocked_all and len(items) > 1
@@ -6989,7 +7068,7 @@ class ChatService:
             return None
         hits: list[Task] = []
         for tid in context_ids:
-            t = self._repo.get(tid)
+            t = self._repo.find(tid)
             if t is not None and t.state not in (TaskState.DONE, TaskState.DROPPED):
                 hits.append(t)
         if not hits:
@@ -10958,23 +11037,28 @@ class ChatService:
             # 「要不要今晚先排一下」，到这里才有能回答的一句话。
             return self._move_all(plan, text)
         open_tasks = self._tasks.list_open()
-        target, candidates = pick_target(
-            plan, context_ids=tuple(context_ids), open_tasks=open_tasks,
-            today=self._clock.today(),
-        )
-        if target is None and plan.action == RESUME:
-            # 「这件我接着跟」而它已经被放下了（V1.410）：放下的件不在
-            # ``list_open`` 里，于是这句一路走到「没找到你说的那一条」——
-            # 可 V1.339 的回执一直写着「想捡回来说一句就行」。**那句话当时
-            # 是做不到的**。捡回来只对 RESUME 有意义（改期、标完成对已经
-            # 结束的件没有意义），所以只给这一种动作放开。
+        if plan.action == RESUME:
+            # 「把放下的那件捡回来」（V1.516）：先在**已放下**的件里挑。
+            # 原先先在 open 列表挑，带指代时 open 只剩另一条就被兜底选中
+            # —— 用户点名的是 dropped 那件，回执却把手上另一条说成「回到
+            # 你手上」（静默无效），真正要捡回的没动。点名/指代都先落
+            # dropped；挑不到（纯「接着跟」、球从对方手里回来的 WAIT 件）
+            # 再退回 open 兜底。
+            dropped_tasks = [
+                t for t in self._tasks.list_all() if t.state is TaskState.DROPPED
+            ]
             target, candidates = pick_target(
-                plan,
-                context_ids=tuple(context_ids),
-                open_tasks=[
-                    t for t in self._tasks.list_all()
-                    if t.state is TaskState.DROPPED
-                ],
+                plan, context_ids=tuple(context_ids), open_tasks=dropped_tasks,
+                today=self._clock.today(),
+            )
+            if target is None:
+                target, candidates = pick_target(
+                    plan, context_ids=tuple(context_ids), open_tasks=open_tasks,
+                    today=self._clock.today(),
+                )
+        else:
+            target, candidates = pick_target(
+                plan, context_ids=tuple(context_ids), open_tasks=open_tasks,
                 today=self._clock.today(),
             )
         if target is None:

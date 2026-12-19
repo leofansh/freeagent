@@ -542,3 +542,47 @@ class TestTheWeekIsSevenDays:
         assert "这周" in reply.text
         assert "没有排进来" in reply.text
         assert reply.suggestions, "空态也要给下一步，别让对话停在这儿"
+
+
+class TestOrphanIdsDoNotCrash:
+    """悬空事务 id（已放弃/删除的旧指代）必须跳过，不能抛 NotFoundError。
+
+    V1.515 真机：会话里残留 7 个已删事务 id，记事与视图整句崩在
+    「事务 不存在: …」，事务根本记不成。组装上下文时这些 id 用 find
+    （找不到返回 None）；get 会抛 NotFoundError。
+    """
+
+    def test_orphan_ids_dont_raise(self, chat):
+        orphan = "00000000000000000000000000000000"
+        reply = chat.chat.respond(
+            "今天要做什么",
+            context_ids=(orphan,),
+            named_ids=(orphan,),
+        )
+        assert reply.text.strip()
+
+    def test_orphan_ids_keep_valid_tasks(self, chat):
+        orphan = "00000000000000000000000000000000"
+        real = next(
+            t for t in chat.tasks.list_all() if t.title == "修窗户螺丝"
+        )
+        reply = chat.chat.respond(
+            "家庭那边有什么",
+            context_ids=(orphan, real.id),
+            named_ids=(orphan, real.id),
+        )
+        assert "修窗户螺丝" in reply.text
+
+
+class TestReminderClockAnswer:
+    """问「几点提醒我」必须答出提醒钟点，不能只说日子（V1.515 实测）。"""
+
+    def test_reminder_clock_is_spoken(self, chat):
+        fix = next(
+            t for t in chat.tasks.list_all() if t.title == "修窗户螺丝"
+        )
+        reply = chat.chat.respond(
+            "它几点提醒我",
+            context_ids=(fix.id,),
+        )
+        assert "18:00" in reply.text, reply.text

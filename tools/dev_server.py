@@ -89,6 +89,11 @@ BRIDGE_PACKAGE = f"feishu{os.sep}"
 BRIDGE_ENV_LOCK_PORT = "FEISHU_LOCK_PORT"
 BRIDGE_LOCK_PORT_DEFAULT = 8771
 
+#: 停止看护信号（与 ``svcs`` / ``tools/_svc_bridge_loop.cmd`` 同一个文件）：
+#: 存在即表示「不要再自动拉起桥接」。Web 点停止时写它；这里读到就停托管。
+#: 文件名与 cmd 旁的 ``stop.flag`` 必须一致，换了两边同步。
+STOP_FLAG = ROOT / "tools" / "stop.flag"
+
 #: 桥接这些退出码**不是崩溃**，再拉起只会循环失败（防抖救不了必然）：
 #: 2=配置错（ConfigError）3=缺 ``[feishu]`` extra 4=单实例锁被占。
 #: 与 ``bridge.main`` 的各 ``return`` 一一对应；那边改值这边也要同步。
@@ -334,6 +339,10 @@ class DevServer:
         """拉起桥接子进程。输出进 ``data/bridge_dev.log``（追加），控制台只留 Web。"""
         if not self._bridge_managed:
             return None
+        if STOP_FLAG.exists():
+            self._bridge_managed = False
+            print("[dev] 停止信号 stop.flag 存在 —— 不拉起桥接")
+            return None
         flags = _CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         # 关掉上一轮的句柄再开新的：Popen 只继承不管理父进程这侧的 fd。
         if self._bridge_log_fh is not None:
@@ -456,6 +465,15 @@ class DevServer:
 
     def _handle_bridge_exit(self) -> None:
         """桥接子进程退出后的处置：致命码停托管，崩溃码防抖重启。"""
+        if STOP_FLAG.exists():
+            # Web 明确停了桥接：解除看护、消费信号，不再走崩溃重拉。
+            self._bridge_managed = False
+            try:
+                STOP_FLAG.unlink()
+            except OSError as exc:
+                print(f"[dev] 清除停止信号失败：{exc}")
+            print("[dev] 检测到停止信号 stop.flag —— 不再自动拉起桥接")
+            return
         p = self.bridge_proc
         code = p.returncode
         if code in BRIDGE_FATAL_EXITS:
@@ -536,7 +554,20 @@ class DevServer:
 
     # ---------- 主循环 ---------- #
 
+    def _consume_stale_stop_flag(self) -> None:
+        """启动时消费上一轮残留的停止信号：本进程是新一轮托管，重新拉桥接。
+
+        否则异常退出后 flag 残留，重启也起不来桥接，只能手工删文件。
+        """
+        if self.bridge_enabled and STOP_FLAG.exists():
+            try:
+                STOP_FLAG.unlink()
+                print("[dev] 清掉上一轮残留的桥接停止信号 stop.flag")
+            except OSError as exc:
+                print(f"[dev] 清除停止信号失败：{exc}")
+
     def run(self) -> None:
+        self._consume_stale_stop_flag()
         self._baseline = _scan_watch_tree(WATCH_DIR)
         print(f"[dev] 监视 {WATCH_DIR}")
         print(f"[dev] 排除：{sorted(EXCLUDE_DIRS)}；后缀：{sorted(WATCH_SUFFIXES)}")

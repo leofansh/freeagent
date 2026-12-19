@@ -178,6 +178,37 @@ _WAIT_TARGET_RE = re.compile(
 )
 
 
+#: 剥掉时间 / 周期 / 「提醒我」壳之后，剩下不足这个长度就视为「没说是什么事」。
+_MIN_SUBJECT_CHARS = 2
+
+#: 客气词、提醒壳残留前缀 —— 不是事情本身，剥掉后再数剩下几个字。
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:请|麻烦|帮我|帮忙|替我|记得|别忘了|记一下|提醒一下|提醒|叫我|喊我|通知我|一下|这个|那个|一下下)\s*"
+)
+
+
+def has_actionable_subject(text: str) -> bool:
+    """剥掉时间、周期、「提醒我」壳之后，这句话还留没留一件要办的事？
+
+    剥壳链与记事标题**同一份**（都在本文件），避免两边各猜一遍漂移。
+    缺事项的句子（「明天提醒我」「下午三点提醒我」）不该记一条标题就叫
+    「明天」的空事务 —— 回执还说「记下了」，他第二天以为有一条、其实
+    没有，比不记更糟。这里只判「有没有事项」，缺了交回路由层反问，不自己落库。
+    """
+    current = strip_write_prefix(text)
+    current = _strip_when_prefix(current)
+    current = _drop_remind_words(current)
+    current = _strip_recurring_prefix(current)
+    for _ in range(2):
+        cleaned = _POLITE_PREFIX_RE.sub("", current)
+        if cleaned == current:
+            break
+        current = cleaned
+    # 只留汉字 / 字母 / 数字，标点空格语气词都不计入事项长度。
+    core = re.sub(r"[^\w一-鿿]", "", current)
+    return len(core) >= _MIN_SUBJECT_CHARS
+
+
 def guess_intent(text: str) -> str | None:
     """原话里明说了「先出个初稿」这类起点，就把它当 intent。"""
     for marker in _INTENT_MARKERS:

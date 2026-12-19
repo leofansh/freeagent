@@ -255,6 +255,34 @@ class TestPickingADroppedOneBackUp:
         plan = plan_mutation("接着跟", TODAY)
         assert plan is not None and plan.action == RESUME
 
+    def test_点名放下的件_不串手上另一条(self, two):
+        """V1.516：放下周报、手上还留着电话，点名「周报接着跟」只捡回周报。
+
+        上一屏指着的是手上那条电话（context_ids=call）。原先先在 open
+        列表挑，指代兜底把唯一的电话选中，回执却写成电话「回到手上」，
+        周报没动。RESUME 必须先在 dropped 候选里按点名挑。
+        """
+        app, report, call = two
+        app.tasks.drop(report.id)
+        reply = app.chat.respond("周报那件接着跟", context_ids=[call.id])
+        assert app.tasks.get(report.id).state is not TaskState.DROPPED
+        assert app.tasks.get(call.id).state is TaskState.INBOX
+        assert "周报" in reply.text, reply.text
+
+    def test_捡回来的说法认成_resume(self, two):
+        app, report, _ = two
+        plan = plan_mutation("把周报捡回来", TODAY)
+        assert plan is not None and plan.action == RESUME
+        assert "周报" in plan.keywords
+
+    def test_已在手上的提醒件_接着跟_不改_kind(self, two):
+        """V1.516：提醒件已经在手上，再说「接着跟」不该被改成动作件。"""
+        app, report, _ = two
+        app.tasks.set_kind(report.id, "reminder")
+        app.chat.respond("这件我接着跟", context_ids=[report.id])
+        assert app.tasks.get(report.id).kind is TaskKind.REMINDER
+        assert app.tasks.get(report.id).state is TaskState.INBOX
+
 
 class TestTurningTheReminderOffIsNotDroppingIt:
     """「先不提醒了」是撤提醒，不是放下（V1.409）。

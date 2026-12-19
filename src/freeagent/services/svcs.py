@@ -25,8 +25,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
+import errno
 import os
 import shutil
 import signal
@@ -111,6 +111,44 @@ def _repo_root() -> Path:
     （走 supervisor）却是好的。这类错静态看不出来，真机一点才炸。
     """
     return Path(__file__).resolve().parents[3]
+
+
+#: 停止桥接的看护信号文件名。与 ``tools/_svc_bridge_loop.cmd`` 旁的
+#: ``stop.flag`` 是同一个文件（cmd 只在两次重启之间检查它）；dev_server
+#: 在退出处置前检查。两个看护器必须认同一个信号 —— 文件名换了要两处同步。
+_BRIDGE_STOP_FLAG = "stop.flag"
+
+
+def _bridge_stop_flag() -> Path:
+    """停止看护信号文件路径（仓库根 ``tools/`` 下）。"""
+    return _repo_root() / "tools" / _BRIDGE_STOP_FLAG
+
+
+def _arm_bridge_stop() -> None:
+    """写停止看护信号：看护器见到后不再自动拉起桥接。
+
+    **先写信号再杀进程**：否则看护器在下一轮退出处置里把刚杀掉的桥接
+    拉回来（dev_server 防抖 3s、loop.cmd 15s）—— 界面报「已停止」，几秒
+    后它又复活，这正是「停止无效」的根因。写失败不拦停止：信号是给看护器
+    的旁路，杀进程本身照旧。
+    """
+    try:
+        flag = _bridge_stop_flag()
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.touch(exist_ok=True)
+    except OSError as exc:
+        log.warning("【_arm_bridge_stop】写停止信号失败：%s",
+                    type(exc).__name__, exc_info=True)
+
+
+def _disarm_bridge_stop() -> None:
+    """主动启动桥接：撤销停止看护信号（这次停止意图不再生效）。"""
+    try:
+        _bridge_stop_flag().unlink()
+    except OSError as exc:
+        # 不存在 = 本来就没有停止信号，正常；其余（权限等）不能吞。
+        if exc.errno != errno.ENOENT:
+            raise
 
 
 def _scan() -> dict[str, list[tuple[int, str]]]:
@@ -227,12 +265,24 @@ def _state_of(key: str) -> ServiceState:
 
 def _kill(pid: int) -> None:
     """停一个 pid。Windows 用 taskkill（那边没有 SIGTERM 语义可用），
-    POSIX 先 TERM、等一秒、还活着才 KILL。"""
+    POSIX 先 TERM、等一秒、还活着才 KILL。
+
+    **杀失败必须如实抛错**：原先吞掉 taskkill 的退出码，杀不掉也回「已
+    停止」—— 权限不足 / pid 已回收时，界面对着一个还活着的进程报成功，
+    比明说失败坏得多。
+    """
     if os.name == "nt":
-        subprocess.run(  # noqa: S603 - pid 来自扫描，且调用方已校验
+        proc = subprocess.run(  # noqa: S603 - pid 来自扫描，且调用方已校验
             ["taskkill", "/f", "/pid", str(pid), "/t"],
             capture_output=True, timeout=30, shell=False,
         )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or b"").decode(
+                "utf-8", "replace").strip()
+            raise ServiceRefused(
+                f"停止 pid {pid} 失败（taskkill 退出码 {proc.returncode}）："
+                f"{err or '无输出'}"
+            )
         return
     os.kill(pid, signal.SIGTERM)
     time.sleep(1.0)
@@ -240,7 +290,18 @@ def _kill(pid: int) -> None:
         os.kill(pid, 0)          # 还活着才补 KILL
         os.kill(pid, signal.SIGKILL)
     except OSError as exc:
-        log.warning("【kill】补刀失败（%s）：%s", type(exc).__name__, exc)
+        # 退出码 0 探测到进程已不在：正常结束。探测本身出错才留痕。
+        if getattr(exc, "errno", None) != errno.ESRCH:
+            log.warning("【kill】补刀失败（%s）：%s", type(exc).__name__, exc)
+        return
+    time.sleep(0.5)
+    try:
+        os.kill(pid, 0)          # KILL 后仍在：杀不掉，如实抛错
+    except OSError as exc:
+        if getattr(exc, "errno", None) != errno.ESRCH:
+            log.warning("【kill】复核退出失败（%s）：%s", type(exc).__name__, exc)
+        return
+    raise ServiceRefused(f"停止 pid {pid} 失败：强杀后进程仍在")
 
 
 def stop(key: str) -> ServiceState:
@@ -248,6 +309,9 @@ def stop(key: str) -> ServiceState:
     state = _state_of(key)
     if not state.running:
         raise ServiceRefused(f"{state.title}本来就没在跑。")
+    if key == "bridge":
+        # 先解除看护再杀：否则 dev_server / loop.cmd 会把它重新拉回来。
+        _arm_bridge_stop()
     hits = _scan()
     rows = hits.get(key) or []
     _PAGE_SPAWNED.discard(state.pid)
@@ -296,6 +360,7 @@ def _start_bridge() -> None:
     孤儿身份继续跑（正是要的韧性），而状态显示走命令行扫描，Web 重启
     后照样认得它。真正被淘汰的是「Web 只认自己启的那个」那套记录。
     """
+    _disarm_bridge_stop()
     from ..feishu.supervisor import SupervisorError, supervise
 
     try:

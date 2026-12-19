@@ -56,6 +56,19 @@ function chatToolsMount() {
   const railItem = add("打开工作区", () => chatPanelToggle("rail"));
   const sideItem = add("打开产物", () => chatPanelToggle("side"));
   add("查找对话内容（Ctrl+F）", chatSearchOpen);
+  // 开一条新线：旧会话一行不删。脏状态（旧指代悬空）下这是界面上的自救入口，
+  // 不必再去翻会话列表或改库（V1.515）。
+  add("新开一条会话", async () => {
+    try {
+      await api("/api/sessions/new", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "" }) });
+      toast("已开新会话");
+      await load("chat");
+    } catch (e) {
+      toast("开新会话失败：" + e.message);
+    }
+  });
   if (history_.length) {
     add("清空对话", clearHistory);
     add("多选删除", chatEnterPick);
