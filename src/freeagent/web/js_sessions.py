@@ -38,9 +38,13 @@ JS_SESSIONS = r"""async function renderSessions(root) {
   news.onclick = async () => {
     news.disabled = true;
     try {
-      await api("/api/sessions/new", { method: "POST",
+      const res = await api("/api/sessions/new", { method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: "" }) });
+      // 跟着换会话 key、清内存消息，免得旧流水残留（V1.521）。
+      const sid = res && res.conversation && res.conversation.id;
+      if (sid) chatUseSession(sid);
+      history_ = [];
       toast("已开新会话");
       await load("chat");
     } catch (e) {

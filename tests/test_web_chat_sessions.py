@@ -76,6 +76,21 @@ class TestSessionsModule:
         assert "clearInterval(chatSideTimer)" in js
         assert 'load("chat")' in js
 
+    def test_new_session_swaps_key_and_clears_history(self):
+        """V1.521：新开一条线后前端必须跟着换会话 key、清内存消息。
+
+        只调后端 session_new、不换 key，``load("chat")`` 仍读旧会话的
+        localStorage，旧流水残留看着像没切过去。对话工具与「我们聊过什么」
+        两处入口都守这道形状。
+        """
+        search = _read("js_chat_search.py")
+        rail = _read("js_sessions.py")
+        for js in (search, rail):
+            assert "chatUseSession(sid)" in js
+            assert "history_ = []" in js
+        assert "res.conversation.id" in search
+        assert "res.conversation.id" in rail
+
     def test_session_row_actions_are_hidden_until_hover(self):
         """V1.181：改 / 删收进行尾小块，平时隐去；项目是分组头、会话缩进。"""
         js = js_chat_sessions.JS_CHAT_SESSIONS

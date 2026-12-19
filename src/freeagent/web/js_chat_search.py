@@ -60,9 +60,14 @@ function chatToolsMount() {
   // 不必再去翻会话列表或改库（V1.515）。
   add("新开一条会话", async () => {
     try {
-      await api("/api/sessions/new", { method: "POST",
+      const res = await api("/api/sessions/new", { method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: "" }) });
+      // 后端已把位置挪到新线；前端必须跟着换 key、清内存消息，
+      // 否则 load("chat") 仍读旧会话的 localStorage，旧流水残留（V1.521）。
+      const sid = res && res.conversation && res.conversation.id;
+      if (sid) chatUseSession(sid);
+      history_ = [];
       toast("已开新会话");
       await load("chat");
     } catch (e) {

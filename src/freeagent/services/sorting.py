@@ -312,14 +312,25 @@ def ordered_by_clock(items: Sequence[Any], moment_of: Callable[[Any], datetime |
 
 
 def sort_tasks(scored: Sequence[ScoredTask]) -> list[ScoredTask]:
-    """总权重降序；同权重**保持输入顺序**。
+    """总权重降序；同权重组内接钟点序（与今天视图 / 参谋同一道判断）。
+
+    打分分组不变：权重高的仍在前面。同一权重的一组里，全有钟点才按时间
+    升序；有一件没钟点就退回原输入序（那件没有可比的时间，硬排进时间序
+    就是编 —— V1.429 口径）。
 
     用稳定排序而不是 ``id`` 做 tie-break，是因为 id 必须保持随机 ——
     界面和 CLI 都靠 ``id[:8]`` 前缀匹配，前缀若是时间戳就会误匹配。
-    仓储层保证返回顺序是创建顺序（``ORDER BY entered_at, rowid``），
-    所以同分事务自然按「先进先出」排。
     """
-    return sorted(scored, key=lambda s: -s.total_weight)
+    if len(scored) <= 1:
+        return list(scored)
+    ordered = sorted(scored, key=lambda s: -s.total_weight)
+    groups: dict[int, list[ScoredTask]] = {}
+    for item in ordered:
+        groups.setdefault(item.total_weight, []).append(item)
+    out: list[ScoredTask] = []
+    for weight in sorted(groups, key=lambda w: -w):
+        out.extend(ordered_by_clock(groups[weight], lambda s: clock_moment(s.task)))
+    return out
 
 
 def score_and_sort(
