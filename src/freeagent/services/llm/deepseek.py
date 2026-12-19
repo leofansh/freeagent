@@ -328,7 +328,12 @@ class DeepSeekProvider(LLMProvider):
             '"role_guesses":[{"role_name":"<必须原样取自给定角色列表>","confidence":0.0},...],'
             '"need_clarification":true或false,"clarifying_question":"<仅在需要追问时给，否则null>"}\n'
             f"可选角色列表（**只能从这里选，不得自创**）：{catalogue}\n"
-            "kind 判定：动作类=要产出某个东西；等候类=等别人/系统/时间；提醒类=到点通知一下。\n"
+            "kind 判定：\n"
+            "动作类=要去做/产出一件事（打电话、发文件、开会、提交、写完、准备材料）；"
+            "即使句子带具体钟点，那是这件事的时刻或截止，仍算动作。\n"
+            "等候类=自己这头暂无动作，在等别人/系统/时间回应。\n"
+            "提醒类=不推进新事、只在某个时刻通知你；只有句子明确请求通知"
+            "（提醒我、叫我、别忘了、通知我）时才选提醒类，单纯带钟点不等于提醒。\n"
             "角色置信度低于 0.34 就置 need_clarification=true 并给出一句中文追问。"
         )
         user = f"待分类：{text}"

@@ -37,6 +37,7 @@ from freeagent.services.capture import (
     has_actionable_subject,
 )
 from freeagent.services.clock import FrozenClock
+from freeagent.services.llm.provider import ClassificationResult, RoleGuess
 from freeagent.services.sorting import EnergyWindows
 
 #: 两个入口都要认得同一句 —— 带具体钟点，正是此前分歧的形态。
@@ -105,6 +106,46 @@ class TestSameSentenceSameTask:
             assert task.reminder_time is None, "动作的「三点」是截止时间，不该落成提醒"
         finally:
             app.close()
+
+
+class _KindLLM:
+    """替身：把事务形状钉成给定 kind、归到指定脉络；标题原样。
+
+    量的是「模型判出形状之后，落格分 due / reminder 对不对」，不调真模型，
+    也不依赖规则兜底恰好把动作句认成动作。
+    """
+
+    def __init__(self, kind: str, role_name: str) -> None:
+        self._kind = kind
+        self._role = role_name
+
+    def classify(self, text, role_hints):
+        return ClassificationResult(
+            kind=self._kind,
+            role_guesses=(RoleGuess(self._role, 0.9),),
+            need_clarification=False,
+        )
+
+    def refine_title(self, text: str) -> str:
+        return text
+
+
+class TestModelPathSlot:
+    """模型路径（非规则兜底）的钟点落格。"""
+
+    def test_action_clock_lands_as_due(self, app, roles):
+        app.chat._llm = _KindLLM(TaskKind.ACTION.value, roles["work"].name)
+        app.chat.respond("明天下午三点给张总打电话")
+        task = app.tasks.list_all()[-1]
+        assert task.due_time == datetime(2026, 9, 27, 15, 0)
+        assert task.reminder_time is None, "动作的「三点」是截止时间，不该落成提醒"
+
+    def test_reminder_clock_lands_as_reminder(self, app, roles):
+        app.chat._llm = _KindLLM(TaskKind.REMINDER.value, roles["work"].name)
+        app.chat.respond("明天下午三点提醒我给张总打电话")
+        task = app.tasks.list_all()[-1]
+        assert task.reminder_time == datetime(2026, 9, 27, 15, 0)
+        assert task.due_time is None, "提醒的「三点」是叫他的时刻，不该落截止"
 
 
 class TestTimeRules:

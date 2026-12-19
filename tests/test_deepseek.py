@@ -105,6 +105,24 @@ class TestHappyPath:
         assert "工作项目A" in system and "家庭" in system
         assert "不得自创" in system
 
+    def test_classify_keeps_action_clock_from_becoming_reminder(self):
+        """动作句带钟点仍是动作；提醒类只在请求通知措辞时选。
+
+        真机曾把「明天下午三点给张总打电话」判成 reminder（钟点落提醒格、
+        截止落空）。prompt 必须把边界写清：钟点本身不决定提醒类。
+        """
+        p, t = _p(
+            _reply(
+                '{"kind":"action","role_guesses":[],"need_clarification":false,'
+                '"clarifying_question":null}'
+            )
+        )
+        p.classify("明天下午三点给张总打电话", HINTS)
+        system = t.last_system
+        assert "仍算动作" in system
+        assert "单纯带钟点不等于提醒" in system
+        assert "请求通知" in system
+
     def test_system_carries_persona_before_task_rules(self):
         """全局身份锚点在最前；任务专属格式/闭集规则仍在、且优先级不被覆盖。"""
         p, t = _p(

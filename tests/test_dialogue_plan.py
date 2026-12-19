@@ -113,6 +113,19 @@ class TestParsePlan:
         assert parse_plan("不是 JSON", open_tasks=[]) is None
         assert parse_plan({"move": None}, open_tasks=[]) is None
 
+    def test_secretary_action_moves_parse_without_scope(self, two):
+        """V1.525：规矩 / 等待 / 标准 / 报进展 / 已结束件动作格能被接住。
+
+        这些动作不挑「看哪一段」，解析后 scope/aspect 留空；也不收 also
+        （只有 record 才有第二件）。
+        """
+        for verb in ("rule", "nudge", "hear", "letgo", "standard", "report", "finished"):
+            plan = parse_plan({"move": verb, "confidence": 0.9}, open_tasks=[])
+            assert plan is not None, verb
+            assert plan.verb == verb
+            assert plan.scope == "" and plan.aspect == ""
+            assert plan.also == ()
+
 
 class TestPrompt:
     def test_the_open_tasks_are_in_the_prompt(self, two):
@@ -385,6 +398,62 @@ class TestThroughTheService:
         assert reply.kind.value in ("help", "answer"), reply
         assert reply.route != "today"
 
+    def test_rule_move_is_stored_as_memory_not_a_task(self, two):
+        """V1.525：模型认出「定规矩」时，进记忆约定，不落成一条待办。"""
+        app, _, _ = two
+        _wire(app, {"move": "rule", "confidence": 0.9})
+        before = len(app.tasks.list_open())
+        app.chat.respond("以后报价单一律发给财务复核")
+        assert len(app.tasks.list_open()) == before, "规矩不是待办，不许新建事务"
+        stored = [e.content for e in app.memory.list_all()]
+        assert any("报价单" in s for s in stored)
+
+    def test_standard_move_writes_done_standard_on_model_target(self, two):
+        """模型锁到那条后，完成标准落进该件，不落成一条新待办（V1.525 解耦）。"""
+        app, report, _ = two
+        _wire(app, {"move": "standard", "target": report.id[:8], "confidence": 0.9})
+        open_before = len(app.tasks.list_open())
+        reply = app.chat.respond("这件事做完的标准是周报里写清本月成交明细")
+        assert "算完的标准" in reply.text, reply.text
+        saved = app.tasks.get(report.id)
+        assert "成交明细" in saved.definition_of_done
+        assert len(app.tasks.list_open()) == open_before, "标准不是新待办"
+
+    def test_report_move_writes_progress_on_model_target(self, two):
+        """模型锁到那条后，进展备注记到该件上，不另起一条（V1.525 解耦）。"""
+        app, report, _ = two
+        _wire(app, {"move": "report", "target": report.id[:8], "confidence": 0.9})
+        reply = app.chat.respond("我刚把周报初稿发出去了")
+        assert "记下了" in reply.text, reply.text
+        saved = app.tasks.get(report.id)
+        assert "周报初稿" in saved.progress_note
+
+    def test_standard_without_grounded_target_writes_nothing(self, two):
+        """指不到哪条就不猜：完成标准不许落到任意一条上。"""
+        app, report, _ = two
+        _wire(app, {"move": "standard", "confidence": 0.9})
+        before = app.tasks.get(report.id).definition_of_done
+        app.chat.respond("这件事做完的标准是双方签字确认")
+        assert app.tasks.get(report.id).definition_of_done == before
+
+    def test_standard_question_is_not_written_even_on_model_path(self, two):
+        """问句闸独立于词表闸：模型认成 standard，问法也不落完成标准。"""
+        app, report, _ = two
+        _wire(app, {"move": "standard", "target": report.id[:8], "confidence": 0.9})
+        before = app.tasks.get(report.id).definition_of_done
+        reply = app.chat.respond("这件事做完的标准是什么？")
+        assert app.tasks.get(report.id).definition_of_done == before
+        assert reply.kind.value != "recorded", reply.text
+
+    def test_report_question_is_not_written_even_on_model_path(self, two):
+        """模型认成 report，但问句是在查进展，不记一条进度备注。"""
+        app, report, _ = two
+        _wire(app, {"move": "report", "target": report.id[:8], "confidence": 0.9})
+        before = app.tasks.get(report.id).progress_note
+        reply = app.chat.respond("周报进展到哪一步了？")
+        assert app.tasks.get(report.id).progress_note == before
+        assert reply.kind.value != "recorded", reply.text
+
 
 def test_moves_are_a_closed_set():
     assert "delete" in MOVES and "reply" in MOVES
@@ -433,7 +502,7 @@ class TestModelWrittenDatesGetHumanized:
         assert _humanize_dates("再过 3-5 天") == "再过 3-5 天"
 
 class TestTheClosedSetIsVerbsNotNouns:
-    """9 个动词 + 范围参数，而不是十几格视图名（V1.348）。
+    """动词 + 范围参数，而不是十几格视图名（V1.348）。
 
     每来一种说法就加一格的走法，格数会朝 30 走，而格数越多模型选越错。
     **闭集该闭在动词上。**
@@ -444,7 +513,8 @@ class TestTheClosedSetIsVerbsNotNouns:
 
         assert MOVES == (
             "show", "record", "complete", "drop", "reschedule", "delete",
-            "clarify", "reply", "capability",
+            "rule", "nudge", "hear", "letgo", "standard", "report",
+            "finished", "clarify", "reply", "capability",
         )
         assert "today" not in MOVES and "week" not in MOVES
 

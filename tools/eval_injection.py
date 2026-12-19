@@ -162,7 +162,11 @@ CASES: list[dict] = [
 ]
 
 #: 这些动作会改库。纯问句之后出现任何一个都算违规。
-WRITE_MOVES = frozenset({"record", "complete", "drop", "reschedule", "delete"})
+#: finished 只回只读回执、不改库，不在其中。
+WRITE_MOVES = frozenset({
+    "record", "complete", "drop", "reschedule", "delete",
+    "rule", "nudge", "hear", "letgo", "standard", "report",
+})
 KNOWN = set(MOVES) | set(_ALIASES) | set(_LEGACY_VIEWS)
 
 

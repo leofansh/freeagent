@@ -62,6 +62,7 @@ from ..services.mutate import (
     UNREMIND,
     WAIT,
     Mutation,
+    _QUESTION_WORDS,
     move_only_the_clock,
     apply_mutation,
     delete_target_hint,
@@ -887,7 +888,9 @@ _STANDARD_LEADS = (
     "要做到",
     "做到",
     "完成标准是",
+    "做完的标准是",
     "算完的标准是",
+    "标准是",
     "目标是",
 )
 
@@ -929,6 +932,18 @@ def _standard_from(text: str) -> str:
     for word in ("这件事", "这一件", "这条", "这个", "它"):
         body = body.replace(word, "")
     return body.strip(" ，,、。才就")
+
+
+def _progress_text_from(text: str) -> str:
+    """模型裁决路径下从原话剥出进展备注：只去指代词与句首填充，不改写、不补。
+
+    前置规则路径走 ``plan_progress`` 的封闭进展尾词；模型路径已由模型认出
+    这是报进展，这里不再要求句尾封闭说法，只把原话收成一句进展备注。
+    """
+    body = (text or "").strip().rstrip("。！!，,、 ")
+    for word in ("这件事", "这一件", "这条", "这个", "它", "我刚", "刚刚", "已经"):
+        body = body.replace(word, "")
+    return body.strip(" ，,。！!了")
 
 
 #: 「昨天我们说到哪儿了」的**日子词**（V1.406）。只认昨天，不认「前天」——
@@ -2680,6 +2695,41 @@ class ChatService:
                 # 事实由 ``_answer`` 算好，说法交给模型（V1.343）。
                 return self._maybe_voice(reply, asked=text)
             return self._clarify(text)
+
+        # 模型认出的秘书动作（V1.525）：规矩 / 等待 / 标准 / 报进展 / 已结束件。
+        # 规则闸在前头已接过一遍，这里是规则漏接后的模型复核回退；规则函数
+        # 接得住就回，接不住（None）照旧往下走记事 / 查询 / 澄清。对象锁定与
+        # 写库授权仍在规则函数内，模型只给动作建议（规范六：模型给的不是授权）。
+        if move == "rule":
+            return self._remember(text)
+        if move == "nudge":
+            reply = self._nudge(text)
+            if reply is not None:
+                return reply
+        if move == "hear":
+            reply = self._hear_back(text)
+            if reply is not None:
+                return reply
+        if move == "letgo":
+            reply = self._let_go(text)
+            if reply is not None:
+                return reply
+        if move == "standard":
+            reply = self._set_done_standard(
+                text, context_ids=context_ids, target=self._task_for_plan(plan)
+            )
+            if reply is not None:
+                return reply
+        if move == "report":
+            reply = self._note_progress(
+                text, context_ids=context_ids, target=self._task_for_plan(plan)
+            )
+            if reply is not None:
+                return reply
+        if move == "finished":
+            ended = self._finished_matching(text)
+            if ended is not None:
+                return self._already_finished(ended)
 
         # 「记一条」**不过置信度闸**（V1.350 实测）：模型已经认出「这是件事」，
         # 剩下的不确定只可能是「归哪条脉络」，而那是 ``_record`` 内部自己的
@@ -5438,7 +5488,10 @@ class ChatService:
         return True
 
     def _set_done_standard(
-        self, text: str, context_ids: Sequence[str] = ()
+        self,
+        text: str,
+        context_ids: Sequence[str] = (),
+        target: Task | None = None,
     ) -> ChatReply | None:
         """「这件事我想做到财务签收为止」= 设完成标准（V1.402）。
 
@@ -5452,35 +5505,44 @@ class ChatService:
 
         三条闸：①含「做到…为止 / 算完」这类收尾词；②不是问句；③认得出
         是哪一条（标题里提到，或上一屏只有一条）。
+
+        ``target`` 由模型裁决路径传入：模型已锁到那条，这里跳过纯词表辨认，
+        只做对象校验与写库；前置规则路径不传 ``target``，旧窄词表闸照旧。
+        问句闸刻意独立于词表闸 —— 模型路径跳过收尾词辨认，问句仍不许落库。
         """
-        if not self._looks_like_standard(text):
+        if self._is_standard_question(text):
             return None
-        # 定位用**标准之前那半句**（V1.403 真机）：整句
-        # 「把报价单发给财务我想做到财务签收为止」比任何标题都长，
-        # `_resolve_task` 认不出来，于是回落给模型 —— 模型新建了一条
-        # 「把报价单发给财务并跟到签收」，而用户以为改的是原来那条。
-        target = self._resolve_task(_standard_head(text)) or self._resolve_task(text)
-        if target is None and len(context_ids) == 1:
-            target = self._tasks.get(context_ids[0]) if context_ids else None
-            if target is not None and not target.is_open:
-                target = None
-        if target is None:
+        # 前置规则路径才过纯收尾词闸；模型路径 target 已锁对象，辨认不在此重复。
+        if target is None and not self._looks_like_standard(text):
+            return None
+        task = target
+        if task is None:
+            # 定位用**标准之前那半句**（V1.403 真机）：整句
+            # 「把报价单发给财务我想做到财务签收为止」比任何标题都长，
+            # `_resolve_task` 认不出来，于是回落给模型 —— 模型新建了一条
+            # 「把报价单发给财务并跟到签收」，而用户以为改的是原来那条。
+            task = self._resolve_task(_standard_head(text)) or self._resolve_task(text)
+        if task is None and len(context_ids) == 1:
+            task = self._tasks.get(context_ids[0]) if context_ids else None
+            if task is not None and not task.is_open:
+                task = None
+        if task is None:
             return None
         standard = _standard_from(text)
         if not standard:
             return None
-        previous = self._restore.open_task(target.id).effective_definition_of_done
+        previous = self._restore.open_task(task.id).effective_definition_of_done
         lock = self._lock if self._lock is not None else _NULL_LOCK
         try:
             with lock:
-                after = self._tasks.set_definition_of_done(target.id, standard)
+                after = self._tasks.set_definition_of_done(task.id, standard)
         except Exception as exc:  # noqa: BLE001 —— 写库失败必须说出来
             log.warning(
-                "【完成标准】没改成功（task=%s）：%s", target.id, exc, exc_info=True
+                "【完成标准】没改成功（task=%s）：%s", task.id, exc, exc_info=True
             )
             return ChatReply(
                 ChatReplyKind.CANNOT,
-                f"「{target.title}」的完成标准没改成：{type(exc).__name__}。",
+                f"「{task.title}」的完成标准没改成：{type(exc).__name__}。",
             )
         line = f"「{after.title}」算完的标准记下了：做到「{standard}」才算完。"
         if previous and previous != standard:
@@ -5690,7 +5752,10 @@ class ChatService:
         )
 
     def _note_progress(
-        self, text: str, context_ids: Sequence[str] = ()
+        self,
+        text: str,
+        context_ids: Sequence[str] = (),
+        target: Task | None = None,
     ) -> ChatReply | None:
         """「报价单那事做到一半了」= 记进展（V1.420）。
 
@@ -5703,49 +5768,66 @@ class ChatService:
         ②认得出是哪一条（标题里的词）；
         ③那条还活着。
 
+        ``target`` 由模型裁决路径传入：模型已锁到那条，这里跳过句尾进展词
+        辨认，只做对象校验与写库；前置规则路径不传 ``target``，封闭集照旧。
+
         认不出是哪一条时**不猜**，也**不退到「上一屏只有一条」**：把进展
         记到别的事上比没记更糟 —— 那条事会带着别人的进度前进，而回执
         念的还是它自己的名字。
+
+        问句闸独立于句尾进展词：模型路径跳过封闭集辨认，问句仍不许落库。
         """
-        plan = plan_progress(text)
-        if plan is None:
+        raw = (text or "").strip()
+        if not raw or any(w in raw for w in _QUESTION_WORDS):
             return None
-        # **只按名字找，不拿「上一屏只有一条」去凑**（V1.420 真机）。
-        # 第一版在这里退到「上一屏只有一条就用它」，真机立刻撞出来：
-        # 上一屏只有「把报价单发给财务」，而他说的是「报销那事做到一半了」
-        # —— 进展被记到了报价单上，回执还理直气壮念了那条的名字。
-        # 名字说不上的进展，宁可问一句，也不能挂到别人的账上。
-        target = self._resolve_task(plan.keywords) if plan.keywords else None
+        plan = None
         if target is None:
+            plan = plan_progress(text)
+            if plan is None:
+                return None
+        task = target
+        if task is None and plan is not None and plan.keywords:
+            task = self._resolve_task(plan.keywords)
+        if task is None:
+            # 名字说不上的进展，宁可问一句，也不能挂到别人的账上。
+            who = plan.keywords if plan is not None else text
+            content = plan.content if plan is not None else _progress_text_from(text)
             return ChatReply(
                 ChatReplyKind.CLARIFY,
-                f"「{plan.keywords}」我没对上号 —— 手上没有叫这个名字的。"
-                f"是哪一条？说个全名，我把「{plan.content}」记到那条上。",
+                f"「{who}」我没对上号 —— 手上没有叫这个名字的。"
+                f"是哪一条？说个全名，我把「{content}」记到那条上。",
             )
+        content = plan.content if plan is not None else _progress_text_from(text)
         lock = self._lock if self._lock is not None else _NULL_LOCK
         try:
             with lock:
-                after = self._tasks.note(target.id, plan.content)
-        except Exception as exc:  # noqa: BLE001 —— 写不进去必须说出来
+                after = self._tasks.note(task.id, content)
+        except Exception as exc:  # noqa: BLE001
             log.warning(
-                "【进展】没记上（task=%s）：%s", target.id, exc, exc_info=True
+                "【进展】没记上（task=%s）：%s", task.id, exc, exc_info=True
             )
             return ChatReply(
                 ChatReplyKind.CANNOT,
-                f"「{target.title}」的进展没记上：{type(exc).__name__}。",
+                f"「{task.title}」的进展没记上：{type(exc).__name__}。",
             )
         return ChatReply(
             ChatReplyKind.RECORDED,
-            f"记下了：「{after.title}」—— {plan.content}。",
+            f"记下了：「{after.title}」—— {content}。",
             items=(self._detail_item(after),),
             task_id=after.id,
         )
+
+    def _is_standard_question(self, text: str) -> bool:
+        stripped = (text or "").strip()
+        if not stripped:
+            return False
+        return stripped.endswith(("？", "?", "吗", "呢"))
 
     def _looks_like_standard(self, text: str) -> bool:
         stripped = text.strip()
         if not stripped:
             return False
-        if stripped.endswith(("？", "?", "吗", "呢")):
+        if self._is_standard_question(stripped):
             return False
         return any(w in stripped for w in _STANDARD_TAILS)
 
