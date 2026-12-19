@@ -17,6 +17,7 @@ from pathlib import Path
 from freeagent.app import App, build_app
 from freeagent.domain import TaskKind, TaskState, WaitingKind, WaitingOn
 from freeagent.services.clock import FrozenClock
+from freeagent.services.llm.provider import ClassificationResult, RoleGuess
 from freeagent.services.sorting import EnergyWindows
 
 WED = datetime(2026, 12, 16, 9, 0)
@@ -103,6 +104,67 @@ class TestHearBack:
             reply = app.chat.respond("财务回话了吗")
             assert "收掉" not in reply.text, reply.text
             assert len(_waits(app)) == 1
+        finally:
+            app.close()
+
+    def test_回话了接着跟是捡回不是办结(self, tmp_path: Path) -> None:
+        """V1.529：球回来自己接着办是 RESUME，hear 不收掉、不标完成。
+
+        真机「设计方回话了，我接着跟」原先被 hear 当成回音办结，等候件被
+        标成 done；语义上这是把球拉回手上接着办。让位 RESUME 后，等候件
+        回到动作件，不进已完成。
+        """
+        app = _build(tmp_path / "i.db")
+        try:
+            task = _waiting_task(app)
+            reply = app.chat.respond("财务回话了，我接着跟")
+            after = app.tasks.get(task.id)
+            assert after.state is not TaskState.DONE, reply.text
+            assert after.kind is TaskKind.ACTION, reply.text
+            assert "收掉" not in reply.text, reply.text
+        finally:
+            app.close()
+
+
+class _WaitLLM:
+    """替身：归属「工作」、不要求澄清；形状由调用方传 WAIT。"""
+
+    def __init__(self, role_name: str) -> None:
+        self._role = role_name
+
+    def classify(self, text, role_hints):
+        return ClassificationResult(
+            kind=TaskKind.WAIT.value,
+            role_guesses=(RoleGuess(self._role, 0.9),),
+            need_clarification=False,
+        )
+
+    def refine_title(self, text: str) -> str:
+        return text
+
+
+class TestWaitNewSentenceDoesNotMatchFinished:
+    """V1.530：WAIT 新句落空目标不翻已结束件。"""
+
+    def test_wait_new_sentence_lands_as_wait_not_finished(self, tmp_path: Path) -> None:
+        """「我在等广告方出物料，先不催」不该被旧 done 件的「不催」认走。
+
+        真机：已完成件标题带状态短语「先不催」，新等待句落空目标时，二字组
+        兜底误命中旧 done 件，回执把它说成「已经做完了」，新等待件没落库。
+        WAIT 是声明新等待状态，不翻已结束件。
+        """
+        app = _build(tmp_path / "j.db")
+        try:
+            role = app.roles.list_roles()[0]
+            done = app.tasks.create("等设计方回图稿，先不催", [role.id])
+            app.tasks.complete(done.id)
+            app.chat._llm = _WaitLLM("工作")
+            reply = app.chat.respond("我在等广告方出物料，先不催")
+            waits = [t for t in app.tasks.list_open() if t.kind is TaskKind.WAIT]
+            assert len(waits) == 1, reply.text
+            assert "广告方" in waits[0].title, reply.text
+            assert app.tasks.get(done.id).state is TaskState.DONE
+            assert "已经做完" not in reply.text, reply.text
         finally:
             app.close()
 

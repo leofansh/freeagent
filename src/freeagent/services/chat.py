@@ -417,6 +417,11 @@ _HEARD_RE = re.compile(
     r"([\u4e00-\u9fff]{2,4}?)(?:那边|这边)?\s*"
     r"(?:回话了|回信了|回复了|答复了|给回音了|有回音了|有回复了)"
 )
+#: 「回话了，我接着跟」是 RESUME（球回来自己接着办），不是办结：后半句带
+#: 续接动作时，hear 不收掉，让位给后面的捡回路径（V1.529）。
+_RESUME_FOLLOWUP_RE = re.compile(
+    r"(?:接着|继续)(?:跟|办|做|推进|处理|弄)|我接着|我继续"
+)
 #: 这几个「谁」其实是代词或时间词，当成名字去比标题只会比错。
 _NOT_A_PERSON = frozenset(
     {"他们", "对方", "那边", "刚才", "今天", "明天", "已经", "刚刚", "这个", "那个"}
@@ -10912,6 +10917,10 @@ class ChatService:
         match = _HEARD_RE.search(raw)
         if match is None:
             return None
+        # 「回话了，我接着跟」是 RESUME：球回来自己接着办，不该把等候件标
+        # 完成。带续接动作时让位给后面的捡回路径（V1.529）。
+        if _RESUME_FOLLOWUP_RE.search(raw):
+            return None
         who = match.group(1)
         if who in _NOT_A_PERSON:
             who = ""
@@ -11145,6 +11154,12 @@ class ChatService:
                 today=self._clock.today(),
             )
         if target is None:
+            # WAIT 是声明「在等谁」的新状态，不翻已结束件（V1.530）：
+            # 「我在等广告方出物料」落空目标时应落成新等待，而不是被旧
+            # done 件的状态短语二字组（「不催」）认走、回执把旧件说成
+            # 「已经做完了」。
+            if plan.action is WAIT:
+                return self._record(text, kind=TaskKind.WAIT)
             # 手上 / 放下里都挑不到：再去**已结束**（做完）的件里认一次
             # （V1.524）。否则一句「会议纪要还没做，捡回来」在已完成件上
             # 只会回「没找到」，放行后滑进记事，落成第二条脏事务。认到就回

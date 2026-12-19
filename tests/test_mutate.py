@@ -161,6 +161,32 @@ class TestPickTarget:
         )
         assert task is None
 
+    def test_named_subject_miss_does_not_backfill_deictic(self, two):
+        """V1.528：点了名词但候选都不沾边，指代不许把上一屏那条塞回来。
+
+        真机「对照表那个还没做完，接着做」：对照表已做完（不在 open），open
+        里只剩等待件，上一屏正指着它。原先 deictic 兜底选中等待件，把它拽回
+        手上、清掉等待上下文。名词落空，指代不补位 → 挑不到，交上层去已结束
+        件里认 / 澄清。
+        """
+        _, report, call = two
+        plan = plan_mutation("对照表那个还没做完，接着做", TODAY)
+        assert plan is not None and plan.action == RESUME
+        picked, _ = pick_target(
+            plan, context_ids=[call.id], open_tasks=[report, call],
+        )
+        assert picked is None
+
+    def test_bare_deictic_still_falls_back_to_last_screen(self, two):
+        """没点名词时，纯指代「它」照旧指上一屏第一条（V1.528 不动这条）。"""
+        _, report, call = two
+        task, _ = pick_target(
+            plan_mutation("这件我接着跟", TODAY),
+            context_ids=[call.id, report.id],
+            open_tasks=[report, call],
+        )
+        assert task.id == call.id
+
 
 class TestApply:
     def test_done_sets_done_state(self, two):
@@ -283,6 +309,38 @@ class TestPickingADroppedOneBackUp:
         app.chat.respond("这件我接着跟", context_ids=[report.id])
         assert app.tasks.get(report.id).kind is TaskKind.REMINDER
         assert app.tasks.get(report.id).state is TaskState.INBOX
+
+
+class TestResumeNameMissKeepsWaitingContext:
+    """点名落空的捡回句，不许拽回不沾边的等待件（V1.528）。"""
+
+    def test_waiting_task_keeps_context_when_name_misses(self, app):
+        """对照表已做完；open 里只剩等待件，上一屏指着它。
+
+        真机那句「对照表那个还没做完，接着做」原先被指代兜底锁到等待件，
+        状态 BLOCKED→INBOX、waiting_on 被清空。修好后：等待件不动、上下文
+        保留；回执认到已完成件，不把等待件说成「回到你手上」。
+        """
+        role = app.roles.create("工作", note="")
+        done = app.tasks.create("年度供应商合同汇总成对照表", [role.id])
+        app.tasks.complete(done.id)
+        wait = app.tasks.create("等供应商回复年底优惠报价", [role.id])
+        apply_mutation(
+            app.tasks, wait,
+            plan_mutation("等供应商回复年底优惠报价", TODAY), app.lock,
+        )
+        wait = app.tasks.get(wait.id)
+        assert wait.state is TaskState.BLOCKED
+        assert wait.waiting_on is not None
+
+        reply = app.chat.respond(
+            "对照表那个还没做完，接着做", context_ids=[wait.id]
+        )
+        after = app.tasks.get(wait.id)
+        assert after.state is TaskState.BLOCKED, reply.text
+        assert after.waiting_on is not None, reply.text
+        assert app.tasks.get(done.id).state is TaskState.DONE
+        assert "回到你手上" not in reply.text, reply.text
 
 
 class TestTurningTheReminderOffIsNotDroppingIt:
