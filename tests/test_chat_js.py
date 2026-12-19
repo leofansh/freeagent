@@ -222,6 +222,24 @@ class TestChipsHistoryPurge:
         )
 
 
+class TestTodayViewListGuard:
+    """对话视图记完事不得重绘主区，把刚看到的回执流冲掉（V1.526）。
+
+    复现：sendChat 记事务后无条件 renderList，renderList 清空 #root 重绘成
+    今天列表，对话回执被覆盖，人得切回「对话」才看得到自己刚那句。收口为：
+    只在当前就是「今天」视图时刷新列表；对话视图留在聊天流。
+    """
+
+    def test_today_list_refresh_only_in_today_view(self):
+        body = _body("sendChat")
+        assert 'reply.task_id && view === "today"' in body, (
+            "对话视图记完事不得重绘主区覆盖回执；只在「今天」视图刷新列表"
+        )
+        assert body.index("view === \"today\"") < body.index("renderList("), (
+            "守卫必须在调 renderList 之前，对话视图不许走到重绘"
+        )
+
+
 class TestChipsFillInput:
     """快捷提示词点一下应填进输入框供人改，而不是直接发出去（V1.132）。
 

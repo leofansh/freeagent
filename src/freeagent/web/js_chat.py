@@ -200,10 +200,10 @@ async function sendChat(preset) {
     addMsg("bot", reply.text, "kind-" + reply.kind, reply.items || [], true,
            { generated_at: reply.generated_at || "", route: reply.route || "" });
     addChips(reply.suggestions);
-    if (reply.task_id) {
+    if (reply.task_id && view === "today") {
+      // 对话视图重绘 #root 会冲掉回执流，只在「今天」视图刷新列表（V1.527）。
       try {
-        const r = await api("/api/today");
-        renderList(r, "今天没有排进来的事务。");
+        renderList(await api("/api/today"), "今天没有排进来的事务。");
       } catch (e) {}
     }
   } catch (e) {
