@@ -66,6 +66,19 @@ class TestSayingItOnce:
         assert [e for e in app.memory.list_all() if e.kind in ("约定", "偏好")] == []
         assert len(app.tasks.list_open()) == 1
 
+    def test_a_rule_stated_as_one_command_is_stored(self, tmp_path: Path) -> None:
+        """「记一条规矩：…」「定个规矩：…」也是交代规矩，不是待办。"""
+        app = _build(tmp_path / "d2.db")
+
+        app.chat.respond("记一条规矩：报价单定稿后先发财务复核，再给客户")
+        reply = app.chat.respond("定个规矩：发票月底前必须交财务")
+
+        assert app.tasks.list_open() == [], "规矩不是待办，不许建事务"
+        stored = [e.content for e in app.memory.list_all()]
+        assert "报价单定稿后先发财务复核，再给客户" in stored
+        assert "发票月底前必须交财务" in stored
+        assert "记下了" in reply.text
+
 
 class TestItShowsUpInEveryTurn:
 

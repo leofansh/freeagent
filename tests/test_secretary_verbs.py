@@ -168,3 +168,34 @@ class TestFinishedIsFinished:
                      "预算表已经发给财务了"):
             plan = plan_mutation(text, TODAY)
             assert plan is not None and plan.action == DONE, text
+
+    def test_已完成件被捡回句认成已结束(self, tmp_path: Path) -> None:
+        """V1.524：一条做完后说「这件还没做，捡回来」，不许落成第二条事务。
+
+        规则路径在手上 / 放下里挑不到已完成件时，原先放行滑进记事，
+        库里多出一条「会议纪要还没做，捡回来」。现在去已结束件里认一次，
+        命中就回「已经做完了，要办重新交代」，不动库。
+        """
+        app = _build(tmp_path / "a.db")
+        try:
+            role = app.roles.find_by_name("工作")
+            t = app.tasks.create("给客户发会议纪要", [role.id], intent="发会议纪要")
+            app.tasks.complete(t.id)
+            reply = app.chat.respond("会议纪要还没做，捡回来")
+            assert "已经做完了" in reply.text, reply.text
+            assert app.task_repo.list_open() == [], app.task_repo.list_open()
+            assert len(app.tasks.list_all()) == 1, app.tasks.list_all()
+        finally:
+            app.close()
+
+    def test_对不上已结束件就不猜(self, tmp_path: Path) -> None:
+        """ended 件与句子不沾边时，不许把另一条已完成件当成它。"""
+        app = _build(tmp_path / "a.db")
+        try:
+            role = app.roles.find_by_name("工作")
+            t = app.tasks.create("周五前把预算表发财务", [role.id], intent="发预算表")
+            app.tasks.complete(t.id)
+            reply = app.chat.respond("会议纪要还没做，捡回来")
+            assert "已经做完了" not in reply.text, reply.text
+        finally:
+            app.close()

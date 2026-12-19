@@ -668,7 +668,8 @@ _RULE_KINDS = ("约定", "偏好")
 #: 判据收得很紧，因为紧邻着三条会动库的路：记事（「记一下：明天…」）、
 #: 周期提醒（「以后每天三点提醒我」）、改期。误把前两者当规矩存下来，
 #: 症状是「说了一件事，得到一句『记下了』，第二天它没提醒你」。
-_STANDING_LEADS = ("记住", "记个规矩", "记一下这个规矩", "以后", "往后", "今后")
+_STANDING_LEADS = ("记住", "记个规矩", "记一条规矩", "定一条规矩", "定个规矩",
+                  "记一下这个规矩", "以后", "往后", "今后")
 #: 含这些词就是**周期提醒**，不是规矩 —— 交给 capture / recurring 那条路。
 _STANDING_NOT = ("提醒", "叫我", "通知我", "每天", "每周", "每月", "每天早上", "每天下午")
 #: 「你记住了什么」的几种问法。
@@ -11062,6 +11063,13 @@ class ChatService:
                 today=self._clock.today(),
             )
         if target is None:
+            # 手上 / 放下里都挑不到：再去**已结束**（做完）的件里认一次
+            # （V1.524）。否则一句「会议纪要还没做，捡回来」在已完成件上
+            # 只会回「没找到」，放行后滑进记事，落成第二条脏事务。认到就回
+            # 「已经做完了，要办重新交代」，不再动库。
+            ended = self._finished_matching(text)
+            if ended is not None:
+                return self._already_finished(ended)
             return self._which_one(candidates, plan)
         if (
             plan.action == WAIT
@@ -11189,7 +11197,12 @@ class ChatService:
             if t.state in (TaskState.DROPPED, TaskState.DONE)
         ]
         task, _ = pick_target(ruled, context_ids=(), open_tasks=ended)
-        return task
+        if task is not None:
+            return task
+        # 关键词被「还没做」这类口语尾巴黏住、整词对不上标题时（中文无空格
+        # 分词），退一步用公共二字组认；唯一命中才认，两条以上不猜（V1.524）。
+        loose = [t for t in ended if _rule_shares_subject(t.title or "", text)]
+        return loose[0] if len(loose) == 1 else None
 
     def _already_finished(self, task: Task) -> ChatReply:
         """「这条已经结束了」怎么说 —— 并且说清**回去的路**。"""

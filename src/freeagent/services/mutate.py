@@ -891,46 +891,41 @@ def apply_mutation(
                 paired_due = task.due_time
             saved = tasks.schedule(task.id, mutation.when)
             reminder = saved.reminder_time
-            # ``at_time`` = 原话里**明说了钟点**的那一次改期（V1.374）：
-            # 「给张总打电话聊合同改到明天四点」。此前只搬日子，「四点」被
-            # 丢掉，回执还写「本来就排在明天，还是那天」—— 用户以为改好了，
-            # 四点不会响。只动**一次性提醒**；带周期的由规则自己算下一次。
-            if at_time is not None and saved.reminder_rule is None:
-                hour, minute = at_time
+            clock = at_time  # (hour, minute)，原话里明说了钟点才非空
+            if saved.reminder_rule is None:
                 if reminder is not None:
-                    return tasks.set_reminder_time(
-                        task.id, reminder.replace(hour=hour, minute=minute)
+                    # 日期先跟着排期搬到新日子；明说了钟点再用新钟点。
+                    # V1.522：此前这一支只换钟点、日期留旧日，还提前 return，
+                    # 配对截止日也没搬 —— 提醒不响在新日子，前端排期日期却看着对。
+                    new_reminder = reminder.replace(
+                        year=mutation.when.year,
+                        month=mutation.when.month,
+                        day=mutation.when.day,
                     )
-                # 没有提醒那一格：钟点落到**截止**上（V1.391）。原先这一支
-                # 只认提醒，于是「把设计那个改到十点半」这种（只有排期、没有
-                # 提醒）句子把十点半整段丢掉了，回执还写着「还是那天」。
-                base = saved.due_time or datetime.combine(
-                    mutation.when, dtime(hour, minute)
-                )
-                return tasks.set_due_time(
-                    task.id,
-                    base.replace(
-                        year=mutation.when.year,
-                        month=mutation.when.month,
-                        day=mutation.when.day,
-                        hour=hour,
-                        minute=minute,
-                    ),
-                )
-            if (
-                reminder is not None
-                and saved.reminder_rule is None
-                and reminder.date() != mutation.when
-            ):
-                saved = tasks.set_reminder_time(
-                    task.id,
-                    reminder.replace(
-                        year=mutation.when.year,
-                        month=mutation.when.month,
-                        day=mutation.when.day,
-                    ),
-                )
-            if paired_due is not None:
+                    if clock is not None:
+                        new_reminder = new_reminder.replace(
+                            hour=clock[0], minute=clock[1]
+                        )
+                    saved = tasks.set_reminder_time(task.id, new_reminder)
+                elif clock is not None:
+                    # 没有提醒那一格：钟点落到**截止**上（V1.391）。
+                    base = saved.due_time or datetime.combine(
+                        mutation.when, dtime(clock[0], clock[1])
+                    )
+                    saved = tasks.set_due_time(
+                        task.id,
+                        base.replace(
+                            year=mutation.when.year,
+                            month=mutation.when.month,
+                            day=mutation.when.day,
+                            hour=clock[0],
+                            minute=clock[1],
+                        ),
+                    )
+            # 新钟点落到截止格（本来就没提醒格、又明说了钟点）时，截止已是
+            # 新时刻，不能再拿旧配对截止覆盖回去；其余情形配对截止日跟着搬。
+            clock_set_due = reminder is None and clock is not None
+            if paired_due is not None and not clock_set_due:
                 saved = tasks.set_due_time(
                     task.id,
                     paired_due.replace(

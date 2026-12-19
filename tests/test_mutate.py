@@ -35,6 +35,7 @@ from freeagent.services.mutate import (
     RESCHEDULE,
     RESUME,
     UNREMIND,
+    Mutation,
     apply_mutation,
     is_delete_request,
     pick_target,
@@ -701,3 +702,33 @@ class TestOnlyTheClockWasMentioned:
         after = app.tasks.get(task.id)
         assert after.reminder_time is not None
         assert (after.reminder_time.hour, after.reminder_time.minute) == (10, 30)
+
+
+class TestRescheduleWithClockAndDay:
+    """既改日子又明说钟点：日期跟走、新钟点落上（V1.522）。
+
+    真机逮到：「改到下周一上午九点」只把钟点换成新点、提醒日期仍留旧日，
+    配对截止日也没搬 —— 前端排期日期看着对，到点却不响在新日子。
+    """
+
+    def test_reminder_and_paired_deadline_follow_the_day_with_new_clock(self, app):
+        role = app.roles.create("工作", note="").id
+        task = app.tasks.create("整理客户回访清单", [role])
+        app.tasks.schedule(task.id, date(2026, 12, 15))
+        app.tasks.set_reminder_time(task.id, datetime(2026, 12, 15, 15, 0))
+        app.tasks.set_due_time(task.id, datetime(2026, 12, 15, 23, 59))
+
+        plan = Mutation(RESCHEDULE, when=date(2026, 12, 21))
+        saved = apply_mutation(
+            app.tasks,
+            app.tasks.get(task.id),
+            plan,
+            app.lock,
+            today=TODAY,
+            at_time=(9, 0),
+        )
+        assert saved.scheduled_for == date(2026, 12, 21)
+        assert saved.reminder_time == datetime(2026, 12, 21, 9, 0), saved.reminder_time
+        assert saved.due_time is not None
+        assert saved.due_time.date() == date(2026, 12, 21)
+        assert (saved.due_time.hour, saved.due_time.minute) == (23, 59)
